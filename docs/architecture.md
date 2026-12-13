@@ -1,87 +1,103 @@
-# Architecture d'afpeek-core
+# afpeek-core architecture
 
-`afpeek-core` est la bibliothèque AFP d'afpeek. Elle n'a aucune dépendance à une interface. Le TUI, et plus tard le CLI et le serveur MCP, n'en sont que des clients. Elle est conçue pour être publiée et réutilisée seule (voir CLAUDE.md, « Dépôt et découpage »).
+`afpeek-core` is afpeek's AFP library. It has no UI dependency: the TUI, and later the CLI and MCP server, are only clients. It is designed to be published and reused on its own (see `README.md`, "Layout").
 
-Les pages citées renvoient aux références de `docs/references/`, en pages imprimées.
+Page numbers refer to the references in `docs/references/`, as printed pages.
 
-## Principes
+## Principles
 
-1. **Tout travaille sur `&[u8]`.** Le mmap fournit une tranche du fichier entier, et le cœur lit dedans sans rien copier.
-2. **Le cœur est synchrone et n'a pas de thread.** Les traitements longs (indexation, recherche) avancent par étapes avec `advance(budget)`, qui reprend là où il s'était arrêté. Chaque frontend choisit comment les faire tourner : un thread en arrière-plan pour le TUI, une exécution d'un seul trait pour le CLI, une tâche async pour le MCP.
-3. **Tout ce qui est décodé porte sa plage d'octets dans le fichier.** Une seule structure sert aux encadrés colorés de la vue hexa, à la vue d'interprétation, à leur synchronisation et aux fiches d'information. C'est aussi ce qui permettra l'édition et l'extraction.
-4. **On ne s'arrête jamais sur une erreur de format.** Seule l'ouverture du fichier renvoie un `Result`. Tout le reste produit un résultat accompagné d'une liste d'`Anomaly`.
-5. **Pas de travail au démarrage au-delà du nécessaire.** Le registre est fait de tables `static` (rien à analyser au lancement). Seul l'index est construit, et l'interface peut s'en servir avant qu'il soit terminé.
+1. **Everything works on `&[u8]`.** The mmap provides a slice of the whole file; the core reads it without copying.
+2. **The core is synchronous and spawns no threads.** Long tasks (indexing, search) progress in steps through `advance(budget)`, which resumes where it stopped. Each frontend decides how to run them: a background thread for the TUI, one go for the CLI, an async task for the MCP server.
+3. **Everything decoded carries its byte range in the file.** One structure drives the colored hex boxes, the decoded view, their synchronization and the info sheets. Editing and extraction will rely on it too.
+4. **Format errors never stop processing.** Only opening the file returns a `Result`. Everything else returns a result along with a list of `Anomaly`.
+5. **No startup work beyond what is needed.** The registry is made of `static` tables (nothing to parse at launch). Only the index is built, and the UI can use it before it is complete.
 
 ## Modules
 
 ```
 afpeek-core
-├── file        AfpFile : le fichier mappé en mémoire
-├── envelope    Envelope, detect() : découpage du fichier en enregistrements
+├── file        AfpFile: the memory-mapped file
+├── envelope    Envelope, detect(): splitting the file into records
 ├── introducer  Introducer, SfId, SfLayout
-├── registry    SfDef, FieldDef, FieldType, TripletDef, Spec : la description des champs
+├── registry    SfDef, TripletDef, SfType, SfCategory, Spec: field descriptions
 ├── ebcdic      CodePage, decode()
 ├── index       IndexBuilder, Index, Record, RecIdx
-├── tree        Tree, Node, NodeKind, NodeId : la hiérarchie
-├── decode      Decoded, Part, Role, Value : le décodage à la demande
+├── tree        Tree, Node, NodeKind, NodeId: the hierarchy
+├── decode      Decoded, Part, Role, Value: on-demand decoding
 ├── search      Query, Searcher, Hit
 └── anomaly     Anomaly, AnomalyKind
 ```
 
-Dépendances externes : `memmap2`, et `memchr` pour la recherche.
+External dependencies: `memmap2`, and `memchr` for search.
 
 ### file
 
-`AfpFile::open(path) -> io::Result<AfpFile>` et `bytes() -> &[u8]`. Le fichier n'est jamais chargé entièrement : le système charge les pages à la demande.
+`AfpFile::open(path) -> io::Result<AfpFile>` and `bytes() -> &[u8]`. The file is never fully loaded: the OS pages it in on demand.
 
-### envelope : comment le fichier est découpé en enregistrements
+### envelope: splitting the file into records
 
-Un fichier AFP n'a pas toujours la même enveloppe :
+AFP files do not all share the same envelope:
 
-- **Flux de structured fields** : chaque enregistrement commence par `0x5A`, suivi d'un introducer dont la longueur donne la position de l'enregistrement suivant. C'est le cas le plus courant.
-- **Enregistrements à préfixe de longueur** (RDW, issus d'un transfert z/OS en format variable) : chaque enregistrement est précédé de 4 octets de longueur. Le `0x5A` suit ce préfixe.
-- **Documents mixtes** (LineData ch. 4, p. 39 ; « X'5A' Carriage Control Character ») : des enregistrements de line data s'intercalent entre les structured fields. Le `0x5A` est alors un caractère de contrôle qui distingue un structured field d'une ligne de données. Une ligne de données n'est délimitable que si l'enveloppe le permet : préfixe de longueur, ou séparateur de lignes en format stream (LineData ch. 2, p. 5).
+- **Structured field stream**: each record starts with `0x5A`, followed by an introducer whose length gives the next record's position. The most common case.
+- **Length-prefixed records** (RDW, from z/OS variable-format transfers): each record is preceded by a 4-byte length prefix, then the `0x5A`.
+- **Mixed documents** (Line Data ch. 4, p. 39, "X'5A' Carriage Control Character"): line data records sit between structured fields. `0x5A` is then a control character telling a structured field from a data line. A data line can only be delimited if the envelope allows it: length prefix, or line separator in stream format (Line Data ch. 2, p. 5).
 
 ```rust
-pub enum Envelope { Sf, Rdw, /* plus tard : LineStream { separator } */ }
-pub fn detect(data: &[u8]) -> Envelope;  // examine le début du fichier
+pub enum Envelope { Sf, Rdw, /* later: LineStream { separator } */ }
+pub fn detect(data: &[u8]) -> Envelope;  // inspects the start of the file
 ```
 
-L'enveloppe ne fait que découper : elle donne la plage de chaque enregistrement. L'index s'en sert pour avancer.
+The envelope only splits: it yields each record's range, which the index uses to advance.
 
 ### introducer
 
-`Introducer` et `SfId` existent déjà. `SfLayout` découpe un structured field en zones physiques (MO:DCA ch. 3, p. 24) :
+`Introducer` and `SfId` exist. `SfLayout` splits a structured field into physical parts (MO:DCA ch. 3, p. 24):
 
 ```rust
 pub struct SfLayout {
-    pub prefix: Range<u64>,              // le 0x5A, et le RDW s'il y en a un
-    pub introducer: Range<u64>,          // 8 octets
-    pub extension: Option<Range<u64>>,   // flag bit 0 ; le 1er octet donne la longueur (≤ 255)
+    pub prefix: Range<u64>,              // 0x5A, plus RDW if any
+    pub introducer: Range<u64>,          // 8 bytes
+    pub extension: Option<Range<u64>>,   // flag bit 0; first byte is its length (≤ 255)
     pub data: Range<u64>,
-    pub padding: Option<Range<u64>>,     // flag bit 4 ; longueur dans le dernier octet,
-                                         // ou dans les 2 octets précédant un X'00' final
+    pub padding: Option<Range<u64>>,     // flag bit 4; length in the last byte,
+                                         // or in the 2 bytes before a final X'00'
 }
 impl SfLayout { pub fn compute(data: &[u8], rec: &Record) -> (SfLayout, Vec<Anomaly>); }
 ```
 
-On le calcule à la demande, puisque connaître la taille du padding oblige à lire la fin du champ.
+Computed on demand, since the padding length requires reading the end of the field.
 
-### registry : la description des champs pilotée par les données
+### registry: data-driven field descriptions
 
-Le registre reprend la forme des tables de syntaxe des références (colonnes Offset, Type, Name, Range, Meaning, M/O) :
+Implemented today (names only):
+
+```rust
+pub struct SfDef { pub id: SfId, pub acronym: &'static str, pub name: &'static str,
+                   pub status: Status, pub spec: Spec }
+pub struct TripletDef { pub id: u8, pub name: &'static str, pub status: Status, pub spec: Spec }
+pub struct Spec { pub doc: SpecDoc, pub page: u16 }   // SpecDoc: Modca, Foca, LineData
+pub enum Status { Current, Coexistence, Obsolete, Retired }
+
+pub fn sf(id: SfId) -> Option<&'static SfDef>;           // binary search
+pub fn sf_by_acronym(acronym: &str) -> Option<&'static SfDef>;
+pub fn triplet(id: u8) -> Option<&'static TripletDef>;   // first current definition
+pub fn triplet_variants(id: u8) -> &'static [TripletDef];
+pub fn display_name(id: SfId) -> Cow<'static, str>;     // falls back to "type / category"
+SfType::of(id)      // Begin, End, Descriptor, Data… (type code)
+SfCategory::of(id)  // Page, Document, Image… (category code)
+```
+
+Sources: MO:DCA tables 53 and 55, FOCA tables 22 and 23, Line Data appendix B. Font, line data and IPDS structured fields have their IDs registered in MO:DCA but their syntax defined in their own reference, hence `Spec` names the document as well as the page. Some triplet IDs have several definitions (retired variants, FOCA meanings), so `triplet_variants` returns them all.
+
+Next, the detailed syntax, mirroring the references' syntax tables (Offset, Type, Name, Range, Meaning, M/O columns):
 
 ```rust
 pub struct SfDef {
-    pub id: SfId,
-    pub acronym: &'static str,          // "BPG"
-    pub name: &'static str,             // "Begin Page"
-    pub spec: Spec,                     // où le champ est décrit
+    …
     pub fields: &'static [FieldDef],
-    pub triplets: bool,                 // des triplets suivent les champs fixes
-    pub content: Option<Content>,       // plus tard : PTOCA, IOCA, GOCA… pour les champs de données
+    pub triplets: bool,                 // triplets follow the fixed fields
+    pub content: Option<Content>,       // later: PTOCA, IOCA, GOCA… for data fields
 }
-pub struct Spec { pub doc: SpecDoc, pub page: u16 }  // SpecDoc : Modca, Foca, LineData, Ipds, Ptoca…
 pub struct FieldDef {
     pub offset: u16, pub len: FieldLen, pub name: &'static str,
     pub ty: FieldType, pub meaning: &'static str, pub mandatory: bool,
@@ -91,33 +107,22 @@ pub enum FieldType {
     Code(&'static [(u32, &'static str)]),
     Bits(&'static [BitDef]),
 }
-pub struct TripletDef { pub id: u8, pub name: &'static str, pub spec: Spec, pub fields: &'static [FieldDef] }
-
-pub fn sf(id: SfId) -> Option<&'static SfDef>;
-pub fn triplet(id: u8) -> Option<&'static TripletDef>;
-pub fn sf_type(id: SfId) -> SfType;          // Begin, End, Descriptor, Data… (2e octet de l'ID)
-pub fn sf_category(id: SfId) -> SfCategory;  // Page, Document, Image… (3e octet de l'ID)
 ```
 
-Sources :
-
-- Les noms viennent des tables 53 à 56 du MO:DCA (annexe E, p. 663).
-- Les champs de police, de line data et d'IPDS ont leur identifiant enregistré dans le MO:DCA, mais leur syntaxe est décrite dans leur propre référence. C'est pour cela que `Spec` désigne le document en plus de la page.
-
-On remplit le registre progressivement : tous les noms d'abord, puis la syntaxe détaillée champ par champ. `sf_type` et `sf_category` donnent un nom et une couleur même aux champs qui ne sont pas encore décrits.
+`TripletDef` gets `fields` the same way. Fields are described one by one; `SfType` and `SfCategory` give a name and a color to those not yet described.
 
 ### ebcdic
 
-`CodePage` vaut `Cp500` par défaut, avec `Cp037` en option. Chaque page de codes est une table de 256 entrées. Plus tard, le triplet X'01' (Coded Graphic Character Set Global ID) indiquera la page de codes réelle.
+`CodePage` defaults to `Cp500`, with `Cp037` as an option; each is a 256-entry table. Later, triplet X'01' (Coded Graphic Character Set Global ID) will give the actual code page.
 
-### index : un seul passage, incrémental
+### index: single incremental pass
 
 ```rust
-pub struct RecIdx(u32);               // numéro d'enregistrement dans l'index
-pub struct Record {                   // 16 octets
-    pub offset: u64,                  // début de l'enregistrement (préfixe compris)
-    pub length: u16,                  // longueur annoncée
-    pub id: SfId,                     // SfId::LINE_DATA pour une ligne de données
+pub struct RecIdx(u32);               // record number in the index
+pub struct Record {                   // 16 bytes
+    pub offset: u64,                  // record start (prefix included)
+    pub length: u16,                  // length from the introducer
+    pub id: SfId,                     // SfId::LINE_DATA for a data line
     pub flags: u8,
 }
 
@@ -125,31 +130,31 @@ pub struct IndexBuilder<'a> { … }
 impl<'a> IndexBuilder<'a> {
     pub fn new(data: &'a [u8], envelope: Envelope) -> Self;
     pub fn advance(&mut self, budget_bytes: usize) -> Progress;
-    pub fn snapshot(&self) -> (&Index, &Tree);   // l'interface affiche déjà ce qui est indexé
+    pub fn snapshot(&self) -> (&Index, &Tree);   // the UI shows what is indexed so far
     pub fn finish(self) -> (Index, Tree);
 }
 pub struct Index { pub records: Vec<Record>, pub anomalies: Vec<Anomaly> }
 impl Index {
-    pub fn at_offset(&self, off: u64) -> Option<RecIdx>;  // dichotomie : synchronisation de la vue hexa
+    pub fn at_offset(&self, off: u64) -> Option<RecIdx>;  // binary search, for hex view sync
 }
 ```
 
-Le passage d'indexation fait trois choses à la fois :
+The indexing pass does three things at once:
 
-- il note chaque enregistrement ;
-- il resynchronise après un octet inattendu, en sautant au `0x5A` suivant et en enregistrant une anomalie ;
-- il construit la hiérarchie avec une pile de Begin/End, en lisant au passage les 8 octets de nom des champs Begin.
+- records each record;
+- resynchronizes after an unexpected byte, skipping to the next `0x5A` and recording an anomaly;
+- builds the hierarchy with a Begin/End stack, reading the 8-byte name of Begin fields on the way.
 
-**Mémoire.** Un enregistrement coûte 16 octets. Un fichier de 4 Go avec des champs de 200 octets en moyenne en compte environ 20 millions, soit à peu près 320 Mo d'index. On mesurera sur de vrais fichiers avant d'optimiser. Une piste : stocker l'identifiant sur 2 octets quand il commence par `D3`, ce qui ramène l'enregistrement à 12 octets.
+**Memory.** A record costs 16 bytes. A 4 GB file with 200-byte fields on average holds about 20 million of them, i.e. roughly 320 MB of index. Measure on real files before optimizing. One option: store the ID on 2 bytes when it starts with `D3`, bringing a record down to 12 bytes.
 
-### tree : la hiérarchie
+### tree: the hierarchy
 
 ```rust
 pub struct Node {
     pub kind: NodeKind,
-    pub name: Option<[u8; 8]>,       // nom EBCDIC brut, décodé seulement pour l'affichage
+    pub name: Option<[u8; 8]>,       // raw EBCDIC, decoded for display only
     pub begin: RecIdx,
-    pub end: Option<RecIdx>,         // None si le End manque, avec une anomalie
+    pub end: Option<RecIdx>,         // None if the End is missing (with an anomaly)
     pub parent: Option<NodeId>,
 }
 pub enum NodeKind {
@@ -157,16 +162,16 @@ pub enum NodeKind {
     ActiveEnvironmentGroup, Overlay, PageSegment, Object(ObjectKind), Other(SfId),
 }
 impl Tree {
-    pub fn pages(&self) -> &[NodeId];                    // « aller à la page N »
-    pub fn node_of(&self, rec: RecIdx) -> Option<NodeId>; // fil d'Ariane de la position courante
+    pub fn pages(&self) -> &[NodeId];                     // "go to page N"
+    pub fn node_of(&self, rec: RecIdx) -> Option<NodeId>; // breadcrumb for the current position
 }
 ```
 
-Les nœuds sont rangés dans un `Vec` à plat, chacun pointant vers son parent. Un End sans Begin correspondant, ou un Begin jamais fermé, produit une anomalie, mais l'arbre est quand même construit.
+Nodes live in a flat `Vec`, each pointing to its parent. An End without a matching Begin, or a Begin never closed, yields an anomaly, but the tree is still built.
 
-### decode : le décodage à la demande
+### decode: on-demand decoding
 
-Le décodage n'est appelé que pour les enregistrements visibles ou sélectionnés :
+Only called for visible or selected records:
 
 ```rust
 pub fn decode(data: &[u8], rec: &Record, cp: CodePage) -> Decoded;
@@ -177,7 +182,7 @@ pub struct Part {
     pub role: Role,
     pub label: Cow<'static, str>,
     pub value: Value,
-    pub children: Vec<Part>,          // un triplet contient ses champs
+    pub children: Vec<Part>,          // a triplet holds its fields
 }
 pub enum Role  { Prefix, Introducer, Extension, Field, Triplet, Padding, Unparsed }
 pub enum Value {
@@ -187,12 +192,12 @@ pub enum Value {
 }
 ```
 
-- Le `Role` détermine la couleur de l'encadré.
-- `Unparsed` couvre ce que le registre ne sait pas encore décrire : le décodage est partiel, mais il ne bloque jamais.
-- Les triplets sont lus par une boucle générique : 1 octet de longueur (incluse), 1 octet d'identifiant, puis les données. Un triplet de longueur invalide produit une anomalie, et le reste de la zone passe en `Unparsed`.
-- Les repeating groups (MO:DCA ch. 3) seront décrits dans le registre par un `FieldLen` répété.
+- `Role` sets the box color.
+- `Unparsed` covers what the registry cannot describe yet: decoding may be partial but never blocks.
+- Triplets are read by a generic loop: 1 length byte (inclusive), 1 ID byte, then data. A triplet with an invalid length yields an anomaly, and the rest of the area becomes `Unparsed`.
+- Repeating groups (MO:DCA ch. 3) will be described in the registry by a repeated `FieldLen`.
 
-### search : la recherche incrémentale
+### search: incremental search
 
 ```rust
 pub enum Query {
@@ -204,31 +209,31 @@ impl Searcher<'_> { pub fn advance(&mut self, budget_bytes: usize) -> Vec<Hit>; 
 pub struct Hit { pub rec: RecIdx, pub range: Range<u64> }
 ```
 
-- `SfType`, `Name` et `Page` parcourent l'index ou la hiérarchie : la réponse est quasi immédiate.
-- `Bytes` et `Text` balaient le mmap avec `memchr::memmem`. Chaque occurrence est rattachée à son enregistrement grâce à `Index::at_offset`.
+- `SfType`, `Name` and `Page` walk the index or the tree: near-instant.
+- `Bytes` and `Text` scan the mmap with `memchr::memmem`. Each hit is mapped to its record through `Index::at_offset`.
 
 ### anomaly
 
-`Anomaly { offset: u64, kind: AnomalyKind }` est un type commun à l'enveloppe, à l'index, à la hiérarchie et au décodage. Exemples de `kind` : `MissingCarriageControl`, `BadLength`, `UnmatchedEnd`, `MissingEnd`, `BadExtension`, `BadPadding`, `BadTriplet`.
+`Anomaly { offset: u64, kind: AnomalyKind }` is shared by the envelope, index, tree and decoder. Example kinds: `MissingCarriageControl`, `BadLength`, `UnmatchedEnd`, `MissingEnd`, `BadExtension`, `BadPadding`, `BadTriplet`.
 
-## Prévu dans l'architecture, sans être construit maintenant
+## Planned, not built yet
 
-- **Champs segmentés** (flag bit 2, MO:DCA ch. 3 p. 24) : un même paramètre est réparti sur plusieurs structured fields consécutifs. L'index les marque. Le réassemblage viendra avec les décodeurs OCA, qui en ont besoin.
-- **Décodeurs OCA** (PTOCA, IOCA, GOCA, BCOCA, FOCA) : ce seront des sous-modules de `decode`, choisis par `SfDef::content`. Ils produiront eux aussi des `Part`, ce qui permettra de les afficher en encadrés sans code supplémentaire.
-- **Édition** : le mmap n'est jamais modifié. Les changements seront une liste de remplacements appliqués par-dessus le fichier, et un writer recalculera les longueurs.
-- **Extraction** : on écrira les plages d'octets d'un `Node` (une page, une ressource) à travers ce même writer.
-- **Rendu** : il ira dans un crate séparé, `afpeek-render`, à cause de ses dépendances lourdes.
+- **Segmented fields** (flag bit 2, MO:DCA ch. 3 p. 24): one parameter spread over consecutive structured fields. The index flags them; reassembly comes with the OCA decoders that need it.
+- **OCA decoders** (PTOCA, IOCA, GOCA, BCOCA, FOCA): submodules of `decode`, selected by `SfDef::content`. They also produce `Part`s, so they show up as boxes with no extra UI code.
+- **Editing**: the mmap is never modified. Changes will be a list of replacements overlaid on the file, and a writer will recompute lengths.
+- **Extraction**: writing a `Node`'s byte ranges (a page, a resource) through the same writer.
+- **Rendering**: a separate crate, `afpeek-render`, because of its heavy dependencies.
 
 ## Tests
 
-- **Fichiers synthétiques** : un constructeur de structured fields, réservé aux tests, fabrique des cas précis (extension, padding, triplets, Begin sans End, octets parasites).
-- **Vrais fichiers** : on les place dans `tests/data/private/`, un dossier non versionné, car ils peuvent contenir des données de clients. Les tests qui s'en servent sont ignorés quand le dossier est vide.
+- **Synthetic files**: a test-only structured field builder produces precise cases (extension, padding, triplets, Begin without End, stray bytes).
+- **Real files**: placed in `tests/data/private/`, which is not tracked since they may contain customer data. Tests using them are skipped when the folder is empty.
 
-## Ordre de construction
+## Build order
 
-1. **Registre, première version** : les noms de tous les SF et triplets (tables 53 et 55 du MO:DCA), `sf_type`, `sf_category`. Dans le TUI, l'acronyme et le nom remplacent l'identifiant brut.
-2. **`SfLayout` et le constructeur de tests** : extension et padding, avec leurs anomalies. L'index existant passe sur `Record`.
-3. **Enveloppe et index incrémental** : `detect`, la variante RDW, `IndexBuilder::advance`, l'indexation dans un thread du TUI et une barre de progression.
-4. **Hiérarchie** : la pile Begin/End dans le passage d'indexation, les noms EBCDIC (`ebcdic`), l'arbre dans le TUI et « aller à la page N ».
-5. **Décodage** : `decode` et les triplets génériques, puis la syntaxe complète d'une première série de champs (BDT, BPG, BRS, BR, IPS, MCF, MPS, IOB, BNG…). Dans le TUI, la vue hexa avec les encadrés, la vue d'interprétation synchronisée et la fiche d'info.
-6. **Recherche** : `Searcher` et sa saisie dans le TUI.
+1. ~~**Registry, first version**: names of all SFs and triplets, `SfType`, `SfCategory`; acronym and name in the TUI.~~ Done.
+2. **`SfLayout` and the test builder**: extension and padding, with their anomalies. The existing index moves to `Record`.
+3. **Envelope and incremental index**: `detect`, the RDW variant, `IndexBuilder::advance`, indexing in a TUI thread with a progress bar.
+4. **Hierarchy**: the Begin/End stack in the indexing pass, EBCDIC names (`ebcdic`), the tree in the TUI and "go to page N".
+5. **Decoding**: `decode` and generic triplets, then the full syntax of a first set of fields (BDT, BPG, BRS, IPS, MCF, MPS, IOB, BNG…). In the TUI, the hex view with boxes, the synchronized decoded view and the info sheet.
+6. **Search**: `Searcher` and its input in the TUI.

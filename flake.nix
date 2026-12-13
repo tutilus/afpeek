@@ -1,5 +1,5 @@
 {
-  description = "afpeek : explorateur de fichiers AFP (MO:DCA)";
+  description = "afpeek: AFP (MO:DCA) file explorer";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -24,7 +24,7 @@
             }
           )
         );
-      # Version de Rust fixée par rust-toolchain.toml, résolue via flake.lock.
+      # Rust version pinned by rust-toolchain.toml, resolved through flake.lock.
       toolchainFor = pkgs: pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
     in
     {

@@ -1,0 +1,58 @@
+# afpeek
+
+**afpeek** (AFP + peek) is an explorer for AFP (MO:DCA) print files. It starts as a terminal UI that covers what AFP Lookup, AFP Explorer and AFP Dump do.
+
+> Work in progress. The TUI currently lists a file's structured fields with their acronym and name.
+
+## Goals
+
+Explore an AFP file and identify what it is made of:
+
+- each structured field shown with **colored boxes per part** (introducer, data, triplets);
+- an **info sheet** for each field (name, role, decoded value);
+- two synchronized side-by-side views: **raw hex** and **decoded fields**.
+
+Requirements:
+
+1. **Fast**, startup included.
+2. **Multi-GB files**: the file is never fully loaded in memory.
+3. **Search** by structured field type, resource name, hex or text pattern (EBCDIC and ASCII), page or document.
+
+Planned, in order: editing AFP files, extracting parts (resources, pages), rendering pages and resources, a CLI, an MCP server for AI-driven AFP handling.
+
+## Getting started
+
+Rust (edition 2024), Cargo workspace, reproducible environment through `flake.nix`. The Rust version is pinned by `rust-toolchain.toml` and resolved by `rust-overlay`, itself locked in `flake.lock`. To change it: `nix flake update rust-overlay`.
+
+```sh
+nix develop                          # dev shell (or direnv: .envrc has `use flake`)
+cargo build
+cargo test --workspace
+cargo test -p afpeek-core index::    # one module; append a test name to run a single test
+cargo clippy --workspace --all-targets
+cargo fmt --all
+cargo run -p afpeek-tui -- file.afp
+nix build                            # reproducible package → ./result/bin/afpeek
+nix run . -- file.afp
+```
+
+- `nix build` uses `Cargo.lock`: keep it up to date after any dependency change.
+- Flakes only see files tracked by git: `git add` new files before `nix build`.
+
+## Layout
+
+One repository, several crates:
+
+- `crates/afpeek-core`: the AFP library, with no UI dependency, designed to be published and reused on its own. Modules: `file` (memory mapping), `introducer` (8-byte SFI), `index` (single pass producing entries and anomalies), `registry` (structured field and triplet names from the references).
+- `crates/afpeek-tui`: the `afpeek` binary (ratatui + crossterm).
+
+Future frontends (`afpeek-cli`, `afpeek-mcp`) and rendering (`afpeek-render`) will join the workspace the same way. The library will only move to its own repository if an external project needs an independent release cycle, using `git subtree split` or `git filter-repo --subdirectory-filter crates/afpeek-core` to keep its history.
+
+## Documentation
+
+- [`docs/architecture.md`](docs/architecture.md): `afpeek-core` modules and types, build order.
+- [`docs/references.md`](docs/references.md): the AFP specifications used, where to find each topic, format notes.
+
+## License
+
+Licensed under either of [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at your option.
