@@ -1,0 +1,357 @@
+//! Data-driven registry of structured fields and triplets (names only for now).
+//!
+//! Static tables built from the AFPC references (see `docs/references.md`):
+//! MO:DCA tables 53 and 55, FOCA tables 22 and 23, Line Data appendix B,
+//! type and category codes from MO:DCA ch. 3.
+
+mod sf_table;
+mod triplet_table;
+
+use std::borrow::Cow;
+
+use crate::introducer::SfId;
+
+use sf_table::SF_DEFS;
+use triplet_table::TRIPLET_DEFS;
+
+/// AFPC reference document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpecDoc {
+    Modca,
+    Foca,
+    LineData,
+}
+
+impl SpecDoc {
+    pub fn title(self) -> &'static str {
+        match self {
+            SpecDoc::Modca => "MO:DCA Reference",
+            SpecDoc::Foca => "FOCA Reference",
+            SpecDoc::LineData => "AFP Programming Guide and Line Data Reference",
+        }
+    }
+}
+
+/// Where a definition lives: document and printed page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Spec {
+    pub doc: SpecDoc,
+    pub page: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Status {
+    Current,
+    /// "(C)": kept for compatibility with earlier formats.
+    Coexistence,
+    /// "(O)": should no longer be generated.
+    Obsolete,
+    /// "(R)": removed from the architecture.
+    Retired,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct SfDef {
+    pub id: SfId,
+    pub acronym: &'static str,
+    pub name: &'static str,
+    pub status: Status,
+    pub spec: Spec,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct TripletDef {
+    pub id: u8,
+    pub name: &'static str,
+    pub status: Status,
+    pub spec: Spec,
+}
+
+pub fn sf(id: SfId) -> Option<&'static SfDef> {
+    SF_DEFS
+        .binary_search_by_key(&id, |d| d.id)
+        .ok()
+        .map(|i| &SF_DEFS[i])
+}
+
+/// Case-insensitive.
+pub fn sf_by_acronym(acronym: &str) -> Option<&'static SfDef> {
+    SF_DEFS
+        .iter()
+        .find(|d| d.acronym.eq_ignore_ascii_case(acronym))
+}
+
+/// All known structured fields, sorted by ID.
+pub fn sfs() -> &'static [SfDef] {
+    SF_DEFS
+}
+
+/// First current definition; see [`triplet_variants`] for all of them.
+pub fn triplet(id: u8) -> Option<&'static TripletDef> {
+    triplet_variants(id).first()
+}
+
+/// All definitions of an ID, current first. The right one depends on context (e.g. fonts).
+pub fn triplet_variants(id: u8) -> &'static [TripletDef] {
+    let start = TRIPLET_DEFS.partition_point(|d| d.id < id);
+    let end = TRIPLET_DEFS.partition_point(|d| d.id <= id);
+    &TRIPLET_DEFS[start..end]
+}
+
+/// All known triplets, sorted by ID.
+pub fn triplets() -> &'static [TripletDef] {
+    TRIPLET_DEFS
+}
+
+/// Function from the ID's type code (MO:DCA ch. 3, table 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SfType {
+    Attribute,
+    CopyCount,
+    Descriptor,
+    Control,
+    Begin,
+    End,
+    Map,
+    Position,
+    Process,
+    Include,
+    Migration,
+    Variable,
+    Link,
+    Data,
+    /// Not defined by MO:DCA (FOCA and line data use others).
+    Other(u8),
+}
+
+static TYPE_CODES: &[(u8, SfType, &str)] = &[
+    (0xA0, SfType::Attribute, "Attribute"),
+    (0xA2, SfType::CopyCount, "Copy Count"),
+    (0xA6, SfType::Descriptor, "Descriptor"),
+    (0xA7, SfType::Control, "Control"),
+    (0xA8, SfType::Begin, "Begin"),
+    (0xA9, SfType::End, "End"),
+    (0xAB, SfType::Map, "Map"),
+    (0xAC, SfType::Position, "Position"),
+    (0xAD, SfType::Process, "Process"),
+    (0xAF, SfType::Include, "Include"),
+    (0xB1, SfType::Migration, "Migration"),
+    (0xB2, SfType::Variable, "Variable"),
+    (0xB4, SfType::Link, "Link"),
+    (0xEE, SfType::Data, "Data"),
+];
+
+impl SfType {
+    pub fn of(id: SfId) -> Self {
+        Self::from_code(id.type_code())
+    }
+
+    pub fn from_code(code: u8) -> Self {
+        TYPE_CODES
+            .iter()
+            .find(|(c, _, _)| *c == code)
+            .map_or(SfType::Other(code), |&(_, t, _)| t)
+    }
+
+    pub fn name(self) -> Option<&'static str> {
+        TYPE_CODES
+            .iter()
+            .find(|(_, t, _)| *t == self)
+            .map(|&(_, _, n)| n)
+    }
+}
+
+/// Component from the ID's category code, shared by a Begin and its End (MO:DCA ch. 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SfCategory(pub u8);
+
+static CATEGORY_CODES: &[(u8, &str)] = &[
+    (0x5F, "Page Segment"),
+    (0x6B, "Object Area"),
+    (0x7B, "IM Image"),
+    (0x88, "Medium"),
+    (0x8A, "Coded Font"),
+    (0x90, "Process Element"),
+    (0x92, "Object Container"),
+    (0x9B, "Presentation Text"),
+    (0xA5, "Print File"),
+    (0xA7, "Index"),
+    (0xA8, "Document"),
+    (0xAD, "Page Group"),
+    (0xAF, "Page"),
+    (0xBB, "Graphics"),
+    (0xC3, "Data Resource"),
+    (0xC4, "Document Environment Group"),
+    (0xC6, "Resource Group"),
+    (0xC7, "Object Environment Group"),
+    (0xC9, "Active Environment Group"),
+    (0xCC, "Medium Map"),
+    (0xCD, "Form Map"),
+    (0xCE, "Name Resource"),
+    (0xD8, "Page Overlay"),
+    (0xD9, "Resource Environment Group"),
+    (0xDC, "Preprinted Form Overlay"),
+    (0xDF, "Overlay"),
+    (0xEA, "Data Suppression"),
+    (0xEB, "Bar Code"),
+    (0xEE, "No Operation"),
+    (0xFB, "Image"),
+];
+
+impl SfCategory {
+    pub fn of(id: SfId) -> Self {
+        SfCategory(id.category_code())
+    }
+
+    pub fn name(self) -> Option<&'static str> {
+        CATEGORY_CODES
+            .iter()
+            .find(|(c, _)| *c == self.0)
+            .map(|&(_, n)| n)
+    }
+}
+
+/// Registry name, or `type / category` for unknown IDs (e.g. `Begin / X'01'`).
+pub fn display_name(id: SfId) -> Cow<'static, str> {
+    if let Some(def) = sf(id) {
+        return Cow::Borrowed(def.name);
+    }
+    let ty = SfType::of(id)
+        .name()
+        .map_or_else(|| format!("X'{:02X}'", id.type_code()), str::to_owned);
+    let cat = SfCategory::of(id)
+        .name()
+        .map_or_else(|| format!("X'{:02X}'", id.category_code()), str::to_owned);
+    Cow::Owned(format!("{ty} / {cat}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BPG: SfId = SfId([0xD3, 0xA8, 0xAF]);
+
+    #[test]
+    fn sf_table_is_strictly_sorted() {
+        assert!(SF_DEFS.windows(2).all(|w| w[0].id < w[1].id));
+    }
+
+    #[test]
+    fn sf_table_has_all_sources() {
+        let count = |doc| SF_DEFS.iter().filter(|d| d.spec.doc == doc).count();
+        assert_eq!(count(SpecDoc::Modca), 98, "MO:DCA table 53");
+        assert_eq!(count(SpecDoc::Foca), 19, "FOCA table 22, minus NOP");
+        assert_eq!(
+            count(SpecDoc::LineData),
+            15,
+            "Line Data appendix B, minus MO:DCA"
+        );
+    }
+
+    #[test]
+    fn sf_ids_are_in_modca_class() {
+        assert!(SF_DEFS.iter().all(|d| d.id.class_code() == 0xD3));
+    }
+
+    #[test]
+    fn sf_acronyms_are_unique() {
+        let mut acronyms: Vec<_> = SF_DEFS.iter().map(|d| d.acronym).collect();
+        acronyms.sort_unstable();
+        let total = acronyms.len();
+        acronyms.dedup();
+        assert_eq!(acronyms.len(), total);
+    }
+
+    #[test]
+    fn begin_and_end_pairs_share_category() {
+        for begin in SF_DEFS.iter().filter(|d| SfType::of(d.id) == SfType::Begin) {
+            let end = SfId([0xD3, 0xA9, begin.id.category_code()]);
+            assert!(sf(end).is_some(), "no End for {}", begin.acronym);
+        }
+    }
+
+    #[test]
+    fn modca_type_codes_are_known() {
+        for d in SF_DEFS.iter().filter(|d| d.spec.doc == SpecDoc::Modca) {
+            assert!(
+                !matches!(SfType::of(d.id), SfType::Other(_)),
+                "unknown type for {}",
+                d.acronym
+            );
+        }
+    }
+
+    #[test]
+    fn lookup_by_id() {
+        let bpg = sf(BPG).unwrap();
+        assert_eq!(bpg.acronym, "BPG");
+        assert_eq!(bpg.name, "Begin Page");
+        assert_eq!(bpg.status, Status::Current);
+        assert_eq!(
+            bpg.spec,
+            Spec {
+                doc: SpecDoc::Modca,
+                page: 164
+            }
+        );
+
+        let bfn = sf(SfId([0xD3, 0xA8, 0x89])).unwrap();
+        assert_eq!((bfn.acronym, bfn.spec.doc), ("BFN", SpecDoc::Foca));
+
+        let lnd = sf(SfId([0xD3, 0xA6, 0xE7])).unwrap();
+        assert_eq!((lnd.acronym, lnd.spec.doc), ("LND", SpecDoc::LineData));
+
+        assert!(sf(SfId([0xD3, 0x00, 0x00])).is_none());
+    }
+
+    #[test]
+    fn status_is_parsed_from_name_suffix() {
+        let ptd1 = sf_by_acronym("PTD-1").unwrap();
+        assert_eq!(ptd1.name, "Presentation Text Descriptor Format-1");
+        assert_eq!(ptd1.status, Status::Coexistence);
+        assert_eq!(sf_by_acronym("CTC").unwrap().status, Status::Obsolete);
+    }
+
+    #[test]
+    fn lookup_by_acronym_ignores_case() {
+        assert_eq!(sf_by_acronym("bpg").unwrap().id, BPG);
+        assert!(sf_by_acronym("XYZ").is_none());
+    }
+
+    #[test]
+    fn triplet_table_is_sorted_current_first() {
+        assert!(TRIPLET_DEFS.windows(2).all(|w| {
+            let retired = |d: &TripletDef| d.status == Status::Retired;
+            (w[0].id, retired(&w[0])) <= (w[1].id, retired(&w[1]))
+        }));
+    }
+
+    #[test]
+    fn triplet_lookup_prefers_current_definition() {
+        assert_eq!(triplet(0x02).unwrap().name, "Fully Qualified Name");
+        assert_eq!(triplet(0x10).unwrap().name, "Object Classification");
+        assert_eq!(triplet_variants(0x10).len(), 2);
+        assert_eq!(triplet_variants(0x10)[1].status, Status::Retired);
+        // X'63': retired in MO:DCA, current in FOCA.
+        assert_eq!(triplet(0x63).unwrap().spec.doc, SpecDoc::Foca);
+        assert!(triplet(0x03).is_none());
+        assert!(triplet_variants(0x03).is_empty());
+    }
+
+    #[test]
+    fn type_and_category() {
+        assert_eq!(SfType::of(BPG), SfType::Begin);
+        assert_eq!(SfType::Begin.name(), Some("Begin"));
+        assert_eq!(SfCategory::of(BPG).name(), Some("Page"));
+        assert_eq!(SfType::from_code(0x8C), SfType::Other(0x8C));
+        assert_eq!(SfType::Other(0x8C).name(), None);
+        assert_eq!(SfCategory(0x00).name(), None);
+    }
+
+    #[test]
+    fn display_name_falls_back_on_type_and_category() {
+        assert_eq!(display_name(BPG), "Begin Page");
+        assert_eq!(display_name(SfId([0xD3, 0xA8, 0x01])), "Begin / X'01'");
+        assert_eq!(display_name(SfId([0xD3, 0x01, 0xAF])), "X'01' / Page");
+    }
+}

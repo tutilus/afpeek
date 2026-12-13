@@ -1,15 +1,32 @@
-//! Introducer de structured field (SFI) : les 8 octets qui suivent le `0x5A`.
+//! Structured Field Introducer (SFI): the 8 bytes after `0x5A`.
 
 use std::fmt;
 
-/// Octet de contrôle (carriage control) qui précède chaque structured field.
+/// Carriage control byte preceding each structured field.
 pub const CARRIAGE_CONTROL: u8 = 0x5A;
-/// Taille fixe de l'introducer, sans le `0x5A` ni l'éventuelle extension.
+/// Introducer length, excluding `0x5A` and any extension.
 pub const INTRODUCER_LEN: usize = 8;
 
-/// Identifiant de structured field sur 3 octets (`D3 tt cc`).
+/// 3-byte structured field identifier (`D3 tt cc`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SfId(pub [u8; 3]);
+
+impl SfId {
+    /// Class code (byte 1): `D3` for MO:DCA.
+    pub fn class_code(self) -> u8 {
+        self.0[0]
+    }
+
+    /// Type code (byte 2): Begin, End, Descriptor, Data…
+    pub fn type_code(self) -> u8 {
+        self.0[1]
+    }
+
+    /// Category code (byte 3): the component built (page, document…).
+    pub fn category_code(self) -> u8 {
+        self.0[2]
+    }
+}
 
 impl fmt::Debug for SfId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -24,10 +41,10 @@ impl fmt::Display for SfId {
     }
 }
 
-/// Introducer décodé.
+/// Decoded introducer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Introducer {
-    /// Longueur annoncée : introducer + extension + données + padding, sans le `0x5A`.
+    /// Introducer + extension + data + padding, excluding `0x5A`.
     pub length: u16,
     pub id: SfId,
     pub flags: u8,
@@ -35,14 +52,14 @@ pub struct Introducer {
 }
 
 impl Introducer {
-    /// Bit 0 (MSB) : une extension suit l'introducer.
+    /// Bit 0 (MSB): an extension follows the introducer.
     pub const FLAG_EXTENSION: u8 = 0x80;
-    /// Bit 2 : le champ est segmenté.
+    /// Bit 2: the data is segmented.
     pub const FLAG_SEGMENTED: u8 = 0x20;
-    /// Bit 4 : les données se terminent par du padding.
+    /// Bit 4: the data ends with padding.
     pub const FLAG_PADDING: u8 = 0x08;
 
-    /// Décode les 8 octets d'introducer (sans le `0x5A`).
+    /// Parses the 8 introducer bytes (without `0x5A`).
     pub fn parse(bytes: &[u8]) -> Option<Self> {
         let b: &[u8; INTRODUCER_LEN] = bytes.get(..INTRODUCER_LEN)?.try_into().ok()?;
         Some(Self {
@@ -72,7 +89,7 @@ mod tests {
 
     #[test]
     fn parse_bpg() {
-        // BPG (Begin Page), longueur 16, sans flag.
+        // BPG (Begin Page), length 16, no flags.
         let raw = [0x00, 0x10, 0xD3, 0xA8, 0xAF, 0x00, 0x00, 0x00];
         let sfi = Introducer::parse(&raw).unwrap();
         assert_eq!(sfi.length, 16);

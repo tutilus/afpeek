@@ -1,11 +1,9 @@
-//! Cœur d'afpeek : lecture, indexation et décodage de fichiers AFP (MO:DCA).
-//!
-//! Aucune dépendance à une interface : le TUI, et plus tard le CLI et le MCP,
-//! s'appuient uniquement sur cette bibliothèque.
+//! Reading, indexing and decoding of AFP (MO:DCA) files, independent of any UI.
 
 pub mod file;
 pub mod index;
 pub mod introducer;
+pub mod registry;
 
 pub use file::AfpFile;
 pub use index::{Anomaly, Index, SfEntry};

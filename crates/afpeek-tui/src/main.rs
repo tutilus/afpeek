@@ -1,9 +1,7 @@
-//! Point d'entrée du TUI : `afpeek <fichier.afp>`.
-//!
-//! Squelette : liste des structured fields indexés. Flèches/j/k pour naviguer,
-//! `q` ou Échap pour quitter.
+//! `afpeek <file.afp>`: lists indexed structured fields.
+//! Arrows/j/k to move, `q` or Esc to quit.
 
-use afpeek_core::{AfpFile, Index};
+use afpeek_core::{AfpFile, Index, registry};
 use anyhow::{Context, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::{
@@ -16,8 +14,8 @@ use ratatui::{
 fn main() -> Result<()> {
     let path = std::env::args()
         .nth(1)
-        .context("usage : afpeek <fichier.afp>")?;
-    let file = AfpFile::open(&path).with_context(|| format!("ouverture de {path}"))?;
+        .context("usage: afpeek <file.afp>")?;
+    let file = AfpFile::open(&path).with_context(|| format!("opening {path}"))?;
     let index = Index::build(file.bytes());
 
     let mut terminal = ratatui::init();
@@ -30,7 +28,7 @@ fn run(terminal: &mut DefaultTerminal, path: &str, index: &Index) -> Result<()> 
     let mut state = ListState::default().with_selected(Some(0));
     loop {
         terminal.draw(|frame| {
-            // Seules les lignes visibles sont construites : la liste peut compter des millions d'entrées.
+            // Build visible rows only: the index may hold millions of entries.
             let height = frame.area().height.saturating_sub(2) as usize;
             let selected = state.selected().unwrap_or(0);
             let start = selected.saturating_sub(height.saturating_sub(1));
@@ -40,9 +38,14 @@ fn run(terminal: &mut DefaultTerminal, path: &str, index: &Index) -> Result<()> 
                 .skip(start)
                 .take(height)
                 .map(|e| {
+                    let acronym = registry::sf(e.id).map_or("?", |d| d.acronym);
                     Line::from(format!(
-                        "{:>12X}  {}  len={:>5}  flags={:02X}",
-                        e.offset, e.id, e.length, e.flags
+                        "{:>12X}  {}  {acronym:<6} {:<40}  len={:>5}  flags={:02X}",
+                        e.offset,
+                        e.id,
+                        registry::display_name(e.id),
+                        e.length,
+                        e.flags
                     ))
                 })
                 .collect();

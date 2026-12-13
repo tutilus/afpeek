@@ -1,6 +1,6 @@
 [package]
 name = "afpeek-core"
-description = "Bibliothèque d'analyse de fichiers AFP (MO:DCA), indépendante de toute interface"
+description = "UI-independent library for reading and exploring AFP (MO:DCA) files"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

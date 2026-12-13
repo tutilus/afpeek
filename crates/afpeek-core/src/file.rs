@@ -1,5 +1,4 @@
-//! Ouverture d'un fichier AFP par mappage mémoire : le fichier n'est jamais
-//! chargé entièrement, le système charge les pages à la demande.
+//! Memory-mapped AFP file: pages are loaded on demand, never the whole file.
 
 use std::{fs::File, io, path::Path};
 
@@ -12,9 +11,8 @@ pub struct AfpFile {
 impl AfpFile {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let file = File::open(path)?;
-        // SAFETY : le fichier est ouvert en lecture seule. S'il est modifié par un
-        // autre processus pendant la lecture, le contenu vu peut être incohérent :
-        // c'est accepté pour un outil d'exploration.
+        // SAFETY: read-only mapping. A concurrent writer may show inconsistent
+        // content, which is acceptable for an explorer.
         let mmap = unsafe { Mmap::map(&file)? };
         Ok(Self { mmap })
     }

@@ -1,32 +1,31 @@
-//! Index léger : un passage sur le fichier qui note la position de chaque
-//! structured field, sans décoder ses données.
+//! Lightweight index: one pass recording each structured field's position, without decoding it.
 
 use crate::introducer::{CARRIAGE_CONTROL, INTRODUCER_LEN, Introducer, SfId};
 
-/// Entrée d'index d'un structured field.
+/// Index entry for one structured field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SfEntry {
-    /// Position du `0x5A` dans le fichier.
+    /// Offset of the `0x5A`.
     pub offset: u64,
     pub id: SfId,
-    /// Longueur annoncée par l'introducer (sans le `0x5A`).
+    /// Length from the introducer (excluding `0x5A`).
     pub length: u16,
     pub flags: u8,
 }
 
 impl SfEntry {
-    /// Taille totale occupée dans le fichier, `0x5A` compris.
+    /// Bytes occupied in the file, `0x5A` included.
     pub fn span(&self) -> u64 {
         1 + u64::from(self.length)
     }
 }
 
-/// Problème rencontré pendant l'indexation. L'indexation continue après.
+/// Problem found while indexing; indexing carries on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Anomaly {
-    /// Octet attendu `0x5A` absent ; on a sauté jusqu'au `0x5A` suivant.
+    /// Expected `0x5A` missing; skipped to the next one.
     MissingCarriageControl { offset: u64, skipped: u64 },
-    /// Longueur incompatible avec l'introducer ou dépassant la fin du fichier.
+    /// Length shorter than the introducer or past end of file.
     BadLength { offset: u64, length: u16 },
 }
 
@@ -37,7 +36,7 @@ pub struct Index {
 }
 
 impl Index {
-    /// Indexe un fichier AFP dont chaque structured field commence par `0x5A`.
+    /// Indexes a file whose structured fields all start with `0x5A`.
     pub fn build(data: &[u8]) -> Self {
         let mut index = Index::default();
         let mut pos = 0usize;

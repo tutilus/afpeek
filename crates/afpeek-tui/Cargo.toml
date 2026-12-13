@@ -1,6 +1,6 @@
 [package]
 name = "afpeek-tui"
-description = "Explorateur TUI de fichiers AFP"
+description = "Terminal explorer for AFP (MO:DCA) files"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
