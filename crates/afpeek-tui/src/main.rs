@@ -33,7 +33,7 @@ fn run(terminal: &mut DefaultTerminal, path: &str, index: &Index) -> Result<()> 
             let selected = state.selected().unwrap_or(0);
             let start = selected.saturating_sub(height.saturating_sub(1));
             let items: Vec<Line> = index
-                .entries
+                .records
                 .iter()
                 .skip(start)
                 .take(height)
@@ -51,7 +51,7 @@ fn run(terminal: &mut DefaultTerminal, path: &str, index: &Index) -> Result<()> 
                 .collect();
             let title = format!(
                 " {path} — {} structured fields, {} anomalies ",
-                index.entries.len(),
+                index.records.len(),
                 index.anomalies.len()
             );
             let list = List::new(items)
@@ -65,7 +65,7 @@ fn run(terminal: &mut DefaultTerminal, path: &str, index: &Index) -> Result<()> 
             if key.kind != KeyEventKind::Press {
                 continue;
             }
-            let last = index.entries.len().saturating_sub(1);
+            let last = index.records.len().saturating_sub(1);
             let sel = state.selected().unwrap_or(0);
             match key.code {
                 KeyCode::Char('q') | KeyCode::Esc => return Ok(()),

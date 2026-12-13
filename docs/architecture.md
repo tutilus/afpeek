@@ -51,7 +51,7 @@ The envelope only splits: it yields each record's range, which the index uses to
 
 ### introducer
 
-`Introducer` and `SfId` exist. `SfLayout` splits a structured field into physical parts (MO:DCA ch. 3, p. 24):
+`SfLayout` splits a structured field into physical parts (MO:DCA ch. 3, p. 24):
 
 ```rust
 pub struct SfLayout {
@@ -62,10 +62,10 @@ pub struct SfLayout {
     pub padding: Option<Range<u64>>,     // flag bit 4; length in the last byte,
                                          // or in the 2 bytes before a final X'00'
 }
-impl SfLayout { pub fn compute(data: &[u8], rec: &Record) -> (SfLayout, Vec<Anomaly>); }
+impl SfLayout { pub fn compute(file: &[u8], rec: &Record) -> (SfLayout, Vec<Anomaly>); }
 ```
 
-Computed on demand, since the padding length requires reading the end of the field.
+Computed on demand, since the padding length requires reading the end of the field. Inconsistent lengths are reported and clamped, so every range stays inside the file; a zero extension length still covers its own length byte.
 
 ### registry: data-driven field descriptions
 
@@ -232,7 +232,7 @@ pub struct Hit { pub rec: RecIdx, pub range: Range<u64> }
 ## Build order
 
 1. ~~**Registry, first version**: names of all SFs and triplets, `SfType`, `SfCategory`; acronym and name in the TUI.~~ Done.
-2. **`SfLayout` and the test builder**: extension and padding, with their anomalies. The existing index moves to `Record`.
+2. ~~**`SfLayout` and the test builder**: extension and padding, with their anomalies; the index moves to `Record` and the shared `Anomaly` type.~~ Done.
 3. **Envelope and incremental index**: `detect`, the RDW variant, `IndexBuilder::advance`, indexing in a TUI thread with a progress bar.
 4. **Hierarchy**: the Begin/End stack in the indexing pass, EBCDIC names (`ebcdic`), the tree in the TUI and "go to page N".
 5. **Decoding**: `decode` and generic triplets, then the full syntax of a first set of fields (BDT, BPG, BRS, IPS, MCF, MPS, IOB, BNG…). In the TUI, the hex view with boxes, the synchronized decoded view and the info sheet.
