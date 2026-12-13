@@ -1,0 +1,16 @@
+[package]
+name = "afpeek-tui"
+description = "Explorateur TUI de fichiers AFP"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "afpeek"
+path = "src/main.rs"
+
+[dependencies]
+afpeek-core.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+anyhow.workspace = true

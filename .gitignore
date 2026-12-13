@@ -1,0 +1,6 @@
+/target
+/result
+/.direnv
+/docs/references/*.pdf
+/tests/data/private/
+/crates/*/tests/data/private/

@@ -1,0 +1,9 @@
+[package]
+name = "afpeek-core"
+description = "Bibliothèque d'analyse de fichiers AFP (MO:DCA), indépendante de toute interface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+memmap2.workspace = true
