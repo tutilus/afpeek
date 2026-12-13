@@ -213,6 +213,9 @@ impl SfCategory {
 
 /// Registry name, or `type / category` for unknown IDs (e.g. `Begin / X'01'`).
 pub fn display_name(id: SfId) -> Cow<'static, str> {
+    if id == SfId::LINE_DATA {
+        return Cow::Borrowed("Line Record");
+    }
     if let Some(def) = sf(id) {
         return Cow::Borrowed(def.name);
     }
@@ -351,6 +354,7 @@ mod tests {
     #[test]
     fn display_name_falls_back_on_type_and_category() {
         assert_eq!(display_name(BPG), "Begin Page");
+        assert_eq!(display_name(SfId::LINE_DATA), "Line Record");
         assert_eq!(display_name(SfId([0xD3, 0xA8, 0x01])), "Begin / X'01'");
         assert_eq!(display_name(SfId([0xD3, 0x01, 0xAF])), "X'01' / Page");
     }

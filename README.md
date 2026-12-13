@@ -43,7 +43,7 @@ nix run . -- file.afp
 
 One repository, several crates:
 
-- `crates/afpeek-core`: the AFP library, with no UI dependency, designed to be published and reused on its own. Modules: `file` (memory mapping), `introducer` (8-byte SFI), `index` (single pass producing entries and anomalies), `registry` (structured field and triplet names from the references).
+- `crates/afpeek-core`: the AFP library, with no UI dependency, designed to be published and reused on its own. Modules: `file` (memory mapping), `envelope` (`0x5A` stream or RDW detection), `introducer` (SFI and field layout), `index` (incremental single pass producing records and anomalies), `anomaly`, `registry` (structured field and triplet names from the references). `cargo run --release -p afpeek-core --example index -- file.afp` prints indexing statistics.
 - `crates/afpeek-tui`: the `afpeek` binary (ratatui + crossterm).
 
 Future frontends (`afpeek-cli`, `afpeek-mcp`) and rendering (`afpeek-render`) will join the workspace the same way. The library will only move to its own repository if an external project needs an independent release cycle, using `git subtree split` or `git filter-repo --subdirectory-filter crates/afpeek-core` to keep its history.

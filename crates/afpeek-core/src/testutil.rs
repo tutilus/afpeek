@@ -96,3 +96,12 @@ impl SfBuilder {
 
 pub const BPG: [u8; 3] = [0xD3, 0xA8, 0xAF];
 pub const EPG: [u8; 3] = [0xD3, 0xA9, 0xAF];
+
+/// Wraps `body` in an RDW.
+pub fn rdw(body: &[u8]) -> Vec<u8> {
+    let len = u16::try_from(body.len() + 4).expect("record too long");
+    let mut rec = len.to_be_bytes().to_vec();
+    rec.extend_from_slice(&[0, 0]);
+    rec.extend_from_slice(body);
+    rec
+}

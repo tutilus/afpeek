@@ -39,15 +39,15 @@ External dependencies: `memmap2`, and `memchr` for search.
 AFP files do not all share the same envelope:
 
 - **Structured field stream**: each record starts with `0x5A`, followed by an introducer whose length gives the next record's position. The most common case.
-- **Length-prefixed records** (RDW, from z/OS variable-format transfers): each record is preceded by a 4-byte length prefix, then the `0x5A`.
+- **Length-prefixed records** (RDW, from z/OS variable-format transfers): each record is preceded by a 4-byte RDW (2-byte length including itself, 2 zero bytes), then the `0x5A`. Records not starting with `0x5A` are line data. Empty records (RDW length 4) are allowed.
 - **Mixed documents** (Line Data ch. 4, p. 39, "X'5A' Carriage Control Character"): line data records sit between structured fields. `0x5A` is then a control character telling a structured field from a data line. A data line can only be delimited if the envelope allows it: length prefix, or line separator in stream format (Line Data ch. 2, p. 5).
 
 ```rust
 pub enum Envelope { Sf, Rdw, /* later: LineStream { separator } */ }
-pub fn detect(data: &[u8]) -> Envelope;  // inspects the start of the file
+pub fn detect(data: &[u8]) -> Envelope;
 ```
 
-The envelope only splits: it yields each record's range, which the index uses to advance.
+`detect` walks the first 16 records under each envelope and keeps the one chaining the most valid records (default `Sf`). Under RDW, the RDW frames the record: an introducer length that disagrees is reported, not followed.
 
 ### introducer
 
@@ -118,34 +118,37 @@ pub enum FieldType {
 ### index: single incremental pass
 
 ```rust
-pub struct RecIdx(u32);               // record number in the index
 pub struct Record {                   // 16 bytes
     pub offset: u64,                  // record start (prefix included)
-    pub length: u16,                  // length from the introducer
+    pub length: u16,                  // SF: length from the introducer; line data: data length
     pub id: SfId,                     // SfId::LINE_DATA for a data line
     pub flags: u8,
+    pub prefix: u8,                   // 1 (0x5A), 5 (RDW + 0x5A) or 4 (RDW, line data)
 }
 
 pub struct IndexBuilder<'a> { … }
 impl<'a> IndexBuilder<'a> {
     pub fn new(data: &'a [u8], envelope: Envelope) -> Self;
-    pub fn advance(&mut self, budget_bytes: usize) -> Progress;
-    pub fn snapshot(&self) -> (&Index, &Tree);   // the UI shows what is indexed so far
-    pub fn finish(self) -> (Index, Tree);
+    /// Indexes at least `budget_bytes`, appending to `out`.
+    pub fn advance(&mut self, budget_bytes: usize, out: &mut Index) -> Progress;
 }
 pub struct Index { pub records: Vec<Record>, pub anomalies: Vec<Anomaly> }
 impl Index {
-    pub fn at_offset(&self, off: u64) -> Option<RecIdx>;  // binary search, for hex view sync
+    pub fn build(data: &[u8]) -> Self;                       // detect + index in one go
+    pub fn append(&mut self, chunk: Index);
+    pub fn at_offset(&self, off: u64) -> Option<RecIdx>;  // later: binary search, for hex view sync
 }
 ```
 
-The indexing pass does three things at once:
+`advance` writes into a caller-provided `Index`, so the TUI's indexing thread sends each chunk through a channel and the UI appends it: the index is never held twice.
+
+The indexing pass:
 
 - records each record;
-- resynchronizes after an unexpected byte, skipping to the next `0x5A` and recording an anomaly;
-- builds the hierarchy with a Begin/End stack, reading the 8-byte name of Begin fields on the way.
+- resynchronizes after unrecognized bytes and records an anomaly: next `0x5A` in a stream; under RDW, next valid RDW structured field followed by another valid record (to avoid false positives);
+- later (step 4), builds the hierarchy with a Begin/End stack, reading the 8-byte name of Begin fields on the way.
 
-**Memory.** A record costs 16 bytes. A 4 GB file with 200-byte fields on average holds about 20 million of them, i.e. roughly 320 MB of index. Measure on real files before optimizing. One option: store the ID on 2 bytes when it starts with `D3`, bringing a record down to 12 bytes.
+**Performance and memory.** Measured on synthetic files (`cargo run --release -p afpeek-core --example index -- file.afp`): about 1.8 GB/s from the page cache, for both envelopes. A record costs 16 bytes: a 4 GB file with 200-byte fields on average holds about 20 million of them, i.e. roughly 320 MB of index. If needed, the ID could be stored on 2 bytes when it starts with `D3`, bringing a record down to 12 bytes.
 
 ### tree: the hierarchy
 
@@ -214,7 +217,7 @@ pub struct Hit { pub rec: RecIdx, pub range: Range<u64> }
 
 ### anomaly
 
-`Anomaly { offset: u64, kind: AnomalyKind }` is shared by the envelope, index, tree and decoder. Example kinds: `MissingCarriageControl`, `BadLength`, `UnmatchedEnd`, `MissingEnd`, `BadExtension`, `BadPadding`, `BadTriplet`.
+`Anomaly { offset: u64, kind: AnomalyKind }` is shared by the envelope, index, tree and decoder. Example kinds: `Unrecognized`, `BadLength`, `UnmatchedEnd`, `MissingEnd`, `BadExtension`, `BadPadding`, `BadTriplet`.
 
 ## Planned, not built yet
 
@@ -233,7 +236,7 @@ pub struct Hit { pub rec: RecIdx, pub range: Range<u64> }
 
 1. ~~**Registry, first version**: names of all SFs and triplets, `SfType`, `SfCategory`; acronym and name in the TUI.~~ Done.
 2. ~~**`SfLayout` and the test builder**: extension and padding, with their anomalies; the index moves to `Record` and the shared `Anomaly` type.~~ Done.
-3. **Envelope and incremental index**: `detect`, the RDW variant, `IndexBuilder::advance`, indexing in a TUI thread with a progress bar.
+3. ~~**Envelope and incremental index**: `detect`, the RDW variant, `IndexBuilder::advance`, indexing in a TUI thread with a progress bar.~~ Done.
 4. **Hierarchy**: the Begin/End stack in the indexing pass, EBCDIC names (`ebcdic`), the tree in the TUI and "go to page N".
 5. **Decoding**: `decode` and generic triplets, then the full syntax of a first set of fields (BDT, BPG, BRS, IPS, MCF, MPS, IOB, BNG…). In the TUI, the hex view with boxes, the synchronized decoded view and the info sheet.
 6. **Search**: `Searcher` and its input in the TUI.

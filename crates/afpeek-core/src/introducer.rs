@@ -15,6 +15,9 @@ pub const INTRODUCER_LEN: usize = 8;
 pub struct SfId(pub [u8; 3]);
 
 impl SfId {
+    /// Placeholder ID for line data records (not a structured field).
+    pub const LINE_DATA: SfId = SfId([0, 0, 0]);
+
     /// Class code (byte 1): `D3` for MO:DCA.
     pub fn class_code(self) -> u8 {
         self.0[0]
@@ -89,7 +92,7 @@ impl Introducer {
 /// Physical parts of a structured field, as absolute file ranges (MO:DCA ch. 3, p. 24).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SfLayout {
-    /// The `0x5A`.
+    /// The `0x5A`, plus the RDW if any.
     pub prefix: Range<u64>,
     pub introducer: Range<u64>,
     /// Starts with its own length byte.
@@ -107,7 +110,7 @@ impl SfLayout {
         let byte = |pos: u64| file[pos as usize];
 
         let start = rec.offset.min(file_len);
-        let prefix = start..(start + 1).min(file_len);
+        let prefix = start..(start + u64::from(rec.prefix)).min(file_len);
         let mut end = rec.end();
         if usize::from(rec.length) < INTRODUCER_LEN || end > file_len {
             anomalies.push(Anomaly::new(
@@ -191,7 +194,7 @@ mod tests {
     }
 
     use crate::index::Index;
-    use crate::testutil::{BPG, EPG, Padding, SfBuilder};
+    use crate::testutil::{BPG, EPG, Padding, SfBuilder, rdw};
 
     /// Layout of the last record of `file`.
     fn layout(file: &[u8]) -> (SfLayout, Vec<Anomaly>) {
@@ -223,6 +226,18 @@ mod tests {
         let (l, _) = layout(&file);
         assert_eq!(l.prefix, 17..18);
         assert_eq!(l.data, 26..28);
+    }
+
+    #[test]
+    fn rdw_prefix() {
+        let mut file = rdw(&SfBuilder::new(BPG).data(b"AB").build());
+        file.extend(rdw(&SfBuilder::new(EPG).build()));
+        let index = Index::build(&file);
+        let (l, anomalies) = SfLayout::compute(&file, &index.records[0]);
+        assert_eq!(l.prefix, 0..5);
+        assert_eq!(l.introducer, 5..13);
+        assert_eq!(l.data, 13..15);
+        assert!(anomalies.is_empty());
     }
 
     #[test]
@@ -337,6 +352,7 @@ mod tests {
             length: 100,
             id: SfId(BPG),
             flags: 0,
+            prefix: 1,
         };
         let (l, anomalies) = SfLayout::compute(&file, &rec);
         assert_eq!(l.data, 9..11);

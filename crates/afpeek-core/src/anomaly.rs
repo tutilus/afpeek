@@ -9,8 +9,8 @@ pub struct Anomaly {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnomalyKind {
-    /// Expected `0x5A` missing; `skipped` bytes up to the next one.
-    MissingCarriageControl { skipped: u64 },
+    /// Bytes forming no valid record, skipped up to the next plausible one.
+    Unrecognized { skipped: u64 },
     /// Length shorter than the introducer or past end of file.
     BadLength { length: u16 },
     /// Extension length of 0, or extending past the end of the field.
