@@ -1,0 +1,447 @@
+//! The selected record: hex view with labeled boxes, decoded parts, info sheet.
+//! The hex cursor and the selected part follow each other.
+
+use std::{borrow::Cow, ops::Range};
+
+use afpeek_core::{
+    CodePage, Decoded, Part, PartDef, Record, Role, Value, decode,
+    registry::{
+        Spec,
+        syntax::{INTRODUCER_SPEC, PADDING_SPEC},
+    },
+};
+use crossterm::event::KeyCode;
+use ratatui::{
+    Frame,
+    layout::Rect,
+    style::{Color, Modifier, Style, Stylize},
+    text::{Line, Span},
+    widgets::{Block, List, ListState, Paragraph, Wrap},
+};
+
+/// Bytes per hex row: a multiple of 8 filling the width, at least 8.
+fn bytes_per_row(width: u16) -> usize {
+    // Offset column (12), then 3 columns per byte, a space and 1 per text character.
+    let fit = usize::from(width.saturating_sub(2 + 12 + 1)) / 4;
+    (fit / 8 * 8).max(8)
+}
+
+/// A leaf part as drawn in the hex view.
+struct Leaf {
+    range: Range<u64>,
+    color: Color,
+    label: Cow<'static, str>,
+}
+
+pub struct Detail {
+    /// Index of the record in the index.
+    pub rec: usize,
+    pub decoded: Decoded,
+    range: Range<u64>,
+    leaves: Vec<Leaf>,
+    /// Selected part, as an index in [`Decoded::flatten`].
+    pub selected: usize,
+    pub cursor: u64,
+    hex_top: usize,
+    /// Bytes per hex row, set from the width at each draw.
+    row_len: usize,
+    parts_top: usize,
+}
+
+impl Detail {
+    pub fn new(data: &[u8], rec: usize, record: &Record, cp: CodePage) -> Self {
+        let decoded = decode(data, record, cp);
+        let range = record.offset.min(data.len() as u64)..record.end().min(data.len() as u64);
+        let leaves = leaves(&decoded);
+        // Start on the first field after the introducer, if any.
+        let selected = decoded
+            .flatten()
+            .iter()
+            .position(|&(depth, p)| {
+                depth == 0 && !matches!(p.role, Role::Prefix | Role::Introducer)
+            })
+            .unwrap_or(0);
+        let mut detail = Self {
+            rec,
+            decoded,
+            range,
+            leaves,
+            selected: 0,
+            cursor: 0,
+            hex_top: 0,
+            row_len: 16,
+            parts_top: 0,
+        };
+        detail.select(selected);
+        detail
+    }
+
+    fn len(&self) -> usize {
+        self.decoded.flatten().len()
+    }
+
+    /// Selects a part and moves the cursor to its start.
+    pub fn select(&mut self, i: usize) {
+        let flat = self.decoded.flatten();
+        let Some(&(_, part)) = flat.get(i.min(flat.len().saturating_sub(1))) else {
+            return;
+        };
+        self.cursor = part.range.start;
+        self.selected = i.min(flat.len() - 1);
+    }
+
+    /// Moves the cursor and selects the innermost part under it.
+    pub fn set_cursor(&mut self, offset: u64) {
+        if self.range.is_empty() {
+            return;
+        }
+        self.cursor = offset.clamp(self.range.start, self.range.end - 1);
+        let flat = self.decoded.flatten();
+        if let Some(i) = flat
+            .iter()
+            .rposition(|(_, p)| p.range.contains(&self.cursor))
+        {
+            self.selected = i;
+        }
+    }
+
+    pub fn parts_key(&mut self, code: KeyCode) {
+        let last = self.len().saturating_sub(1);
+        let sel = self.selected;
+        let next = match code {
+            KeyCode::Down | KeyCode::Char('j') => sel + 1,
+            KeyCode::Up | KeyCode::Char('k') => sel.saturating_sub(1),
+            KeyCode::PageDown => sel + 10,
+            KeyCode::PageUp => sel.saturating_sub(10),
+            KeyCode::Home | KeyCode::Char('g') => 0,
+            KeyCode::End | KeyCode::Char('G') => last,
+            _ => return,
+        };
+        self.select(next.min(last));
+    }
+
+    pub fn hex_key(&mut self, code: KeyCode) {
+        let row = self.row_len as i64;
+        let delta = match code {
+            KeyCode::Right | KeyCode::Char('l') => 1,
+            KeyCode::Left | KeyCode::Char('h') => -1,
+            KeyCode::Down | KeyCode::Char('j') => row,
+            KeyCode::Up | KeyCode::Char('k') => -row,
+            KeyCode::PageDown => 8 * row,
+            KeyCode::PageUp => -8 * row,
+            KeyCode::Home | KeyCode::Char('g') => i64::MIN / 2,
+            KeyCode::End | KeyCode::Char('G') => i64::MAX / 2,
+            _ => return,
+        };
+        let target = (self.cursor as i64).saturating_add(delta).max(0) as u64;
+        self.set_cursor(target);
+    }
+
+    pub fn selected_part(&self) -> Option<&Part> {
+        self.decoded.flatten().get(self.selected).map(|&(_, p)| p)
+    }
+
+    pub fn draw_hex(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        block: Block,
+        data: &[u8],
+        cp: CodePage,
+        focused: bool,
+    ) {
+        self.row_len = bytes_per_row(area.width);
+        let row_len = self.row_len as u64;
+        let rows = (self.range.end - self.range.start).div_ceil(row_len) as usize;
+        // Two lines per row: bytes, then the boxes under them.
+        let visible = (area.height.saturating_sub(2) as usize / 2).max(1);
+        let cursor_row = ((self.cursor - self.range.start.min(self.cursor)) / row_len) as usize;
+        self.hex_top = self
+            .hex_top
+            .clamp(cursor_row.saturating_sub(visible - 1), cursor_row)
+            .min(rows.saturating_sub(visible));
+        let selected = self
+            .selected_part()
+            .map(|p| p.range.clone())
+            .unwrap_or(0..0);
+
+        let mut lines = Vec::new();
+        for row in self.hex_top..(self.hex_top + visible).min(rows) {
+            let start = self.range.start + row as u64 * row_len;
+            let end = (start + row_len).min(self.range.end);
+            lines.push(self.byte_line(data, cp, start..end, &selected, focused));
+            lines.push(self.box_line(start..end));
+        }
+        frame.render_widget(Paragraph::new(lines).block(block), area);
+    }
+
+    fn leaf_at(&self, offset: u64) -> Option<&Leaf> {
+        let i = self.leaves.partition_point(|l| l.range.end <= offset);
+        self.leaves.get(i).filter(|l| l.range.contains(&offset))
+    }
+
+    fn byte_line(
+        &self,
+        data: &[u8],
+        cp: CodePage,
+        row: Range<u64>,
+        selected: &Range<u64>,
+        focused: bool,
+    ) -> Line<'static> {
+        let mut spans = vec![Span::from(format!("{:>10X}  ", row.start)).fg(Color::DarkGray)];
+        let mut text = String::new();
+        for off in row.clone() {
+            let byte = data[off as usize];
+            let mut style = Style::new().fg(self.leaf_at(off).map_or(Color::Reset, |l| l.color));
+            if selected.contains(&off) {
+                style = style.add_modifier(Modifier::REVERSED);
+            }
+            if focused && off == self.cursor {
+                style = style.add_modifier(Modifier::UNDERLINED | Modifier::BOLD);
+            }
+            spans.push(Span::styled(format!("{byte:02X}"), style));
+            spans.push(Span::from(" "));
+            let c = cp.char(byte);
+            text.push(if c.is_control() { '·' } else { c });
+        }
+        let pad = 3 * (self.row_len - (row.end - row.start) as usize);
+        spans.push(Span::from(" ".repeat(pad + 1)));
+        spans.push(Span::from(text).fg(Color::DarkGray));
+        Line::from(spans)
+    }
+
+    /// `└─label─┘` under each leaf's bytes; open ends where a leaf spans rows.
+    fn box_line(&self, row: Range<u64>) -> Line<'static> {
+        let mut spans = vec![Span::from(" ".repeat(12))];
+        let first = self.leaves.partition_point(|l| l.range.end <= row.start);
+        for leaf in self.leaves[first..]
+            .iter()
+            .take_while(|l| l.range.start < row.end)
+        {
+            let start = leaf.range.start.max(row.start);
+            let end = leaf.range.end.min(row.end);
+            let width = 3 * (end - start) as usize - 1;
+            let opens = leaf.range.start >= row.start;
+            let closes = leaf.range.end <= row.end;
+            let mut text = String::with_capacity(width);
+            text.push(if opens { '└' } else { '─' });
+            if width >= 2 {
+                let inner = width - 2;
+                let label: String = if opens {
+                    leaf.label.chars().take(inner).collect()
+                } else {
+                    String::new()
+                };
+                text.push_str(&label);
+                text.extend(std::iter::repeat_n('─', inner - label.chars().count()));
+                text.push(if closes { '┘' } else { '─' });
+            }
+            spans.push(Span::from(text).fg(leaf.color));
+            spans.push(Span::from(" "));
+        }
+        Line::from(spans)
+    }
+
+    pub fn draw_parts(&mut self, frame: &mut Frame, area: Rect, block: Block) {
+        let flat = self.decoded.flatten();
+        let height = (area.height.saturating_sub(2) as usize).max(1);
+        self.parts_top = self
+            .parts_top
+            .clamp(self.selected.saturating_sub(height - 1), self.selected)
+            .min(flat.len().saturating_sub(height));
+        let end = (self.parts_top + height).min(flat.len());
+        let items: Vec<Line> = flat[self.parts_top..end]
+            .iter()
+            .map(|&(depth, p)| {
+                let mut line = Line::from("  ".repeat(depth));
+                let style = match p.role {
+                    Role::Unparsed => Style::new().fg(Color::Red),
+                    Role::Field => Style::new(),
+                    _ => Style::new().bold(),
+                };
+                line.push_span(Span::styled(p.label.to_string(), style));
+                let value = match p.value_text() {
+                    v if v.is_empty() => summary(p),
+                    v => v,
+                };
+                if !value.is_empty() {
+                    line.push_span(Span::from(format!("  {value}")).fg(Color::Cyan));
+                }
+                line
+            })
+            .collect();
+        let list = List::new(items)
+            .block(block)
+            .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+        let mut state = ListState::default().with_selected(Some(self.selected - self.parts_top));
+        frame.render_stateful_widget(list, area, &mut state);
+    }
+
+    /// What the references say about the selected part, and the record's anomalies.
+    pub fn info(&self) -> Vec<Line<'static>> {
+        let flat = self.decoded.flatten();
+        let Some(&(depth, part)) = flat.get(self.selected) else {
+            return Vec::new();
+        };
+        // Ancestors, innermost first.
+        let mut ancestors = Vec::new();
+        let mut level = depth;
+        for &(d, p) in flat[..self.selected].iter().rev() {
+            if d < level {
+                ancestors.push(p);
+                level = d;
+            }
+        }
+
+        let size = match part.len() {
+            1 => "1 byte".to_owned(),
+            n => format!("{n} bytes"),
+        };
+        let mut lines = vec![Line::from(vec![
+            Span::from(part.label.to_string()).bold(),
+            Span::from(format!(
+                "  {:X}–{:X}, {size}",
+                part.range.start,
+                part.range.end.saturating_sub(1)
+            ))
+            .fg(Color::DarkGray),
+        ])];
+        match part.def {
+            PartDef::Field(def) => {
+                let presence = if def.mandatory {
+                    "mandatory"
+                } else {
+                    "optional"
+                };
+                let ty = def.ty.name();
+                let ty = if ty.is_empty() {
+                    String::new()
+                } else {
+                    format!("{ty}, ")
+                };
+                lines.push(Line::from(format!(
+                    "Offset {}, {ty}{presence}",
+                    def.offsets()
+                )));
+                lines.push(Line::from(def.meaning));
+            }
+            PartDef::Triplet(def) => {
+                lines.push(Line::from(format!("Triplet, {:?}", def.status)));
+            }
+            PartDef::None => {}
+        }
+        if let Value::Bits { fields, .. } = &part.value {
+            for b in fields {
+                let bits = match b.def.width {
+                    1 => format!("bit {}", b.def.first),
+                    w => format!("bits {}–{}", b.def.first, b.def.first + w - 1),
+                };
+                let value = format!("{:0w$b}", b.value, w = usize::from(b.def.width));
+                let meaning = b.meaning.unwrap_or("?");
+                lines.push(Line::from(format!(
+                    "  {bits} {}: B'{value}' {meaning}",
+                    b.def.name
+                )));
+            }
+        }
+        if let Some(spec) = self.spec(part, &ancestors) {
+            lines.push(
+                Line::from(format!("{}, p. {}", spec.doc.title(), spec.page)).fg(Color::DarkGray),
+            );
+        }
+        for a in &self.decoded.anomalies {
+            lines.push(Line::from(format!("! {:X} {}", a.offset, a.kind)).fg(Color::Red));
+        }
+        lines
+    }
+
+    /// Where the part is defined: its triplet, the introducer, the padding or the field.
+    fn spec(&self, part: &Part, ancestors: &[&Part]) -> Option<Spec> {
+        for p in std::iter::once(part).chain(ancestors.iter().copied()) {
+            match (p.role, p.def) {
+                (_, PartDef::Triplet(def)) => return Some(def.spec),
+                (Role::Introducer | Role::Extension, _) => return Some(INTRODUCER_SPEC),
+                (Role::Padding, _) => return Some(PADDING_SPEC),
+                (Role::Prefix, _) => return None,
+                _ => {}
+            }
+        }
+        self.decoded.def.map(|d| d.spec)
+    }
+
+    pub fn draw_info(&self, frame: &mut Frame, area: Rect, block: Block) {
+        let info = Paragraph::new(self.info())
+            .block(block)
+            .wrap(Wrap { trim: false });
+        frame.render_widget(info, area);
+    }
+}
+
+/// Text values found inside a triplet or a group, such as the name an FQN carries.
+fn summary(part: &Part) -> String {
+    fn walk<'a>(parts: &'a [Part], out: &mut Vec<&'a str>) {
+        for p in parts {
+            if let Value::Text(t) = &p.value {
+                out.push(t);
+            }
+            walk(&p.children, out);
+        }
+    }
+    let mut texts = Vec::new();
+    walk(&part.children, &mut texts);
+    texts
+        .iter()
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("\"{t}\""))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Leaves with their box color: the innermost triplet, group or other non-field
+/// part gives the hue, and neighbours of the same hue alternate shades.
+fn leaves(decoded: &Decoded) -> Vec<Leaf> {
+    fn walk(
+        parts: &[Part],
+        context: Option<Role>,
+        out: &mut Vec<(Range<u64>, Role, Cow<'static, str>)>,
+    ) {
+        for p in parts {
+            let role = match (p.role, context) {
+                (Role::Field, Some(c)) => c,
+                (r, _) => r,
+            };
+            if p.children.is_empty() {
+                out.push((p.range.clone(), role, p.label.clone()));
+            } else {
+                walk(&p.children, Some(role), out);
+            }
+        }
+    }
+    let mut raw = Vec::new();
+    walk(&decoded.parts, None, &mut raw);
+    let mut leaves = Vec::with_capacity(raw.len());
+    let mut previous: Option<(Role, bool)> = None;
+    for (range, role, label) in raw {
+        let light = matches!(previous, Some((r, light)) if r == role && !light);
+        previous = Some((role, light));
+        let [dark, bright] = colors(role);
+        leaves.push(Leaf {
+            range,
+            color: if light { bright } else { dark },
+            label,
+        });
+    }
+    leaves
+}
+
+fn colors(role: Role) -> [Color; 2] {
+    match role {
+        Role::Prefix | Role::Padding => [Color::DarkGray, Color::Gray],
+        Role::Introducer => [Color::Blue, Color::LightBlue],
+        Role::Extension => [Color::Magenta, Color::LightMagenta],
+        Role::Field => [Color::Green, Color::LightGreen],
+        Role::Triplet => [Color::Yellow, Color::LightYellow],
+        Role::Group => [Color::Cyan, Color::LightCyan],
+        Role::Unparsed => [Color::Red, Color::LightRed],
+    }
+}

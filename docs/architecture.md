@@ -19,11 +19,11 @@ afpeek-core
 ├── file        AfpFile: the memory-mapped file
 ├── envelope    Envelope, detect(): splitting the file into records
 ├── introducer  Introducer, SfId, SfLayout
-├── registry    SfDef, TripletDef, SfType, SfCategory, Spec: field descriptions
+├── registry    SfDef, TripletDef, SfType, SfCategory, Spec, syntax: field descriptions
 ├── ebcdic      CodePage, decode()
 ├── index       IndexBuilder, Index, Record
 ├── tree        Tree, Node, NodeId, RecIdx: the hierarchy
-├── decode      Decoded, Part, Role, Value: on-demand decoding
+├── decode      Decoded, Part, PartDef, Role, Value: on-demand decoding
 ├── search      Query, Searcher, Hit
 └── anomaly     Anomaly, AnomalyKind
 ```
@@ -40,7 +40,7 @@ AFP files do not all share the same envelope:
 
 - **Structured field stream**: each record starts with `0x5A`, followed by an introducer whose length gives the next record's position. The most common case.
 - **Length-prefixed records** (RDW, from z/OS variable-format transfers): each record is preceded by a 4-byte RDW (2-byte length including itself, 2 zero bytes), then the `0x5A`. Records not starting with `0x5A` are line data. Empty records (RDW length 4) are allowed.
-- **Mixed documents** (Line Data ch. 4, p. 39, "X'5A' Carriage Control Character"): line data records sit between structured fields. `0x5A` is then a control character telling a structured field from a data line. A data line can only be delimited if the envelope allows it: length prefix, or line separator in stream format (Line Data ch. 2, p. 5).
+- **Mixed documents** (Line Data ch. 4, p. 40, "X'5A' Carriage Control Character"): line data records sit between structured fields. `0x5A` is then a control character telling a structured field from a data line. A data line can only be delimited if the envelope allows it: length prefix, or line separator in stream format (Line Data ch. 2, p. 5).
 
 ```rust
 pub enum Envelope { Sf, Rdw, /* later: LineStream { separator } */ }
@@ -69,7 +69,7 @@ Computed on demand, since the padding length requires reading the end of the fie
 
 ### registry: data-driven field descriptions
 
-Implemented today (names only):
+Names of every field:
 
 ```rust
 pub struct SfDef { pub id: SfId, pub acronym: &'static str, pub name: &'static str,
@@ -89,27 +89,34 @@ SfCategory::of(id)  // Page, Document, Image… (category code)
 
 Sources: MO:DCA tables 53 and 55, FOCA tables 22 and 23, Line Data appendix B. Font, line data and IPDS structured fields have their IDs registered in MO:DCA but their syntax defined in their own reference, hence `Spec` names the document as well as the page. Some triplet IDs have several definitions (retired variants, FOCA meanings), so `triplet_variants` returns them all.
 
-Next, the detailed syntax, mirroring the references' syntax tables (Offset, Type, Name, Range, Meaning, M/O columns):
+Syntax, for the fields described so far, mirrors the references' syntax tables (Offset, Type, Name, Range, Meaning, M/O columns). It lives in tables of its own, keyed by ID, so the generated name tables stay untouched and a field is described when its syntax is transcribed:
 
 ```rust
-pub struct SfDef {
-    …
-    pub fields: &'static [FieldDef],
-    pub triplets: bool,                 // triplets follow the fixed fields
-    pub content: Option<Content>,       // later: PTOCA, IOCA, GOCA… for data fields
-}
+pub fn sf_syntax(id: SfId) -> Option<&'static SfSyntax>;
+pub fn triplet_syntax(id: u8) -> Option<&'static TripletSyntax>;   // current definition
+
+pub struct SfSyntax { pub id: SfId, pub fields: &'static [FieldDef], pub tail: Tail }
+pub enum Tail { None, Triplets, Groups(&'static GroupDef) }       // after the fixed fields
+pub struct GroupDef { pub length: GroupLength, pub fields: &'static [FieldDef], pub triplets: bool }
+pub enum GroupLength { Leading(u8), Field(u16) }   // RGLength first, or a fixed field
+pub struct TripletSyntax { pub id: u8, pub fields: &'static [FieldDef] }   // after Tlength, Tid
 pub struct FieldDef {
-    pub offset: u16, pub len: FieldLen, pub name: &'static str,
+    pub offset: u16, pub len: Len, pub name: &'static str,   // Len: Fixed(n) or Rest ("n")
     pub ty: FieldType, pub meaning: &'static str, pub mandatory: bool,
 }
 pub enum FieldType {
-    Char, Ubin, Sbin, Undf,
+    Char, Ubin, Sbin, Undf, Reserved,
     Code(&'static [(u32, &'static str)]),
-    Bits(&'static [BitDef]),
+    Bits(&'static [BitDef]),            // bit ranges with their values
+    Gid,                                // FQN name: CHAR, OID or URL by FQNFmt
 }
 ```
 
-`TripletDef` gets `fields` the same way. Fields are described one by one; `SfType` and `SfCategory` give a name and a color to those not yet described.
+The introducer, its extension, the triplet header and padding are described the same way (`INTRODUCER`, `EXTENSION`, `TRIPLET_HEADER`, `PADDING`).
+
+Described today: every structured field and triplet of `sample.afp` (MO:DCA ch. 5 and 6), that is Begin and End of documents, page groups, pages, resources, resource groups, page segments, objects and environment groups; MCF, MDR, MPO, MIO, MPS, IMM, IPS, IPO, IOB, OBD, OBP, PGD, TLE, NOP, and the data and descriptor fields whose content belongs to an OCA (PTX, IPD, GAD, OCD, PTD, IDD, GDD), kept as UNDF. Triplets X'01', X'02', X'04', X'10', X'1F', X'21', X'24', X'26', X'36', X'43', X'4B', X'4C', X'5D', X'8B'. Tests check that tables are sorted, registered, and that fields neither overlap nor run past their bits.
+
+Later, `SfSyntax` gets `content: Option<Content>` for the OCA decoders (PTOCA, IOCA, GOCA…).
 
 ### ebcdic
 
@@ -186,7 +193,7 @@ Damaged nesting is reported, never fatal, and anomalies are placed where the ind
 
 ### decode: on-demand decoding
 
-Only called for visible or selected records:
+Only called for the selected record:
 
 ```rust
 pub fn decode(data: &[u8], rec: &Record, cp: CodePage) -> Decoded;
@@ -197,20 +204,27 @@ pub struct Part {
     pub role: Role,
     pub label: Cow<'static, str>,
     pub value: Value,
-    pub children: Vec<Part>,          // a triplet holds its fields
+    pub def: PartDef,                 // None, Field(&FieldDef), Triplet(&TripletDef): the info sheet
+    pub children: Vec<Part>,          // the introducer, a triplet or a group holds its fields
 }
-pub enum Role  { Prefix, Introducer, Extension, Field, Triplet, Padding, Unparsed }
+pub enum Role  { Prefix, Introducer, Extension, Field, Triplet, Group, Padding, Unparsed }
 pub enum Value {
     None, Text(String), Unsigned(u64), Signed(i64), Bytes,
     Code { raw: u32, meaning: Option<&'static str> },
-    Bits { raw: u32, set: Vec<&'static str> },
+    Bits { raw: u32, fields: Vec<BitValue> },
 }
+impl Part { pub fn value_text(&self) -> String; }        // one-line display
+impl Decoded { pub fn flatten(&self); pub fn leaves(&self); }
 ```
 
+- Parts are contiguous and in file order; children exactly cover their parent, and the leaves cover the record (checked on every record of the samples).
 - `Role` sets the box color.
 - `Unparsed` covers what the registry cannot describe yet: decoding may be partial but never blocks.
-- Triplets are read by a generic loop: 1 length byte (inclusive), 1 ID byte, then data. A triplet with an invalid length yields an anomaly, and the rest of the area becomes `Unparsed`.
-- Repeating groups (MO:DCA ch. 3) will be described in the registry by a repeated `FieldLen`.
+- Fixed fields are laid out from the syntax table. A missing trailing optional field is normal (MO:DCA ch. 3, p. 30); a missing mandatory one, or one cut short, yields `ShortField`.
+- Triplets are read by a generic loop: 1 length byte (inclusive), 1 ID byte, then data (MO:DCA ch. 6, p. 360). A length below 3 or past the area yields `BadTriplet`, and the rest of the area becomes `Unparsed`. An unknown triplet keeps its Tlength and Tid.
+- Repeating groups (MO:DCA ch. 3, p. 28) are cut by their RGLength or by a fixed field; a bad length yields `BadGroup`.
+- The prefix splits into RDW (z/OS record length, not an AFPC definition) and the `0x5A` carriage control. A line data record is its RDW and its text.
+- Layout anomalies (`SfLayout`) are included in `Decoded::anomalies`.
 
 ### search: incremental search
 
@@ -229,12 +243,12 @@ pub struct Hit { pub rec: RecIdx, pub range: Range<u64> }
 
 ### anomaly
 
-`Anomaly { offset: u64, kind: AnomalyKind }` is shared by the envelope, index, tree and decoder, and displays as a short English message. The TUI lists index anomalies as red rows at their offset, marks records whose layout is inconsistent and nodes without End, and jumps between them with `n`/`N`. Kinds so far: `Unrecognized`, `BadLength`, `BadExtension`, `BadPadding`, `MissingEnd`, `UnmatchedEnd`; later `BadTriplet`.
+`Anomaly { offset: u64, kind: AnomalyKind }` is shared by the envelope, index, tree and decoder, and displays as a short English message. The TUI lists index anomalies as red rows at their offset, marks records whose layout is inconsistent and nodes without End, and jumps between them with `n`/`N`. Kinds so far: `Unrecognized`, `BadLength`, `BadExtension`, `BadPadding`, `MissingEnd`, `UnmatchedEnd`, and from decoding `BadTriplet`, `BadGroup`, `ShortField`, listed in the TUI's info sheet for the selected record.
 
 ## Planned, not built yet
 
 - **Segmented fields** (flag bit 2, MO:DCA ch. 3 p. 24): one parameter spread over consecutive structured fields. The index flags them; reassembly comes with the OCA decoders that need it.
-- **OCA decoders** (PTOCA, IOCA, GOCA, BCOCA, FOCA): submodules of `decode`, selected by `SfDef::content`. They also produce `Part`s, so they show up as boxes with no extra UI code.
+- **OCA decoders** (PTOCA, IOCA, GOCA, BCOCA, FOCA): submodules of `decode`, selected by `SfSyntax::content`. They also produce `Part`s, so they show up as boxes with no extra UI code.
 - **Editing**: the mmap is never modified. Changes will be a list of replacements overlaid on the file, and a writer will recompute lengths.
 - **Extraction**: writing a `Node`'s byte ranges (a page, a resource) through the same writer.
 - **Rendering**: a separate crate, `afpeek-render`, because of its heavy dependencies.
@@ -251,10 +265,5 @@ pub struct Hit { pub rec: RecIdx, pub range: Range<u64> }
 2. ~~**`SfLayout` and the test builder**: extension and padding, with their anomalies; the index moves to `Record` and the shared `Anomaly` type.~~ Done.
 3. ~~**Envelope and incremental index**: `detect`, the RDW variant, `IndexBuilder::advance`, indexing in a TUI thread with a progress bar.~~ Done.
 4. ~~**Hierarchy**: the Begin/End stack in the indexing pass, EBCDIC names (`ebcdic`), the tree in the TUI and "go to page N".~~ Done.
-5. **Decoding**: `decode` and generic triplets, then the full syntax of a first set of fields (BDT, BPG, BRS, IPS, MCF, MPS, IOB, BNG…). In the TUI, the hex view with boxes, the synchronized decoded view and the info sheet.
-   The hex view can label each part under its bytes, for instance for an RDW record:
-   ```
-   00 15 00 00 | 5A 00 10 D3 A8 AF 00 00 00 ...
-   └─ RDW ────┘ └─ structured field (5A + introducer + data) ─┘
-   ```
+5. ~~**Decoding**: `decode` and generic triplets, the full syntax of every field of `sample.afp`. In the TUI, the hex view with labeled boxes under the bytes, the synchronized decoded view and the info sheet.~~ Done.
 6. **Search**: `Searcher` and its input in the TUI.

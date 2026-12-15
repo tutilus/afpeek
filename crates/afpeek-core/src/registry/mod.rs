@@ -1,17 +1,24 @@
-//! Data-driven registry of structured fields and triplets (names only for now).
+//! Data-driven registry of structured fields and triplets: names, and the syntax
+//! of those described so far.
 //!
 //! Static tables built from the AFPC references (see `docs/references.md`):
 //! MO:DCA tables 53 and 55, FOCA tables 22 and 23, Line Data appendix B,
-//! type and category codes from MO:DCA ch. 3.
+//! type and category codes from MO:DCA ch. 3; syntax from MO:DCA ch. 5 and 6.
 
+mod sf_syntax;
 mod sf_table;
+pub mod syntax;
+mod triplet_syntax;
 mod triplet_table;
 
 use std::borrow::Cow;
 
 use crate::introducer::SfId;
 
+use sf_syntax::SF_SYNTAX;
 use sf_table::SF_DEFS;
+use syntax::{SfSyntax, TripletSyntax};
+use triplet_syntax::TRIPLET_SYNTAX;
 use triplet_table::TRIPLET_DEFS;
 
 /// AFPC reference document.
@@ -101,6 +108,22 @@ pub fn triplet_variants(id: u8) -> &'static [TripletDef] {
 /// All known triplets, sorted by ID.
 pub fn triplets() -> &'static [TripletDef] {
     TRIPLET_DEFS
+}
+
+/// Syntax of a structured field, if described yet.
+pub fn sf_syntax(id: SfId) -> Option<&'static SfSyntax> {
+    SF_SYNTAX
+        .binary_search_by_key(&id, |s| s.id)
+        .ok()
+        .map(|i| &SF_SYNTAX[i])
+}
+
+/// Syntax of the current definition of a triplet, if described yet.
+pub fn triplet_syntax(id: u8) -> Option<&'static TripletSyntax> {
+    TRIPLET_SYNTAX
+        .binary_search_by_key(&id, |s| s.id)
+        .ok()
+        .map(|i| &TRIPLET_SYNTAX[i])
 }
 
 /// Function from the ID's type code (MO:DCA ch. 3, table 7).
@@ -343,6 +366,60 @@ mod tests {
         assert_eq!(triplet(0x63).unwrap().spec.doc, SpecDoc::Foca);
         assert!(triplet(0x03).is_none());
         assert!(triplet_variants(0x03).is_empty());
+    }
+
+    /// Fixed fields in order, without overlap; areas running to the end come last.
+    fn check_fields(what: &str, fields: &[syntax::FieldDef], start: u16) {
+        let mut pos = start;
+        for (i, f) in fields.iter().enumerate() {
+            assert!(f.offset >= pos, "{what}: {} overlaps", f.name);
+            match f.len {
+                syntax::Len::Fixed(n) => pos = f.offset + n,
+                syntax::Len::Rest => assert_eq!(i, fields.len() - 1, "{what}: {}", f.name),
+            }
+            if let syntax::FieldType::Bits(bits) = f.ty {
+                let width = match f.len {
+                    syntax::Len::Fixed(n) => n * 8,
+                    syntax::Len::Rest => 0,
+                };
+                assert!(
+                    bits.iter().all(|b| u16::from(b.first + b.width) <= width),
+                    "{what}: {}",
+                    f.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sf_syntax_is_sorted_and_registered() {
+        assert!(SF_SYNTAX.windows(2).all(|w| w[0].id < w[1].id));
+        for s in SF_SYNTAX {
+            let def = sf(s.id).unwrap_or_else(|| panic!("{} not registered", s.id));
+            check_fields(def.acronym, s.fields, 0);
+            if let syntax::Tail::Groups(g) = s.tail {
+                check_fields(def.acronym, g.fields, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn triplet_syntax_is_sorted_and_registered() {
+        assert!(TRIPLET_SYNTAX.windows(2).all(|w| w[0].id < w[1].id));
+        for s in TRIPLET_SYNTAX {
+            let def = triplet(s.id).unwrap_or_else(|| panic!("X'{:02X}' not registered", s.id));
+            check_fields(def.name, s.fields, 2);
+        }
+    }
+
+    #[test]
+    fn syntax_lookup() {
+        let bdt = sf_syntax(SfId([0xD3, 0xA8, 0xA8])).unwrap();
+        assert_eq!(bdt.fields[0].name, "DocName");
+        assert_eq!(bdt.tail, syntax::Tail::Triplets);
+        assert!(sf_syntax(SfId([0xD3, 0xA6, 0xC5])).is_none());
+        assert_eq!(triplet_syntax(0x02).unwrap().fields[2].name, "FQName");
+        assert!(triplet_syntax(0x03).is_none());
     }
 
     #[test]

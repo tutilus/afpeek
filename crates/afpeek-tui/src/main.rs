@@ -1,6 +1,8 @@
-//! `afpeek <file.afp>`: the tree and the records, with anomalies, while the file
-//! is indexed in the background. Keys are listed in [`HELP`].
+//! `afpeek <file.afp>`: the tree, the records with their anomalies, and the
+//! selected record in hex and decoded, while the file is indexed in the
+//! background. Keys are listed in [`HELP`].
 
+mod detail;
 mod rows;
 mod tree_view;
 
@@ -19,6 +21,7 @@ use afpeek_core::{
 };
 use anyhow::{Context, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use detail::Detail;
 use ratatui::{
     DefaultTerminal, Frame,
     layout::{Constraint, Layout, Rect},
@@ -29,7 +32,7 @@ use ratatui::{
 use rows::{Row, Rows, layout_anomalies};
 use tree_view::TreeView;
 
-const HELP: &str = "Tab: tree/records  ←→ Space: fold  n/N: anomaly  p: page  q: quit";
+const HELP: &str = "Tab: next panel  ←→ Space: fold  n/N: anomaly  p: page  q: quit";
 
 /// Bytes indexed between two updates sent to the UI.
 const CHUNK_BYTES: usize = 16 << 20;
@@ -82,6 +85,18 @@ fn index_in_background(
 enum Focus {
     Tree,
     Records,
+    Hex,
+    Parts,
+}
+
+impl Focus {
+    const ORDER: [Focus; 4] = [Focus::Tree, Focus::Records, Focus::Hex, Focus::Parts];
+
+    fn cycle(self, forward: bool) -> Focus {
+        let i = Self::ORDER.iter().position(|&f| f == self).unwrap_or(0);
+        let step = if forward { 1 } else { Self::ORDER.len() - 1 };
+        Self::ORDER[(i + step) % Self::ORDER.len()]
+    }
 }
 
 struct App<'a> {
@@ -98,6 +113,8 @@ struct App<'a> {
     /// First row shown in the record list.
     top: usize,
     tree_view: TreeView,
+    /// The selected record, decoded when it changes.
+    detail: Option<Detail>,
     /// Page number being typed after `p`.
     prompt: Option<String>,
     message: Option<String>,
@@ -120,6 +137,7 @@ impl<'a> App<'a> {
             selected: 0,
             top: 0,
             tree_view: TreeView::default(),
+            detail: None,
             prompt: None,
             message: None,
         }
@@ -156,18 +174,40 @@ impl<'a> App<'a> {
             }
             match key.code {
                 KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
-                KeyCode::Tab | KeyCode::BackTab => {
-                    self.focus = match self.focus {
-                        Focus::Tree => Focus::Records,
-                        Focus::Records => Focus::Tree,
-                    };
-                }
+                KeyCode::Tab => self.focus = self.focus.cycle(true),
+                KeyCode::BackTab => self.focus = self.focus.cycle(false),
                 KeyCode::Char('p') => self.prompt = Some(String::new()),
-                code => match self.focus {
-                    Focus::Records => self.records_key(code),
-                    Focus::Tree => self.tree_key(code),
-                },
+                code => self.key(code),
             }
+        }
+    }
+
+    fn key(&mut self, code: KeyCode) {
+        match (self.focus, code) {
+            (Focus::Records, _) => self.records_key(code),
+            (Focus::Tree, _) => self.tree_key(code),
+            (Focus::Hex | Focus::Parts, KeyCode::Char('n' | 'N')) => self.records_key(code),
+            (focus, code) => {
+                self.sync_detail();
+                if let Some(detail) = &mut self.detail {
+                    match focus {
+                        Focus::Hex => detail.hex_key(code),
+                        _ => detail.parts_key(code),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Decodes the selected record if it changed.
+    fn sync_detail(&mut self) {
+        let Some(rec) = self.current_record().map(|r| r as usize) else {
+            self.detail = None;
+            return;
+        };
+        if self.detail.as_ref().is_none_or(|d| d.rec != rec) {
+            let record = &self.index.records[rec];
+            self.detail = Some(Detail::new(self.data, rec, record, self.cp));
         }
     }
 
@@ -187,6 +227,10 @@ impl<'a> App<'a> {
             KeyCode::End | KeyCode::Char('G') => last,
             KeyCode::Char('n') => anomaly(true).unwrap_or(sel),
             KeyCode::Char('N') => anomaly(false).unwrap_or(sel),
+            KeyCode::Enter => {
+                self.focus = Focus::Parts;
+                sel
+            }
             _ => sel,
         }
         .min(last);
@@ -374,6 +418,7 @@ impl<'a> App<'a> {
     }
 
     fn draw(&mut self, frame: &mut Frame) {
+        self.sync_detail();
         let indexing = !self.progress.is_complete();
         let [main, status_area, gauge_area] = Layout::vertical([
             Constraint::Min(1),
@@ -381,11 +426,21 @@ impl<'a> App<'a> {
             Constraint::Length(u16::from(indexing)),
         ])
         .areas(frame.area());
-        let [tree_area, list_area] =
+        // Left: tree, decoded parts, info. Right: records, hex, as wide as the records.
+        let [left, right] =
             Layout::horizontal([Constraint::Percentage(30), Constraint::Min(1)]).areas(main);
+        let [tree_area, parts_area, info_area] = Layout::vertical([
+            Constraint::Percentage(45),
+            Constraint::Min(3),
+            Constraint::Length(9),
+        ])
+        .areas(left);
+        let [list_area, hex_area] =
+            Layout::vertical([Constraint::Percentage(45), Constraint::Min(1)]).areas(right);
 
         self.draw_tree(frame, tree_area);
         self.draw_records(frame, list_area);
+        self.draw_detail(frame, hex_area, parts_area, info_area);
         frame.render_widget(self.status(), status_area);
 
         if indexing {
@@ -395,6 +450,33 @@ impl<'a> App<'a> {
                 .label(format!("Indexing {:.0}%", ratio * 100.0));
             frame.render_widget(gauge, gauge_area);
         }
+    }
+
+    fn draw_detail(
+        &mut self,
+        frame: &mut Frame,
+        hex_area: Rect,
+        parts_area: Rect,
+        info_area: Rect,
+    ) {
+        let hex_block = self.block(format!(" Hex — {} ", self.cp.name()), Focus::Hex);
+        let parts_title = match self.detail.as_ref().map(|d| self.index.records[d.rec]) {
+            Some(r) if r.is_line_data() => " Line data ".to_owned(),
+            Some(r) => format!(" {} ", registry::display_name(r.id)),
+            None => " Decoded ".to_owned(),
+        };
+        let parts_block = self.block(parts_title, Focus::Parts);
+        let info_block = Block::bordered().title(" Info ");
+        let Some(detail) = &mut self.detail else {
+            frame.render_widget(hex_block, hex_area);
+            frame.render_widget(parts_block, parts_area);
+            frame.render_widget(info_block, info_area);
+            return;
+        };
+        let focused = self.focus == Focus::Hex;
+        detail.draw_hex(frame, hex_area, hex_block, self.data, self.cp, focused);
+        detail.draw_parts(frame, parts_area, parts_block);
+        detail.draw_info(frame, info_area, info_block);
     }
 
     fn draw_tree(&mut self, frame: &mut Frame, area: Rect) {
@@ -485,7 +567,11 @@ mod tests {
     }
 
     fn screen(app: &mut App) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(140, 20)).unwrap();
+        screen_sized(app, 140, 40)
+    }
+
+    fn screen_sized(app: &mut App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
         let buffer = terminal.backend().buffer();
         (0..buffer.area.height)
@@ -540,5 +626,134 @@ mod tests {
         app.focus = Focus::Records;
         app.records_key(KeyCode::Char('g'));
         assert_eq!(app.tree_view.selected(), Some(0));
+    }
+
+    /// Selects the first record with this acronym.
+    fn select(app: &mut App, acronym: &str) {
+        let id = registry::sf_by_acronym(acronym).unwrap().id;
+        let rec = app.index.records.iter().position(|r| r.id == id).unwrap();
+        app.selected = app.rows.row_of_record(rec);
+        app.sync_detail();
+    }
+
+    fn damaged() -> AfpFile {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/data/samples/sample-damaged.afp"
+        );
+        AfpFile::open(path).unwrap()
+    }
+
+    fn detail<'a>(app: &'a App) -> &'a Detail {
+        app.detail.as_ref().unwrap()
+    }
+
+    #[test]
+    fn selected_record_is_shown_in_hex_and_decoded() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        select(&mut app, "BDT");
+        let screen = screen_sized(&mut app, 140, 45);
+        assert!(screen.contains("┌ Begin Document ─"));
+        assert!(screen.contains("C2FE1  5A 00 18 D3 A8 A8 00 00 00 C4 D6 C3 F0 F0 F0 F0"));
+        assert!(screen.contains("└┘ └SFL┘ └SFType┘ └┘ └Res┘ └DocName─"));
+        assert!(screen.contains("│DocName  \"DOC00001\""));
+        assert!(screen.contains("│  GCSGID  X'FFFF' All characters in the "));
+        // The info sheet describes the selected field.
+        assert!(screen.contains("│Offset 0–7, CHAR, mandatory"));
+        assert!(screen.contains("│MO:DCA Reference, p. 138"));
+    }
+
+    #[test]
+    fn cursor_and_selected_part_follow_each_other() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        select(&mut app, "MCF");
+        app.focus = Focus::Parts;
+        assert_eq!(
+            detail(&app).selected_part().unwrap().label,
+            "Repeating group 1"
+        );
+        // Down to the first FQN: the cursor moves to its first byte.
+        for _ in 0..2 {
+            app.key(KeyCode::Down);
+        }
+        let fqn = detail(&app).selected_part().unwrap().clone();
+        assert_eq!(fqn.label, "X'02' Fully Qualified Name");
+        assert_eq!(detail(&app).cursor, fqn.range.start);
+        // In hex, moving the cursor selects the innermost part under it.
+        app.focus = Focus::Hex;
+        for _ in 0..4 {
+            app.key(KeyCode::Right);
+        }
+        assert_eq!(detail(&app).selected_part().unwrap().label, "FQName");
+        app.key(KeyCode::Left);
+        assert_eq!(detail(&app).selected_part().unwrap().label, "FQNFmt");
+        let screen = screen(&mut app);
+        assert!(screen.contains("│Specifies the GID format"));
+        assert!(screen.contains("│MO:DCA Reference, p. 365"));
+    }
+
+    #[test]
+    fn hex_view_scrolls_to_the_cursor() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        select(&mut app, "OCD");
+        app.focus = Focus::Hex;
+        app.key(KeyCode::End);
+        let rec = app.index.records[detail(&app).rec];
+        assert_eq!(detail(&app).cursor, rec.end() - 1);
+        // The last byte is at offset + length (the 0x5A precedes the length); 16 bytes per row.
+        let last_row = rec.offset + u64::from(rec.length) / 16 * 16;
+        assert!(screen(&mut app).contains(&format!("{last_row:>10X}  ")));
+    }
+
+    #[test]
+    fn hex_rows_fill_the_width() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        select(&mut app, "MCF");
+        let screen = screen_sized(&mut app, 200, 45);
+        // The hex panel is 140 columns wide: 24 bytes per row.
+        let start = app.index.records[detail(&app).rec].offset;
+        assert!(screen.contains(&format!("{:>10X}  ", start + 24)));
+        // Down moves one row, from the first group after the introducer.
+        app.focus = Focus::Hex;
+        app.key(KeyCode::Down);
+        assert_eq!(detail(&app).cursor, start + 9 + 24);
+    }
+
+    #[test]
+    fn tab_cycles_through_panels() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        let mut seen = vec![app.focus];
+        for _ in 0..4 {
+            app.focus = app.focus.cycle(true);
+            seen.push(app.focus);
+        }
+        assert_eq!(
+            seen,
+            [
+                Focus::Records,
+                Focus::Hex,
+                Focus::Parts,
+                Focus::Tree,
+                Focus::Records
+            ]
+        );
+        assert_eq!(Focus::Tree.cycle(false), Focus::Parts);
+        app.records_key(KeyCode::Enter);
+        assert_eq!(app.focus, Focus::Parts);
+    }
+
+    #[test]
+    fn decoding_anomalies_are_listed() {
+        let file = damaged();
+        let mut app = app(file.bytes());
+        select(&mut app, "IMM");
+        let screen = screen_sized(&mut app, 140, 45);
+        assert!(screen.contains("invalid extension length 212"));
+        assert!(screen.contains("MMPName missing or cut short"));
     }
 }

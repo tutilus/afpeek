@@ -3,7 +3,8 @@
 use std::path::PathBuf;
 
 use afpeek_core::{
-    AfpFile, AnomalyKind, CodePage, Envelope, Index, SfId, SfLayout, Tree, ebcdic, envelope,
+    AfpFile, AnomalyKind, CodePage, Decoded, Envelope, Index, Role, SfId, SfLayout, Tree, decode,
+    ebcdic, envelope,
     registry::{self, SfType},
 };
 
@@ -227,4 +228,108 @@ fn damaged_sample_reports_each_damage() {
     // 3. One EPG removed, and the truncated EDT is not indexed.
     assert_eq!(count(&index, "EPG"), 3);
     assert_eq!(index.records.len(), SF_RECORDS - 2);
+}
+
+/// Decodes every record, checking that its leaves cover it exactly.
+fn decode_all(data: &[u8], index: &Index) -> Vec<Decoded> {
+    index
+        .records
+        .iter()
+        .map(|rec| {
+            let d = decode(data, rec, CodePage::Cp500);
+            let leaves = d.leaves();
+            assert_eq!(leaves[0].range.start, rec.offset);
+            assert_eq!(
+                leaves.last().unwrap().range.end,
+                rec.end().min(data.len() as u64)
+            );
+            assert!(
+                leaves
+                    .windows(2)
+                    .all(|w| w[0].range.end == w[1].range.start)
+            );
+            d
+        })
+        .collect()
+}
+
+fn find<'a>(decoded: &'a [Decoded], acronym: &str) -> impl Iterator<Item = &'a Decoded> {
+    decoded
+        .iter()
+        .filter(move |d| d.def.is_some_and(|def| def.acronym == acronym))
+}
+
+/// `label=value` of the parts at depth `depth`.
+fn values(d: &Decoded, depth: usize) -> Vec<String> {
+    d.flatten()
+        .into_iter()
+        .filter(|&(level, p)| level == depth && p.role == Role::Field)
+        .map(|(_, p)| format!("{}={}", p.label, p.value_text()))
+        .collect()
+}
+
+#[test]
+fn sample_decodes_fully() {
+    let file = sample("sample.afp");
+    let data = file.bytes();
+    let index = Index::build(data);
+    let decoded = decode_all(data, &index);
+    for d in &decoded {
+        assert!(d.anomalies.is_empty(), "{:?}", d.anomalies);
+        let unparsed = d
+            .flatten()
+            .into_iter()
+            .any(|(_, p)| p.role == Role::Unparsed);
+        assert!(!unparsed, "{}", d.def.unwrap().acronym);
+    }
+
+    let bdt = find(&decoded, "BDT").next().unwrap();
+    assert_eq!(values(bdt, 0)[0], "DocName=\"DOC00001\"");
+
+    // Each MCF group maps a font with its triplets.
+    let mcf = find(&decoded, "MCF").next().unwrap();
+    let groups: Vec<_> = mcf.parts.iter().filter(|p| p.role == Role::Group).collect();
+    assert!(!groups.is_empty());
+    assert!(groups.iter().all(|g| {
+        g.children
+            .iter()
+            .any(|t| t.label == "X'24' Resource Local ID")
+    }));
+
+    let ips = find(&decoded, "IPS").next().unwrap();
+    assert!(
+        values(ips, 0).contains(&"PsegName=\"S1SAMPLE\"".to_owned()),
+        "{:?}",
+        values(ips, 0)
+    );
+    let iob = find(&decoded, "IOB").next().unwrap();
+    assert!(values(iob, 0).contains(&"ObjType=X'FB' Image (IOCA)".to_owned()));
+}
+
+#[test]
+fn variants_decode_without_panic() {
+    let file = sample("sample-rdw.afp");
+    let data = file.bytes();
+    let index = Index::build(data);
+    let decoded = decode_all(data, &index);
+    assert!(decoded.iter().all(|d| d.anomalies.is_empty()));
+    let line = decoded.iter().find(|d| d.def.is_none()).unwrap();
+    assert_eq!(line.parts[0].label, "RDW");
+
+    let file = sample("sample-damaged.afp");
+    let data = file.bytes();
+    let index = Index::build(data);
+    let kinds: Vec<_> = decode_all(data, &index)
+        .iter()
+        .flat_map(|d| d.anomalies.iter().map(|a| a.kind))
+        .collect();
+    // Layout anomalies, and the IMM name swallowed by the bogus extension.
+    assert_eq!(
+        kinds,
+        [
+            AnomalyKind::BadExtension { length: 212 },
+            AnomalyKind::ShortField { name: "MMPName" },
+            AnomalyKind::BadPadding { length: 215 },
+        ]
+    );
 }

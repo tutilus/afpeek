@@ -25,6 +25,12 @@ pub enum AnomalyKind {
     MissingEnd { id: SfId, begin: u64 },
     /// End with no open Begin of its category.
     UnmatchedEnd { id: SfId },
+    /// Triplet length below 3 or past the end of its area (MO:DCA ch. 6, p. 360).
+    BadTriplet { length: u8 },
+    /// Repeating group length of 0, shorter than its RGLength, or past the end of its area.
+    BadGroup { length: u16 },
+    /// Mandatory field missing, or cut short by the end of its area.
+    ShortField { name: &'static str },
 }
 
 impl Anomaly {
@@ -46,6 +52,11 @@ impl std::fmt::Display for AnomalyKind {
                 write!(f, "missing End for {} at {begin:X}", acronym(*id))
             }
             AnomalyKind::UnmatchedEnd { id } => write!(f, "{} without Begin", acronym(*id)),
+            AnomalyKind::BadTriplet { length } => write!(f, "invalid triplet length {length}"),
+            AnomalyKind::BadGroup { length } => {
+                write!(f, "invalid repeating group length {length}")
+            }
+            AnomalyKind::ShortField { name } => write!(f, "{name} missing or cut short"),
         }
     }
 }

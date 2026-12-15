@@ -14,6 +14,8 @@ Synthetic but realistic AFP files, produced by Apache FOP from `sample.fo`. They
 - **Document** (BDT) with 3 **page groups** (BNG), one per FO page sequence, each preceded by an IMM and TLEs.
 - **Pages**: active environment group (MCF, MPO, MPS, PGD, PTD), PTOCA text (PTX) in Helvetica, Times, Courier and DejaVu, page overlay and page segment includes (IPO, IPS), object include (IOB), TLE and NOP, and a GOCA graphic (BGR, GDD, GAD) from SVG.
 
+Every structured field and triplet it holds has its syntax in the registry: each record decodes with no unparsed byte and no anomaly.
+
 ## Damages in `sample-damaged.afp`
 
 1. Extension flag set on the first IMM: the extension length runs past the field (`BadExtension`).
@@ -21,6 +23,8 @@ Synthetic but realistic AFP files, produced by Apache FOP from `sample.fo`. They
 3. Second EPG removed: page 2 has no End (`MissingEnd`, found at the ENG that closes its page group).
 4. Seven stray bytes before BDT (`Unrecognized`).
 5. File truncated inside the final EDT (`BadLength`, then `Unrecognized`, then `MissingEnd` for the document at the end of file).
+
+Decoding adds one anomaly: the bogus IMM extension swallows the IMM's name (`ShortField`).
 
 ## Regenerating
 
