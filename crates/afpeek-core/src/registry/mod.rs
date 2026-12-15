@@ -5,6 +5,7 @@
 //! MO:DCA tables 53 and 55, FOCA tables 22 and 23, Line Data appendix B,
 //! type and category codes from MO:DCA ch. 3; syntax from MO:DCA ch. 5 and 6.
 
+pub mod ptoca;
 mod sf_syntax;
 mod sf_table;
 pub mod syntax;
@@ -27,6 +28,7 @@ pub enum SpecDoc {
     Modca,
     Foca,
     LineData,
+    Ptoca,
 }
 
 impl SpecDoc {
@@ -35,6 +37,7 @@ impl SpecDoc {
             SpecDoc::Modca => "MO:DCA Reference",
             SpecDoc::Foca => "FOCA Reference",
             SpecDoc::LineData => "AFP Programming Guide and Line Data Reference",
+            SpecDoc::Ptoca => "PTOCA Reference",
         }
     }
 }
@@ -410,6 +413,20 @@ mod tests {
             let def = triplet(s.id).unwrap_or_else(|| panic!("X'{:02X}' not registered", s.id));
             check_fields(def.name, s.fields, 2);
         }
+    }
+
+    #[test]
+    fn ptoca_sequences_are_sorted_and_even() {
+        let seqs = ptoca::SEQUENCES;
+        assert!(seqs.windows(2).all(|w| w[0].function < w[1].function));
+        assert!(seqs.iter().all(|s| s.function & 1 == 0));
+        assert_eq!(seqs.len(), 31, "PTOCA table 4");
+        for s in seqs {
+            check_fields(s.acronym, s.fields, 4);
+        }
+        assert_eq!(ptoca::sequence(0xDB).unwrap().acronym, "TRN");
+        assert_eq!(ptoca::sequence(0x6D).unwrap().acronym, "GLC");
+        assert!(ptoca::sequence(0x00).is_none());
     }
 
     #[test]

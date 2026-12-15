@@ -405,3 +405,41 @@ fn search_while_indexing() {
         assert_eq!(hits, complete(input), "{input}");
     }
 }
+
+#[test]
+fn sample_text_decodes_into_control_sequences() {
+    let file = sample("sample.afp");
+    let data = file.bytes();
+    let index = Index::build(data);
+    let decoded = decode_all(data, &index);
+    let mut counts = std::collections::BTreeMap::new();
+    let mut text = String::new();
+    for ptx in find(&decoded, "PTX") {
+        let ptocadat = ptx.parts.last().unwrap();
+        assert_eq!(ptocadat.label, "PTOCAdat");
+        for seq in &ptocadat.children {
+            assert_eq!(seq.role, Role::Sequence, "{}", seq.label);
+            let acronym = seq.label.split(' ').next().unwrap().to_owned();
+            *counts.entry(acronym.clone()).or_insert(0) += 1;
+            if acronym == "TRN" {
+                text.push_str(&seq.children.last().unwrap().value_text());
+            }
+        }
+    }
+    // FOP writes every code point inside Transparent Data.
+    let expected = [
+        ("AMB", 183),
+        ("AMI", 255),
+        ("DBR", 52),
+        ("DIR", 9),
+        ("NOP", 6),
+        ("SCFL", 17),
+        ("SEC", 6),
+        ("SVI", 62),
+        ("TRN", 194),
+    ];
+    let expected: std::collections::BTreeMap<_, _> =
+        expected.iter().map(|&(a, n)| (a.to_owned(), n)).collect();
+    assert_eq!(counts, expected);
+    assert!(text.contains("Lorem"), "{text}");
+}

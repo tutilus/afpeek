@@ -31,6 +31,10 @@ pub enum AnomalyKind {
     BadGroup { length: u16 },
     /// Mandatory field missing, or cut short by the end of its area.
     ShortField { name: &'static str },
+    /// Control sequence length below 2 or past the end of the data (PTOCA p. 39).
+    BadSequence { length: u8 },
+    /// Function type not in the architecture (PTOCA p. 39).
+    UnknownSequence { function: u8 },
 }
 
 impl Anomaly {
@@ -57,6 +61,12 @@ impl std::fmt::Display for AnomalyKind {
                 write!(f, "invalid repeating group length {length}")
             }
             AnomalyKind::ShortField { name } => write!(f, "{name} missing or cut short"),
+            AnomalyKind::BadSequence { length } => {
+                write!(f, "invalid control sequence length {length}")
+            }
+            AnomalyKind::UnknownSequence { function } => {
+                write!(f, "unknown control sequence X'{function:02X}'")
+            }
         }
     }
 }

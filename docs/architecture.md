@@ -24,6 +24,7 @@ afpeek-core
 ├── index       IndexBuilder, Index, Record
 ├── tree        Tree, Node, NodeId, RecIdx: the hierarchy
 ├── decode      Decoded, Part, PartDef, Role, Value: on-demand decoding
+│   └── ptoca   PTOCA control sequences and code points
 ├── search      Query, Searcher, Hit, TextEncoding
 └── anomaly     Anomaly, AnomalyKind
 ```
@@ -116,7 +117,17 @@ The introducer, its extension, the triplet header and padding are described the 
 
 Described today: every structured field and triplet of `sample.afp` (MO:DCA ch. 5 and 6), that is Begin and End of documents, page groups, pages, resources, resource groups, page segments, objects and environment groups; MCF, MDR, MPO, MIO, MPS, IMM, IPS, IPO, IOB, OBD, OBP, PGD, TLE, NOP, and the data and descriptor fields whose content belongs to an OCA (PTX, IPD, GAD, OCD, PTD, IDD, GDD), kept as UNDF. Triplets X'01', X'02', X'04', X'10', X'1F', X'21', X'24', X'26', X'36', X'43', X'4B', X'4C', X'5D', X'8B'. Tests check that tables are sorted, registered, and that fields neither overlap nor run past their bits.
 
-Later, `SfSyntax` gets `content: Option<Content>` for the OCA decoders (PTOCA, IOCA, GOCA…).
+`SfSyntax::content: Option<Content>` names the object content architecture of the field's last parameter, decoded by a submodule of `decode`. Only `Content::Ptoca` exists so far, on PTX.
+
+PTOCA control sequences have a table of their own, `registry::ptoca` (PTOCA table 4, p. 25, and ch. 4), with the same `FieldDef`s:
+
+```rust
+pub struct SequenceDef { pub function: u8, pub acronym: &'static str, pub name: &'static str,
+                         pub spec: Spec, pub fields: &'static [FieldDef] }
+pub fn sequence(function: u8) -> Option<&'static SequenceDef>;   // chained (odd) or not
+```
+
+All 31 sequences are described. Offsets count from the Control Sequence Prefix as in the unchained syntax tables, so a chained sequence, which has no prefix, keeps the same offsets; GAR, GIR and GOR tables count from LENGTH and are shifted by 2.
 
 ### ebcdic
 
@@ -207,7 +218,7 @@ pub struct Part {
     pub def: PartDef,                 // None, Field(&FieldDef), Triplet(&TripletDef): the info sheet
     pub children: Vec<Part>,          // the introducer, a triplet or a group holds its fields
 }
-pub enum Role  { Prefix, Introducer, Extension, Field, Triplet, Group, Padding, Unparsed }
+pub enum Role  { Prefix, Introducer, Extension, Field, Triplet, Group, Sequence, Text, Padding, Unparsed }
 pub enum Value {
     None, Text(String), Unsigned(u64), Signed(i64), Bytes,
     Code { raw: u32, meaning: Option<&'static str> },
@@ -225,6 +236,7 @@ impl Decoded { pub fn flatten(&self); pub fn leaves(&self); }
 - Repeating groups (MO:DCA ch. 3, p. 28) are cut by their RGLength or by a fixed field; a bad length yields `BadGroup`.
 - The prefix splits into RDW (z/OS record length, not an AFPC definition) and the `0x5A` carriage control. A line data record is its RDW and its text.
 - Layout anomalies (`SfLayout`) are included in `Decoded::anomalies`.
+- PTOCA (`decode::ptoca`): the data is a stream of control sequences and runs of code points. `2B D3` starts an unchained sequence; an odd function type chains the next one, which starts at its length (p. 36). Each sequence is a `Sequence` part holding its introducer fields and parameters (`PartDef::Sequence`); code points form `Text` parts. A bad length yields `BadSequence` and leaves the rest `Unparsed`; an unknown function type yields `UnknownSequence`; missing mandatory parameters `ShortField`; extra parameters are `Unparsed` (p. 39). Code points are read with the default code page: the active font's encoding (SCFL → MCF → code page) is not resolved yet.
 
 ### search: incremental search
 
@@ -258,7 +270,7 @@ The TUI runs the searcher in its event loop, 32 MB at a time, so the screen stay
 
 ### anomaly
 
-`Anomaly { offset: u64, kind: AnomalyKind }` is shared by the envelope, index, tree and decoder, and displays as a short English message. The TUI lists index anomalies as red rows at their offset, marks records whose layout is inconsistent and nodes without End, and jumps between them with `a`/`A`. Kinds so far: `Unrecognized`, `BadLength`, `BadExtension`, `BadPadding`, `MissingEnd`, `UnmatchedEnd`, and from decoding `BadTriplet`, `BadGroup`, `ShortField`, listed in the TUI's info sheet for the selected record.
+`Anomaly { offset: u64, kind: AnomalyKind }` is shared by the envelope, index, tree and decoder, and displays as a short English message. The TUI lists index anomalies as red rows at their offset, marks records whose layout is inconsistent and nodes without End, and jumps between them with `a`/`A`. Kinds so far: `Unrecognized`, `BadLength`, `BadExtension`, `BadPadding`, `MissingEnd`, `UnmatchedEnd`, and from decoding `BadTriplet`, `BadGroup`, `ShortField`, `BadSequence`, `UnknownSequence`, listed in the TUI's info sheet for the selected record.
 
 ## Configuration
 
@@ -284,7 +296,8 @@ text_column = "ebcdic"  # ebcdic, ascii: hex view text column at startup
 ## Planned, not built yet
 
 - **Segmented fields** (flag bit 2, MO:DCA ch. 3 p. 24): one parameter spread over consecutive structured fields. The index flags them; reassembly comes with the OCA decoders that need it.
-- **OCA decoders** (PTOCA, IOCA, GOCA, BCOCA, FOCA): submodules of `decode`, selected by `SfSyntax::content`. They also produce `Part`s, so they show up as boxes with no extra UI code.
+- **OCA decoders** (IOCA, GOCA, BCOCA, FOCA, after PTOCA): submodules of `decode`, selected by `SfSyntax::content`. They also produce `Part`s, so they show up as boxes with no extra UI code. The descriptors (PTD, IDD, GDD) carry OCA data too.
+- **Text encoding from fonts**: PTOCA code points follow the active coded font (SCFL local ID, mapped by the MCF to a code page, possibly double-byte or Unicode). Resolving it needs the page's environment, so it waits until the decoder can see beyond the record.
 - **Editing**: the mmap is never modified. Changes will be a list of replacements overlaid on the file, and a writer will recompute lengths.
 - **Extraction**: writing a `Node`'s byte ranges (a page, a resource) through the same writer.
 - **Rendering**: a separate crate, `afpeek-render`, because of its heavy dependencies.
@@ -304,7 +317,12 @@ text_column = "ebcdic"  # ebcdic, ascii: hex view text column at startup
 5. ~~**Decoding**: `decode` and generic triplets, the full syntax of every field of `sample.afp`. In the TUI, the hex view with labeled boxes under the bytes, the synchronized decoded view and the info sheet.~~ Done.
 6. ~~**Search**: `Searcher` and its input in the TUI.~~ Done.
 7. ~~**Configuration**: `SearchOptions` in the core; `config.toml` read by the TUI with defaults on error; first settings: search case, default code page, initial text column, maximum matches; matching command-line options.~~ Done.
-8. **OCA decoders**, PTOCA first (the text of a page), then IOCA, GOCA, BCOCA and FOCA: `SfSyntax::content`, `Part`s for control sequences, orders and segments; reassembly of segmented fields where a decoder needs it.
+8. **OCA decoders**, in sub-steps: `SfSyntax::content`, `Part`s for control sequences, orders and segments; reassembly of segmented fields where a decoder needs it.
+   1. ~~**PTOCA**: the 31 control sequences and code points of PTX.~~ Done.
+   2. **IOCA**: image segments and self-defining fields of IPD (and IDD).
+   3. **GOCA**: drawing orders of GAD (and GDD).
+   4. **BCOCA**: bar code data of BDA (and BDD).
+   5. **FOCA**: font objects (FNC, FNO, FNI, CPC…).
 9. **Registry beyond the sample**: the syntax of the remaining MO:DCA structured fields and triplets, then FOCA and Line Data ones, checked on real files from `tests/data/private/`.
 10. **CLI** (`afpeek-cli`): index, tree, decode and search from the command line, with the shared query syntax and configuration.
 11. **Editing and extraction**: replacements overlaid on the file, a writer recomputing lengths, extraction of a page or a resource through it.

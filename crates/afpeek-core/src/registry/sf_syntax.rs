@@ -2,8 +2,8 @@
 // `sf_table.rs`. Sorted by ID (checked by a test).
 
 use super::syntax::{
-    FieldDef, FieldType::*, GroupDef, GroupLength, M, O, ROTATION, SfSyntax, Tail, UNIT_BASE,
-    field, reserved, rest,
+    Content, FieldDef, FieldType::*, GroupDef, GroupLength, M, O, ROTATION, SfSyntax, Tail,
+    UNIT_BASE, field, reserved, rest,
 };
 use crate::introducer::SfId;
 
@@ -13,7 +13,15 @@ const fn sf(id: u32, fields: &'static [FieldDef], tail: Tail) -> SfSyntax {
         id: SfId([a, b, c]),
         fields,
         tail,
+        content: None,
     }
+}
+
+/// Data whose last field follows an object content architecture.
+const fn object(id: u32, fields: &'static [FieldDef], content: Content) -> SfSyntax {
+    let mut s = sf(id, fields, Tail::None);
+    s.content = Some(content);
+    s
 }
 
 /// Begin or End: token name at 0–7, then triplets (MO:DCA p. 34).
@@ -207,7 +215,7 @@ pub(super) static SF_SYNTAX: &[SfSyntax] = &[
     // OCD, p. 318.
     sf(0xD3EE92, &[rest(0, Undf, "ObjCdat", "Up to 32,759 bytes of object data", O)], Tail::None),
     // PTX, p. 355.
-    sf(0xD3EE9B, &[rest(0, Undf, "PTOCAdat", "Up to 32,759 bytes of PTOCA-defined data", O)], Tail::None),
+    object(0xD3EE9B, &[rest(0, Undf, "PTOCAdat", "Up to 32,759 bytes of PTOCA-defined data", O)], Content::Ptoca),
     // GAD, p. 207.
     sf(0xD3EEBB, &[rest(0, Undf, "GOCAdat", "Up to 32,759 bytes of GOCA-defined data", O)], Tail::None),
     // NOP, p. 312.

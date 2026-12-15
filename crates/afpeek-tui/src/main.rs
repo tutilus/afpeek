@@ -1235,4 +1235,20 @@ mod tests {
         app.handle_key(KeyCode::Down);
         assert!(app.message.is_none());
     }
+
+    #[test]
+    fn presentation_text_shows_control_sequences() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        type_search(&mut app, "Lorem");
+        // The match is in the text of a Transparent Data sequence.
+        assert_eq!(detail(&app).selected_part().unwrap().label, "TRNDATA");
+        app.focus = Focus::Parts;
+        app.handle_key(KeyCode::Up);
+        let screen = screen_sized(&mut app, 160, 50);
+        assert!(screen.contains("│  TRN Transparent Data  \"Lorem"));
+        assert!(screen.contains("│    TYPE  X'DB' Transparent Data"));
+        assert!(screen.contains("│PTOCA Reference, p. 115"));
+        assert!(screen.contains("└TRNDATA─"));
+    }
 }

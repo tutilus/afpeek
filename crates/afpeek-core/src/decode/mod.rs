@@ -1,7 +1,10 @@
 //! On-demand decoding of one record into parts, each with its byte range in the file.
 //!
 //! Driven by the registry's syntax tables: what they do not describe yet stays
-//! `Unparsed`, and damaged lengths become anomalies, never failures.
+//! `Unparsed`, and damaged lengths become anomalies, never failures. Object data
+//! is decoded by a submodule per content architecture.
+
+mod ptoca;
 
 use std::{borrow::Cow, ops::Range};
 
@@ -11,7 +14,11 @@ use crate::index::Record;
 use crate::introducer::SfLayout;
 use crate::registry::{
     self, SfDef, TripletDef,
-    syntax::{self, BitDef, FieldDef, FieldType, GroupDef, GroupLength, Len, TRIPLET_HEADER, Tail},
+    ptoca::SequenceDef,
+    syntax::{
+        self, BitDef, Content, FieldDef, FieldType, GroupDef, GroupLength, Len, TRIPLET_HEADER,
+        Tail,
+    },
 };
 
 #[derive(Debug)]
@@ -39,6 +46,8 @@ pub enum PartDef {
     None,
     Field(&'static FieldDef),
     Triplet(&'static TripletDef),
+    /// A control sequence, or an order or segment of other content architectures.
+    Sequence(&'static SequenceDef),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -50,6 +59,10 @@ pub enum Role {
     Field,
     Triplet,
     Group,
+    /// Self-identifying unit of object data, such as a PTOCA control sequence.
+    Sequence,
+    /// Characters of object data, such as PTOCA code points.
+    Text,
     Padding,
     /// Not described by the registry yet, or after a damaged length.
     Unparsed,
@@ -298,6 +311,12 @@ impl Decoder<'_> {
     fn sf_data(&mut self, s: &'static syntax::SfSyntax, data: Range<u64>, out: &mut Vec<Part>) {
         let first = out.len();
         let pos = self.fields(s.fields, data.start, data.start, data.end, out);
+        if let (Some(content), Some(last)) = (s.content, out[first..].last_mut()) {
+            let range = last.range.clone();
+            last.children = match content {
+                Content::Ptoca => self.ptoca(range),
+            };
+        }
         match s.tail {
             Tail::Triplets => self.triplets(pos, data.end, out),
             Tail::Groups(group) => {

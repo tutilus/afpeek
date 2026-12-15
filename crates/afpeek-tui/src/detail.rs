@@ -374,6 +374,16 @@ impl Detail {
             PartDef::Triplet(def) => {
                 lines.push(Line::from(format!("Triplet, {:?}", def.status)));
             }
+            PartDef::Sequence(def) => {
+                let chained = match part.children.first() {
+                    Some(c) if c.label == "LENGTH" => "chained",
+                    _ => "unchained",
+                };
+                lines.push(Line::from(format!(
+                    "Control sequence X'{:02X}', {chained}",
+                    def.function
+                )));
+            }
             PartDef::None => {}
         }
         if let Value::Bits { fields, .. } = &part.value {
@@ -406,6 +416,7 @@ impl Detail {
         for p in std::iter::once(part).chain(ancestors.iter().copied()) {
             match (p.role, p.def) {
                 (_, PartDef::Triplet(def)) => return Some(def.spec),
+                (_, PartDef::Sequence(def)) => return Some(def.spec),
                 (Role::Introducer | Role::Extension, _) => return Some(INTRODUCER_SPEC),
                 (Role::Padding, _) => return Some(PADDING_SPEC),
                 (Role::Prefix, _) => return None,
@@ -483,8 +494,9 @@ fn leaves(decoded: &Decoded) -> Vec<Leaf> {
 fn colors(role: Role) -> [Color; 2] {
     match role {
         Role::Prefix | Role::Padding => [Color::DarkGray, Color::Gray],
-        Role::Introducer => [Color::Blue, Color::LightBlue],
-        Role::Extension => [Color::Magenta, Color::LightMagenta],
+        Role::Introducer | Role::Extension => [Color::Blue, Color::LightBlue],
+        Role::Sequence => [Color::Magenta, Color::LightMagenta],
+        Role::Text => [Color::White, Color::Gray],
         Role::Field => [Color::Green, Color::LightGreen],
         Role::Triplet => [Color::Yellow, Color::LightYellow],
         Role::Group => [Color::Cyan, Color::LightCyan],

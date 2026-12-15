@@ -119,6 +119,15 @@ pub struct SfSyntax {
     pub id: SfId,
     pub fields: &'static [FieldDef],
     pub tail: Tail,
+    /// Grammar of the last field, an object's data.
+    pub content: Option<Content>,
+}
+
+/// Object content architectures with a decoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Content {
+    /// Presentation text: control sequences and code points.
+    Ptoca,
 }
 
 /// Triplet fields after Tlength and Tid, which every triplet shares.
