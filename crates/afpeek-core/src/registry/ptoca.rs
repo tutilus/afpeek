@@ -4,22 +4,13 @@
 //! tables: LENGTH is at 2, TYPE at 3, parameters from 4. A chained sequence has no
 //! prefix and class, but keeps the same offsets. The GAR, GIR and GOR tables count
 //! from LENGTH; their offsets are shifted by 2 here.
+//!
+//! A [`SequenceDef`] stands for both forms: the unchained function type is even,
+//! the chained one odd (p. 36); some exist in one form only. Its `code` is the even
+//! type, its `fields` the parameters from offset 4; the introducer is [`INTRODUCER`].
 
-use super::syntax::{FieldDef, FieldType::*, M, O, field, reserved, rest};
+use super::syntax::{FieldDef, FieldType::*, M, O, SequenceDef, field, reserved, rest};
 use super::{Spec, SpecDoc};
-
-/// A control sequence, both forms: the unchained function type is even, the
-/// chained one odd (p. 36). Some exist in one form only.
-#[derive(Debug, PartialEq, Eq)]
-pub struct SequenceDef {
-    /// Function type with its low-order bit cleared.
-    pub function: u8,
-    pub acronym: &'static str,
-    pub name: &'static str,
-    pub spec: Spec,
-    /// Parameters, from offset 4.
-    pub fields: &'static [FieldDef],
-}
 
 /// Control Sequence Introducer (p. 38): prefix and class only when unchained.
 pub static INTRODUCER: &[FieldDef] = &[
@@ -60,14 +51,14 @@ pub static TEXT: FieldDef = rest(
 );
 
 const fn seq(
-    function: u8,
+    code: u16,
     acronym: &'static str,
     name: &'static str,
     page: u16,
     fields: &'static [FieldDef],
 ) -> SequenceDef {
     SequenceDef {
-        function,
+        code,
         acronym,
         name,
         spec: Spec {
@@ -263,9 +254,9 @@ pub(crate) static SEQUENCES: &[SequenceDef] = &[
 
 /// The control sequence of a function type, chained or not.
 pub fn sequence(function: u8) -> Option<&'static SequenceDef> {
-    let even = function & 0xFE;
+    let even = u16::from(function & 0xFE);
     SEQUENCES
-        .binary_search_by_key(&even, |s| s.function)
+        .binary_search_by_key(&even, |s| s.code)
         .ok()
         .map(|i| &SEQUENCES[i])
 }

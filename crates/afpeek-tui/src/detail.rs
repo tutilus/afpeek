@@ -4,9 +4,9 @@
 use std::{borrow::Cow, ops::Range};
 
 use afpeek_core::{
-    CodePage, Decoded, Part, PartDef, Record, Role, Value, decode,
+    CodePage, Decoded, Part, PartDef, Record, Role, Value, decode_in,
     registry::{
-        Spec,
+        Spec, SpecDoc,
         syntax::{INTRODUCER_SPEC, PADDING_SPEC},
     },
 };
@@ -70,6 +70,8 @@ struct Leaf {
 pub struct Detail {
     /// Index of the record in the index.
     pub rec: usize,
+    /// Records indexed when it was decoded: the last one may depend on the next.
+    pub seen: usize,
     pub decoded: Decoded,
     range: Range<u64>,
     leaves: Vec<Leaf>,
@@ -85,8 +87,10 @@ pub struct Detail {
 }
 
 impl Detail {
-    pub fn new(data: &[u8], rec: usize, record: &Record, cp: CodePage) -> Self {
-        let decoded = decode(data, record, cp);
+    /// Decodes `records[rec]`, with its neighbours for data split over records.
+    pub fn new(data: &[u8], records: &[Record], rec: usize, cp: CodePage) -> Self {
+        let record = &records[rec];
+        let decoded = decode_in(data, records, rec, cp);
         let range = record.offset.min(data.len() as u64)..record.end().min(data.len() as u64);
         let leaves = leaves(&decoded);
         // Start on the first field after the introducer, if any.
@@ -99,6 +103,7 @@ impl Detail {
             .unwrap_or(0);
         let mut detail = Self {
             rec,
+            seen: records.len(),
             decoded,
             range,
             leaves,
@@ -374,15 +379,19 @@ impl Detail {
             PartDef::Triplet(def) => {
                 lines.push(Line::from(format!("Triplet, {:?}", def.status)));
             }
-            PartDef::Sequence(def) => {
+            PartDef::Sequence(def) if def.spec.doc == SpecDoc::Ptoca => {
                 let chained = match part.children.first() {
                     Some(c) if c.label == "LENGTH" => "chained",
                     _ => "unchained",
                 };
                 lines.push(Line::from(format!(
                     "Control sequence X'{:02X}', {chained}",
-                    def.function
+                    def.code
                 )));
+            }
+            PartDef::Sequence(def) => {
+                let format = if def.code > 0xFF { "extended" } else { "long" };
+                lines.push(Line::from(format!("Self-defining field, {format} format")));
             }
             PartDef::None => {}
         }

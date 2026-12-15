@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use afpeek_core::{
     AfpFile, AnomalyKind, CodePage, Decoded, Envelope, Hit, Index, IndexBuilder, Query, Role,
-    Searcher, SfId, SfLayout, Tree, decode, ebcdic, envelope,
+    Searcher, SfId, SfLayout, Tree, decode_in, ebcdic, envelope,
     registry::{self, SfType},
     search::SearchOptions,
 };
@@ -236,8 +236,9 @@ fn decode_all(data: &[u8], index: &Index) -> Vec<Decoded> {
     index
         .records
         .iter()
-        .map(|rec| {
-            let d = decode(data, rec, CodePage::Cp500);
+        .enumerate()
+        .map(|(i, rec)| {
+            let d = decode_in(data, &index.records, i, CodePage::Cp500);
             let leaves = d.leaves();
             assert_eq!(leaves[0].range.start, rec.offset);
             assert_eq!(
@@ -442,4 +443,59 @@ fn sample_text_decodes_into_control_sequences() {
         expected.iter().map(|&(a, n)| (a.to_owned(), n)).collect();
     assert_eq!(counts, expected);
     assert!(text.contains("Lorem"), "{text}");
+}
+
+#[test]
+fn sample_images_decode_across_ipds() {
+    let file = sample("sample.afp");
+    let data = file.bytes();
+    let index = Index::build(data);
+    let decoded = decode_all(data, &index);
+    let labels = |d: &Decoded| -> Vec<String> {
+        d.parts
+            .last()
+            .unwrap()
+            .children
+            .iter()
+            .map(|p| p.label.to_string())
+            .collect()
+    };
+    // FOP cuts Image Data every 8192 bytes: the second image spans 4 IPDs.
+    let ipds: Vec<_> = find(&decoded, "IPD").collect();
+    assert_eq!(ipds.len(), 6);
+    assert_eq!(
+        labels(ipds[2]),
+        [
+            "X'70' Begin Segment",
+            "X'91' Begin Image Content",
+            "X'94' Image Size",
+            "X'95' Image Encoding",
+            "X'96' IDE Size",
+            "X'9B' IDE Structure",
+            "X'FE92' Image Data (continues)",
+        ]
+    );
+    for middle in &ipds[3..5] {
+        assert_eq!(
+            labels(middle),
+            ["X'FE92' Image Data (continued, continues)"]
+        );
+    }
+    assert_eq!(
+        labels(ipds[5]),
+        [
+            "X'FE92' Image Data (continued)",
+            "X'93' End Image Content",
+            "X'71' End Segment",
+        ]
+    );
+    // Both IDDs declare Function Set 11.
+    for idd in find(&decoded, "IDD") {
+        let fs = idd.parts.last().unwrap().children.last().unwrap();
+        assert_eq!(fs.label, "X'F7' IOCA Function Set Identification");
+        assert_eq!(
+            fs.children.last().unwrap().value_text(),
+            "X'0B' Function Set 11"
+        );
+    }
 }

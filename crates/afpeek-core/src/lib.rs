@@ -15,7 +15,7 @@ pub mod tree;
 mod testutil;
 
 pub use anomaly::{Anomaly, AnomalyKind};
-pub use decode::{Decoded, Part, PartDef, Role, Value, decode};
+pub use decode::{Decoded, Part, PartDef, Role, Value, decode, decode_in};
 pub use ebcdic::CodePage;
 pub use envelope::Envelope;
 pub use file::AfpFile;

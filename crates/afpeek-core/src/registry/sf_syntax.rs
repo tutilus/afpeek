@@ -88,7 +88,7 @@ pub(super) static SF_SYNTAX: &[SfSyntax] = &[
     // GDD, p. 208.
     sf(0xD3A6BB, &[rest(0, Undf, "GOCAdes", "Up to 32,759 bytes of GOCA-defined descriptor data", O)], Tail::None),
     // IDD, p. 209.
-    sf(0xD3A6FB, &[rest(0, Undf, "IOCAdes", "Up to 32,759 bytes of IOCA-defined descriptor data", O)], Tail::None),
+    object(0xD3A6FB, &[rest(0, Undf, "IOCAdes", "Up to 32,759 bytes of IOCA-defined descriptor data", O)], Content::IocaDescriptor),
     // BPS, p. 167.
     sf(0xD3A85F, &named("PsegName", "Name of the page segment", M), Tail::Triplets),
     // BOC, p. 155.
@@ -221,5 +221,5 @@ pub(super) static SF_SYNTAX: &[SfSyntax] = &[
     // NOP, p. 312.
     sf(0xD3EEEE, &[rest(0, Undf, "UndfData", "Up to 32,759 bytes of data with no architectural definition", O)], Tail::None),
     // IPD, p. 231.
-    sf(0xD3EEFB, &[rest(0, Undf, "IOCAdat", "Up to 32,759 bytes of IOCA defined data", O)], Tail::None),
+    object(0xD3EEFB, &[rest(0, Undf, "IOCAdat", "Up to 32,759 bytes of IOCA defined data", O)], Content::Ioca),
 ];

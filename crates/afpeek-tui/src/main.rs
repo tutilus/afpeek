@@ -287,9 +287,11 @@ impl<'a> App<'a> {
             self.detail = None;
             return;
         };
-        if self.detail.as_ref().is_none_or(|d| d.rec != rec) {
-            let record = &self.index.records[rec];
-            self.detail = Some(Detail::new(self.data, rec, record, self.cp));
+        let records = &self.index.records;
+        // The last indexed record may continue in records indexed since.
+        let stale = |d: &Detail| d.rec != rec || (d.rec + 1 == d.seen && d.seen < records.len());
+        if self.detail.as_ref().is_none_or(stale) {
+            self.detail = Some(Detail::new(self.data, records, rec, self.cp));
         }
     }
 
@@ -1252,5 +1254,31 @@ mod tests {
         assert!(screen.contains("│    TYPE  X'DB' Transparent Data"));
         assert!(screen.contains("│PTOCA Reference, p. 115"));
         assert!(screen.contains("└TRNDATA─"));
+    }
+
+    #[test]
+    fn image_data_split_over_ipds() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        let ipd = registry::sf_by_acronym("IPD").unwrap().id;
+        let ipds: Vec<_> = (0..app.index.records.len())
+            .filter(|&i| app.index.records[i].id == ipd)
+            .collect();
+        // A middle IPD of the second image: only Image Data, begun and ended elsewhere.
+        app.selected = app.rows.row_of_record(ipds[3]);
+        app.sync_detail();
+        app.focus = Focus::Parts;
+        app.handle_key(KeyCode::Down);
+        assert_eq!(
+            detail(&app).selected_part().unwrap().label,
+            "X'FE92' Image Data (continued, continues)"
+        );
+        let screen = screen_sized(&mut app, 160, 50);
+        assert!(
+            screen.contains("│    DATA (continued)  8192 bytes"),
+            "{screen}"
+        );
+        assert!(screen.contains("│Self-defining field, extended format"));
+        assert!(screen.contains("│IOCA Reference, p. 73"));
     }
 }

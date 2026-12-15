@@ -58,16 +58,24 @@ impl Decoder<'_> {
             } else {
                 0
             };
-            self.anomalies
-                .push(Anomaly::new(start, AnomalyKind::BadSequence { length }));
+            self.anomalies.push(Anomaly::new(
+                start,
+                AnomalyKind::BadSequence {
+                    length: u16::from(length),
+                },
+            ));
             return None;
         }
         let length = self.file[length_at as usize];
         let function = self.file[length_at as usize + 1];
         let stop = length_at + u64::from(length);
         if length < 2 || stop > end {
-            self.anomalies
-                .push(Anomaly::new(start, AnomalyKind::BadSequence { length }));
+            self.anomalies.push(Anomaly::new(
+                start,
+                AnomalyKind::BadSequence {
+                    length: u16::from(length),
+                },
+            ));
             return None;
         }
         // Offsets count from the prefix, present or not.
@@ -83,7 +91,9 @@ impl Decoder<'_> {
         } else {
             self.anomalies.push(Anomaly::new(
                 start,
-                AnomalyKind::UnknownSequence { function },
+                AnomalyKind::UnknownSequence {
+                    code: u16::from(function),
+                },
             ));
         }
         let header = if chained {
@@ -232,7 +242,7 @@ mod tests {
     fn unknown_function_type() {
         let d = decode_ptx(&[0x2B, 0xD3, 0x03, 0x02, 0xAA]);
         let kinds: Vec<_> = d.anomalies.iter().map(|a| a.kind).collect();
-        assert_eq!(kinds, [AnomalyKind::UnknownSequence { function: 0x02 }]);
+        assert_eq!(kinds, [AnomalyKind::UnknownSequence { code: 0x02 }]);
         assert_eq!(outline(&d)[0], "Control sequence X'02'");
     }
 

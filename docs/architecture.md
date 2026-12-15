@@ -24,7 +24,8 @@ afpeek-core
 ├── index       IndexBuilder, Index, Record
 ├── tree        Tree, Node, NodeId, RecIdx: the hierarchy
 ├── decode      Decoded, Part, PartDef, Role, Value: on-demand decoding
-│   └── ptoca   PTOCA control sequences and code points
+│   ├── ptoca   PTOCA control sequences and code points
+│   └── ioca    IOCA self-defining fields, across IPDs
 ├── search      Query, Searcher, Hit, TextEncoding
 └── anomaly     Anomaly, AnomalyKind
 ```
@@ -117,17 +118,20 @@ The introducer, its extension, the triplet header and padding are described the 
 
 Described today: every structured field and triplet of `sample.afp` (MO:DCA ch. 5 and 6), that is Begin and End of documents, page groups, pages, resources, resource groups, page segments, objects and environment groups; MCF, MDR, MPO, MIO, MPS, IMM, IPS, IPO, IOB, OBD, OBP, PGD, TLE, NOP, and the data and descriptor fields whose content belongs to an OCA (PTX, IPD, GAD, OCD, PTD, IDD, GDD), kept as UNDF. Triplets X'01', X'02', X'04', X'10', X'1F', X'21', X'24', X'26', X'36', X'43', X'4B', X'4C', X'5D', X'8B'. Tests check that tables are sorted, registered, and that fields neither overlap nor run past their bits.
 
-`SfSyntax::content: Option<Content>` names the object content architecture of the field's last parameter, decoded by a submodule of `decode`. Only `Content::Ptoca` exists so far, on PTX.
+`SfSyntax::content: Option<Content>` names the object content architecture of the field's last parameter, decoded by a submodule of `decode`: `Content::Ptoca` on PTX, `Content::Ioca` on IPD, `Content::IocaDescriptor` on IDD.
 
-PTOCA control sequences have a table of their own, `registry::ptoca` (PTOCA table 4, p. 25, and ch. 4), with the same `FieldDef`s:
+Units of object data (PTOCA control sequences, IOCA self-defining fields, later GOCA orders) share one type, with the same `FieldDef`s:
 
 ```rust
-pub struct SequenceDef { pub function: u8, pub acronym: &'static str, pub name: &'static str,
+pub struct SequenceDef { pub code: u16, pub acronym: &'static str, pub name: &'static str,
                          pub spec: Spec, pub fields: &'static [FieldDef] }
-pub fn sequence(function: u8) -> Option<&'static SequenceDef>;   // chained (odd) or not
+registry::ptoca::sequence(function: u8) -> Option<&'static SequenceDef>;   // chained (odd) or not
+registry::ioca::sdf_def(code: u16) -> Option<&'static SequenceDef>;        // X'70', X'FE92'…
 ```
 
-All 31 sequences are described. Offsets count from the Control Sequence Prefix as in the unchained syntax tables, so a chained sequence, which has no prefix, keeps the same offsets; GAR, GIR and GOR tables count from LENGTH and are shifted by 2.
+PTOCA (`registry::ptoca`, table 4 p. 25 and ch. 4): all 31 sequences are described. Offsets count from the Control Sequence Prefix as in the unchained syntax tables, so a chained sequence, which has no prefix, keeps the same offsets; GAR, GIR and GOR tables count from LENGTH and are shifted by 2.
+
+IOCA (`registry::ioca`, table 3 p. 22, ch. 5, appendix D for the IDD): the 27 self-defining fields, long format (code, 1-byte length) or extended (`X'FE'` code, 2-byte length, p. 21), offsets as printed from the code; plus the IDD's fixed parameters. Variable lists (band bit counts, color names, tile entries) are kept as one UNDF field.
 
 ### ebcdic
 
@@ -207,7 +211,8 @@ Damaged nesting is reported, never fatal, and anomalies are placed where the ind
 Only called for the selected record:
 
 ```rust
-pub fn decode(data: &[u8], rec: &Record, cp: CodePage) -> Decoded;
+pub fn decode(data: &[u8], rec: &Record, cp: CodePage) -> Decoded;           // the record alone
+pub fn decode_in(data: &[u8], records: &[Record], i: usize, cp: CodePage) -> Decoded;  // with its neighbours
 
 pub struct Decoded { pub def: Option<&'static SfDef>, pub parts: Vec<Part>, pub anomalies: Vec<Anomaly> }
 pub struct Part {
@@ -237,6 +242,7 @@ impl Decoded { pub fn flatten(&self); pub fn leaves(&self); }
 - The prefix splits into RDW (z/OS record length, not an AFPC definition) and the `0x5A` carriage control. A line data record is its RDW and its text.
 - Layout anomalies (`SfLayout`) are included in `Decoded::anomalies`.
 - PTOCA (`decode::ptoca`): the data is a stream of control sequences and runs of code points. `2B D3` starts an unchained sequence; an odd function type chains the next one, which starts at its length (p. 36). Each sequence is a `Sequence` part holding its introducer fields and parameters (`PartDef::Sequence`); code points form `Text` parts. A bad length yields `BadSequence` and leaves the rest `Unparsed`; an unknown function type yields `UnknownSequence`; missing mandatory parameters `ShortField`; extra parameters are `Unparsed` (p. 39). Code points are read with the default code page: the active font's encoding (SCFL → MCF → code page) is not resolved yet.
+- IOCA (`decode::ioca`): an Image Segment may be split anywhere over consecutive IPDs (IOCA p. 165), and FOP cuts Image Data every 8192 bytes. `decode_in` therefore reads the IPDs from the first of the run as one stream, walks the self-defining fields by their lengths up to the record decoded (headers only, the image data is skipped), and reads a few bytes of the next IPD for a header cut at the end. A field cut by the record is shown with what lies in it, labeled "(continued)" or "(continues)", without anomaly. A field that the last IPD of the run leaves incomplete yields `BadSequence`; an unknown code `UnknownSequence`, once, where the field starts; data after End Segment is ignored (p. 165). The IDD's fixed parameters come first, then its self-defining fields. The TUI decodes with `decode_in`, and decodes the last indexed record again when the index grows.
 
 ### search: incremental search
 
@@ -319,7 +325,7 @@ text_column = "ebcdic"  # ebcdic, ascii: hex view text column at startup
 7. ~~**Configuration**: `SearchOptions` in the core; `config.toml` read by the TUI with defaults on error; first settings: search case, default code page, initial text column, maximum matches; matching command-line options.~~ Done.
 8. **OCA decoders**, in sub-steps: `SfSyntax::content`, `Part`s for control sequences, orders and segments; reassembly of segmented fields where a decoder needs it.
    1. ~~**PTOCA**: the 31 control sequences and code points of PTX.~~ Done.
-   2. **IOCA**: image segments and self-defining fields of IPD (and IDD).
+   2. ~~**IOCA**: image segments and self-defining fields of IPD (and IDD), across IPDs.~~ Done.
    3. **GOCA**: drawing orders of GAD (and GDD).
    4. **BCOCA**: bar code data of BDA (and BDD).
    5. **FOCA**: font objects (FNC, FNO, FNI, CPC…).

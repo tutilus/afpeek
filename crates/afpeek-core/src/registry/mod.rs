@@ -5,6 +5,7 @@
 //! MO:DCA tables 53 and 55, FOCA tables 22 and 23, Line Data appendix B,
 //! type and category codes from MO:DCA ch. 3; syntax from MO:DCA ch. 5 and 6.
 
+pub mod ioca;
 pub mod ptoca;
 mod sf_syntax;
 mod sf_table;
@@ -29,6 +30,7 @@ pub enum SpecDoc {
     Foca,
     LineData,
     Ptoca,
+    Ioca,
 }
 
 impl SpecDoc {
@@ -38,6 +40,7 @@ impl SpecDoc {
             SpecDoc::Foca => "FOCA Reference",
             SpecDoc::LineData => "AFP Programming Guide and Line Data Reference",
             SpecDoc::Ptoca => "PTOCA Reference",
+            SpecDoc::Ioca => "IOCA Reference",
         }
     }
 }
@@ -418,8 +421,8 @@ mod tests {
     #[test]
     fn ptoca_sequences_are_sorted_and_even() {
         let seqs = ptoca::SEQUENCES;
-        assert!(seqs.windows(2).all(|w| w[0].function < w[1].function));
-        assert!(seqs.iter().all(|s| s.function & 1 == 0));
+        assert!(seqs.windows(2).all(|w| w[0].code < w[1].code));
+        assert!(seqs.iter().all(|s| s.code & 1 == 0 && s.code <= 0xFF));
         assert_eq!(seqs.len(), 31, "PTOCA table 4");
         for s in seqs {
             check_fields(s.acronym, s.fields, 4);
@@ -427,6 +430,21 @@ mod tests {
         assert_eq!(ptoca::sequence(0xDB).unwrap().acronym, "TRN");
         assert_eq!(ptoca::sequence(0x6D).unwrap().acronym, "GLC");
         assert!(ptoca::sequence(0x00).is_none());
+    }
+
+    #[test]
+    fn ioca_fields_are_sorted() {
+        let sdfs = ioca::SDFS;
+        assert!(sdfs.windows(2).all(|w| w[0].code < w[1].code));
+        assert_eq!(sdfs.len(), 27, "IOCA table 3");
+        for s in sdfs {
+            let header = if s.code > 0xFF { 4 } else { 2 };
+            assert!(s.code <= 0xFF || s.code >> 8 == u16::from(ioca::EXTENDED));
+            check_fields(s.name, s.fields, header);
+        }
+        check_fields("IDD", ioca::IDD, 0);
+        assert_eq!(ioca::sdf_def(0xFE92).unwrap().name, "Image Data");
+        assert!(ioca::sdf_def(0x99).is_none());
     }
 
     #[test]

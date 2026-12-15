@@ -4,6 +4,7 @@
 //! `Unparsed`, and damaged lengths become anomalies, never failures. Object data
 //! is decoded by a submodule per content architecture.
 
+mod ioca;
 mod ptoca;
 
 use std::{borrow::Cow, ops::Range};
@@ -14,10 +15,9 @@ use crate::index::Record;
 use crate::introducer::SfLayout;
 use crate::registry::{
     self, SfDef, TripletDef,
-    ptoca::SequenceDef,
     syntax::{
-        self, BitDef, Content, FieldDef, FieldType, GroupDef, GroupLength, Len, TRIPLET_HEADER,
-        Tail,
+        self, BitDef, Content, FieldDef, FieldType, GroupDef, GroupLength, Len, SequenceDef,
+        TRIPLET_HEADER, Tail,
     },
 };
 
@@ -175,11 +175,23 @@ impl Decoded {
     }
 }
 
-/// Decodes `rec` from `file`, with `cp` for CHAR fields.
+/// Decodes `rec` from `file` on its own, with `cp` for CHAR fields. Object data
+/// continued from a previous record (IPD) is then misread: prefer [`decode_in`].
 pub fn decode(file: &[u8], rec: &Record, cp: CodePage) -> Decoded {
+    decode_in(file, std::slice::from_ref(rec), 0, cp)
+}
+
+/// Decodes `records[i]`, looking at its neighbours for object data split over
+/// several records, such as an IOCA Image Segment over IPDs (IOCA p. 165).
+pub fn decode_in(file: &[u8], records: &[Record], i: usize, cp: CodePage) -> Decoded {
+    let rec = &records[i];
     let mut d = Decoder {
         file,
         cp,
+        records,
+        current: i,
+        clip: false,
+        clip_after: false,
         anomalies: Vec::new(),
     };
     let (def, parts) = if rec.is_line_data() {
@@ -199,6 +211,13 @@ pub fn decode(file: &[u8], rec: &Record, cp: CodePage) -> Decoded {
 struct Decoder<'a> {
     file: &'a [u8],
     cp: CodePage,
+    /// The index's records, `current` being decoded.
+    records: &'a [Record],
+    current: usize,
+    /// The fields being laid out belong to a unit cut by the record's bounds.
+    clip: bool,
+    /// That unit continues after the record.
+    clip_after: bool,
     anomalies: Vec<Anomaly>,
 }
 
@@ -315,6 +334,8 @@ impl Decoder<'_> {
             let range = last.range.clone();
             last.children = match content {
                 Content::Ptoca => self.ptoca(range),
+                Content::Ioca => self.ioca(range),
+                Content::IocaDescriptor => self.ioca_descriptor(range),
             };
         }
         match s.tail {
@@ -353,9 +374,33 @@ impl Decoder<'_> {
         let mut pos = from;
         for def in defs {
             let start = base + u64::from(def.offset);
+            if self.clip && start < from {
+                // Begun in a previous record: only its end is here.
+                let stop = match def.len {
+                    Len::Fixed(n) => start + u64::from(n),
+                    Len::Rest => end,
+                };
+                if stop <= from {
+                    continue;
+                }
+                let mut part = Part::new(
+                    from..stop.min(end),
+                    Role::Field,
+                    format!("{} (continued)", def.name),
+                );
+                part.value = Value::Bytes;
+                part.def = PartDef::Field(def);
+                out.push(part);
+                pos = stop.min(end);
+                if stop >= end {
+                    return pos;
+                }
+                continue;
+            }
             if start >= end {
-                // Trailing optional fields may be omitted (MO:DCA ch. 3, p. 30).
-                if def.mandatory {
+                // Trailing optional fields may be omitted (MO:DCA ch. 3, p. 30);
+                // in a cut unit, the others are in the next record.
+                if def.mandatory && !self.clip {
                     self.short(end, def);
                 }
                 break;
@@ -365,8 +410,18 @@ impl Decoder<'_> {
             }
             let stop = match def.len {
                 Len::Fixed(n) => start + u64::from(n),
+                // The rest of a unit cut by the record is in the next one too.
+                Len::Rest if self.clip_after => end + 1,
                 Len::Rest => end,
             };
+            if stop > end && self.clip {
+                let mut part =
+                    Part::new(start..end, Role::Field, format!("{} (continues)", def.name));
+                part.value = Value::Bytes;
+                part.def = PartDef::Field(def);
+                out.push(part);
+                return end;
+            }
             if stop > end {
                 self.short(start, def);
                 out.push(Part::unparsed(start..end));

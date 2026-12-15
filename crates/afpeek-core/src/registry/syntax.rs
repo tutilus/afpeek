@@ -128,6 +128,24 @@ pub struct SfSyntax {
 pub enum Content {
     /// Presentation text: control sequences and code points.
     Ptoca,
+    /// Image Segment, possibly split over consecutive IPDs.
+    Ioca,
+    /// IDD: Image Presentation Space, then self-defining fields.
+    IocaDescriptor,
+}
+
+/// A self-identifying unit of object data: a PTOCA control sequence, an IOCA
+/// self-defining field… Its `fields` include its header, at the references' offsets.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SequenceDef {
+    /// PTOCA: function type with its low-order bit cleared. IOCA: the code,
+    /// two bytes for the extended format (X'FE92').
+    pub code: u16,
+    /// Empty where the reference gives none.
+    pub acronym: &'static str,
+    pub name: &'static str,
+    pub spec: Spec,
+    pub fields: &'static [FieldDef],
 }
 
 /// Triplet fields after Tlength and Tid, which every triplet shares.
