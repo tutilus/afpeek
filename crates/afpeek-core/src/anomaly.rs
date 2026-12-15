@@ -24,3 +24,27 @@ impl Anomaly {
         Self { offset, kind }
     }
 }
+
+impl std::fmt::Display for AnomalyKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AnomalyKind::Unrecognized { skipped } => {
+                write!(f, "{skipped} unrecognized bytes skipped")
+            }
+            AnomalyKind::BadLength { length } => write!(f, "invalid length {length}"),
+            AnomalyKind::BadExtension { length } => write!(f, "invalid extension length {length}"),
+            AnomalyKind::BadPadding { length } => write!(f, "invalid padding length {length}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display() {
+        let kind = AnomalyKind::Unrecognized { skipped: 7 };
+        assert_eq!(kind.to_string(), "7 unrecognized bytes skipped");
+    }
+}

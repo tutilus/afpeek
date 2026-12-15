@@ -30,6 +30,13 @@ impl Record {
     pub fn is_line_data(&self) -> bool {
         self.id == SfId::LINE_DATA
     }
+
+    /// Whether [`SfLayout::compute`](crate::SfLayout::compute) may report anomalies:
+    /// indexed lengths are valid, so only an extension or padding can be wrong.
+    pub fn has_optional_parts(&self) -> bool {
+        !self.is_line_data()
+            && self.flags & (Introducer::FLAG_EXTENSION | Introducer::FLAG_PADDING) != 0
+    }
 }
 
 #[derive(Debug, Default)]

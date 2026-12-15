@@ -1,0 +1,35 @@
+# AFP samples
+
+Synthetic but realistic AFP files, produced by Apache FOP from `sample.fo`. They contain no real data and are checked by `crates/afpeek-core/tests/samples.rs`.
+
+| File | Content |
+|---|---|
+| `sample.afp` | 0x5A stream, 4 pages, 205 structured fields, no anomaly. |
+| `sample-rdw.afp` | Same records behind RDWs, plus 2 line data records before the document (mixed document). |
+| `sample-damaged.afp` | `sample.afp` with the damages listed below. |
+
+## What `sample.afp` covers
+
+- **Resource group** (BRG): a page segment (BPS) holding an IOCA image, an IOCA image object, and an embedded TrueType font (DejaVu Sans) in an object container (BOC, 93 OCD).
+- **Document** (BDT) with 3 **page groups** (BNG), one per FO page sequence, each preceded by an IMM and TLEs.
+- **Pages**: active environment group (MCF, MPO, MPS, PGD, PTD), PTOCA text (PTX) in Helvetica, Times, Courier and DejaVu, page overlay and page segment includes (IPO, IPS), object include (IOB), TLE and NOP, and a GOCA graphic (BGR, GDD, GAD) from SVG.
+
+## Damages in `sample-damaged.afp`
+
+1. Extension flag set on the first IMM: the extension length runs past the field (`BadExtension`).
+2. Padding flag set on the first NOP: the padding length exceeds the data (`BadPadding`).
+3. Second EPG removed: page 2 has no End.
+4. Seven stray bytes before BDT (`Unrecognized`).
+5. File truncated inside the final EDT (`BadLength`, then `Unrecognized`).
+
+## Regenerating
+
+```sh
+tests/data/samples/generate.sh
+```
+
+It runs FOP with a full JDK through the flake's locked nixpkgs, then `derive.py` for the two variants. Output is deterministic.
+
+- `fop.xconf.in`: FOP configuration. IBM core fonts with built-in metrics, plus DejaVu Sans embedded (`@DEJAVU_TTF@` is filled in by the script).
+- `logo.png`, `badge.png`: generated test images.
+- `S1SAMPLE.psg`: page segment wrapping FOP's IOCA rendering of `logo.png`; FOP substitutes it for `logo.png` in the letter.

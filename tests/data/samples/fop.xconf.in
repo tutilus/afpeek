@@ -1,0 +1,86 @@
+<?xml version="1.0"?>
+<fop version="1.0">
+  <renderers>
+    <renderer mime="application/x-afp">
+      <images mode="color" bits-per-pixel="8"/>
+      <fonts>
+        <font>
+          <afp-font type="outline" codepage="T1V10500" encoding="Cp500" characterset="C0H20000" base14-font="Helvetica"/>
+          <font-triplet name="Helvetica" style="normal" weight="normal"/>
+          <font-triplet name="Arial" style="normal" weight="normal"/>
+          <font-triplet name="sans-serif" style="normal" weight="normal"/>
+        </font>
+        <font>
+          <afp-font type="outline" codepage="T1V10500" encoding="Cp500" characterset="C0H30000" base14-font="HelveticaOblique"/>
+          <font-triplet name="Helvetica" style="italic" weight="normal"/>
+          <font-triplet name="Arial" style="italic" weight="normal"/>
+          <font-triplet name="sans-serif" style="italic" weight="normal"/>
+        </font>
+        <font>
+          <afp-font type="outline" codepage="T1V10500" encoding="Cp500" characterset="C0H40000" base14-font="HelveticaBold"/>
+          <font-triplet name="Helvetica" style="normal" weight="bold"/>
+          <font-triplet name="Arial" style="normal" weight="bold"/>
+          <font-triplet name="sans-serif" style="normal" weight="bold"/>
+        </font>
+        <font>
+          <afp-font type="outline" codepage="T1V10500" encoding="Cp500" characterset="C0H50000" base14-font="HelveticaBoldOblique"/>
+          <font-triplet name="Helvetica" style="italic" weight="bold"/>
+          <font-triplet name="Arial" style="italic" weight="bold"/>
+          <font-triplet name="sans-serif" style="italic" weight="bold"/>
+        </font>
+        <font>
+          <afp-font type="outline" codepage="T1V10500" encoding="Cp500" characterset="C0N20000" base14-font="TimesRoman"/>
+          <font-triplet name="Times" style="normal" weight="normal"/>
+          <font-triplet name="Times Roman" style="normal" weight="normal"/>
+          <font-triplet name="serif" style="normal" weight="normal"/>
+          <font-triplet name="any" style="normal" weight="normal"/>
+        </font>
+        <font>
+          <afp-font type="outline" codepage="T1V10500" encoding="Cp500" characterset="C0N30000" base14-font="TimesItalic"/>
+          <font-triplet name="Times" style="italic" weight="normal"/>
+          <font-triplet name="Times Roman" style="italic" weight="normal"/>
+          <font-triplet name="serif" style="italic" weight="normal"/>
+          <font-triplet name="any" style="italic" weight="normal"/>
+        </font>
+        <font>
+          <afp-font type="outline" codepage="T1V10500" encoding="Cp500" characterset="C0N40000" base14-font="TimesBold"/>
+          <font-triplet name="Times" style="normal" weight="bold"/>
+          <font-triplet name="Times Roman" style="normal" weight="bold"/>
+          <font-triplet name="serif" style="normal" weight="bold"/>
+          <font-triplet name="any" style="normal" weight="bold"/>
+        </font>
+        <font>
+          <afp-font type="outline" codepage="T1V10500" encoding="Cp500" characterset="C0N50000" base14-font="TimesBoldItalic"/>
+          <font-triplet name="Times" style="italic" weight="bold"/>
+          <font-triplet name="Times Roman" style="italic" weight="bold"/>
+          <font-triplet name="serif" style="italic" weight="bold"/>
+          <font-triplet name="any" style="italic" weight="bold"/>
+        </font>
+        <font>
+          <afp-font type="outline" codepage="T1V10500" encoding="Cp500" characterset="C0420000" base14-font="Courier"/>
+          <font-triplet name="Courier" style="normal" weight="normal"/>
+          <font-triplet name="monospace" style="normal" weight="normal"/>
+        </font>
+        <font>
+          <afp-font type="outline" codepage="T1V10500" encoding="Cp500" characterset="C0430000" base14-font="CourierOblique"/>
+          <font-triplet name="Courier" style="italic" weight="normal"/>
+          <font-triplet name="monospace" style="italic" weight="normal"/>
+        </font>
+        <font>
+          <afp-font type="outline" codepage="T1V10500" encoding="Cp500" characterset="C0440000" base14-font="CourierBold"/>
+          <font-triplet name="Courier" style="normal" weight="bold"/>
+          <font-triplet name="monospace" style="normal" weight="bold"/>
+        </font>
+        <font>
+          <afp-font type="outline" codepage="T1V10500" encoding="Cp500" characterset="C0450000" base14-font="CourierBoldOblique"/>
+          <font-triplet name="Courier" style="italic" weight="bold"/>
+          <font-triplet name="monospace" style="italic" weight="bold"/>
+        </font>
+        <font name="DejaVuSans" embed-url="@DEJAVU_TTF@">
+          <afp-font name="DejaVuSans" type="truetype" codepage="T1120000" encoding="UTF-16BE"/>
+          <font-triplet name="DejaVu" style="normal" weight="normal"/>
+        </font>
+      </fonts>
+    </renderer>
+  </renderers>
+</fop>

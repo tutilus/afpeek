@@ -48,6 +48,12 @@ One repository, several crates:
 
 Future frontends (`afpeek-cli`, `afpeek-mcp`) and rendering (`afpeek-render`) will join the workspace the same way. The library will only move to its own repository if an external project needs an independent release cycle, using `git subtree split` or `git filter-repo --subdirectory-filter crates/afpeek-core` to keep its history.
 
+Sample files to try it on are in [`tests/data/samples`](tests/data/samples):
+
+```sh
+cargo run --release -p afpeek-tui -- tests/data/samples/sample.afp
+```
+
 ## Documentation
 
 - [`docs/architecture.md`](docs/architecture.md): `afpeek-core` modules and types, build order.

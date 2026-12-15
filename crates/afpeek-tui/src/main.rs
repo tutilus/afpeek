@@ -1,5 +1,7 @@
-//! `afpeek <file.afp>`: lists records while the file is indexed in the background.
-//! Arrows/j/k to move, `q` or Esc to quit.
+//! `afpeek <file.afp>`: lists records and anomalies while the file is indexed
+//! in the background. Arrows/j/k to move, n/N for next/previous anomaly, q or Esc to quit.
+
+mod rows;
 
 use std::{
     sync::{
@@ -10,16 +12,17 @@ use std::{
     time::Duration,
 };
 
-use afpeek_core::{AfpFile, Envelope, Index, IndexBuilder, Progress, envelope, registry};
+use afpeek_core::{AfpFile, Envelope, Index, IndexBuilder, Progress, Record, envelope, registry};
 use anyhow::{Context, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::{
     DefaultTerminal, Frame,
     layout::{Constraint, Layout},
-    style::{Modifier, Style},
-    text::Line,
+    style::{Color, Modifier, Style, Stylize},
+    text::{Line, Span},
     widgets::{Block, Gauge, List, ListState},
 };
+use rows::{Row, Rows, layout_anomalies};
 
 /// Bytes indexed between two updates sent to the UI.
 const CHUNK_BYTES: usize = 16 << 20;
@@ -43,7 +46,7 @@ fn main() -> Result<()> {
     let result = thread::scope(|s| {
         let stop = &stop;
         s.spawn(move || index_in_background(data, envelope, tx, stop));
-        let mut app = App::new(path, envelope, data.len() as u64);
+        let mut app = App::new(path, data, envelope);
         let result = app.run(&mut terminal, &rx);
         stop.store(true, Ordering::Relaxed);
         result
@@ -68,21 +71,29 @@ fn index_in_background(
     }
 }
 
-struct App {
+struct App<'a> {
     path: String,
+    data: &'a [u8],
     envelope: Envelope,
     index: Index,
+    rows: Rows,
     progress: Progress,
+    /// Selected row.
     selected: usize,
 }
 
-impl App {
-    fn new(path: String, envelope: Envelope, total: u64) -> Self {
+impl<'a> App<'a> {
+    fn new(path: String, data: &'a [u8], envelope: Envelope) -> Self {
         Self {
             path,
+            data,
             envelope,
             index: Index::default(),
-            progress: Progress { done: 0, total },
+            rows: Rows::default(),
+            progress: Progress {
+                done: 0,
+                total: data.len() as u64,
+            },
             selected: 0,
         }
     }
@@ -91,6 +102,7 @@ impl App {
         loop {
             while let Ok(chunk) = rx.try_recv() {
                 self.index.append(chunk.index);
+                self.rows.update(&self.index);
                 self.progress = chunk.progress;
             }
             terminal.draw(|frame| self.draw(frame))?;
@@ -110,7 +122,11 @@ impl App {
             if key.kind != KeyEventKind::Press {
                 continue;
             }
-            let last = self.index.records.len().saturating_sub(1);
+            let last = self.rows.len(&self.index).saturating_sub(1);
+            let anomaly = |forward| {
+                self.rows
+                    .find_anomaly(&self.index, self.data, self.selected, forward)
+            };
             let sel = self.selected;
             self.selected = match key.code {
                 KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
@@ -120,9 +136,28 @@ impl App {
                 KeyCode::PageUp => sel.saturating_sub(20),
                 KeyCode::Home | KeyCode::Char('g') => 0,
                 KeyCode::End | KeyCode::Char('G') => last,
+                KeyCode::Char('n') => anomaly(true).unwrap_or(sel),
+                KeyCode::Char('N') => anomaly(false).unwrap_or(sel),
                 _ => sel,
             }
             .min(last);
+        }
+    }
+
+    fn line(&self, row: usize) -> Line<'static> {
+        match self.rows.get(row) {
+            Row::Anomaly(k) => {
+                let a = &self.index.anomalies[k];
+                Line::from(format!("{:>12X}  !! {}", a.offset, a.kind)).fg(Color::Red)
+            }
+            Row::Record(i) => {
+                let mut line = Line::from(record_text(&self.index.records[i]));
+                // Layout anomalies are computed for visible rows only.
+                for a in layout_anomalies(self.data, &self.index, i) {
+                    line.push_span(Span::from(format!("  ! {}", a.kind)).fg(Color::Red));
+                }
+                line
+            }
         }
     }
 
@@ -135,27 +170,10 @@ impl App {
         // Build visible rows only: the index may hold millions of entries.
         let height = list_area.height.saturating_sub(2) as usize;
         let start = self.selected.saturating_sub(height.saturating_sub(1));
-        let items: Vec<Line> = self.index.records[start..]
-            .iter()
-            .take(height)
-            .map(|r| {
-                let acronym = if r.is_line_data() {
-                    "LIN"
-                } else {
-                    registry::sf(r.id).map_or("?", |d| d.acronym)
-                };
-                Line::from(format!(
-                    "{:>12X}  {}  {acronym:<6} {:<40}  len={:>5}  flags={:02X}",
-                    r.offset,
-                    r.id,
-                    registry::display_name(r.id),
-                    r.length,
-                    r.flags
-                ))
-            })
-            .collect();
+        let end = (start + height).min(self.rows.len(&self.index));
+        let items: Vec<Line> = (start..end).map(|row| self.line(row)).collect();
         let title = format!(
-            " {} — {} — {} records, {} anomalies ",
+            " {} — {} — {} records, {} anomalies — n/N: next/previous anomaly ",
             self.path,
             self.envelope.name(),
             self.index.records.len(),
@@ -175,4 +193,20 @@ impl App {
             frame.render_widget(gauge, gauge_area);
         }
     }
+}
+
+fn record_text(r: &Record) -> String {
+    let acronym = if r.is_line_data() {
+        "LIN"
+    } else {
+        registry::sf(r.id).map_or("?", |d| d.acronym)
+    };
+    format!(
+        "{:>12X}  {}  {acronym:<6} {:<40}  len={:>5}  flags={:02X}",
+        r.offset,
+        r.id,
+        registry::display_name(r.id),
+        r.length,
+        r.flags
+    )
 }
