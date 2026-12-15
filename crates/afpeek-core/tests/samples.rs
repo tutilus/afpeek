@@ -366,6 +366,9 @@ fn sample_search() {
     // Text in PTOCA, in the font's EBCDIC code page.
     assert!(!s("e:Lorem").is_empty());
     assert!(s("e:Lorem").iter().all(|&a| a == "PTX"));
+    // Lowercase ignores case: "Lorem" and "lorem".
+    assert!(s("lorem").len() > s("Lorem").len());
+    assert!(s("lorem").iter().all(|&a| a == "PTX"));
     // The embedded TrueType font, in ASCII.
     assert_eq!(s("a:glyf"), ["OCD"]);
 }

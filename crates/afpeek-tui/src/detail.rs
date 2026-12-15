@@ -26,6 +26,40 @@ fn bytes_per_row(width: u16) -> usize {
     (fit / 8 * 8).max(8)
 }
 
+/// How the hex view's text column reads bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextColumn {
+    Ebcdic(CodePage),
+    Ascii,
+}
+
+impl TextColumn {
+    pub fn name(self) -> &'static str {
+        match self {
+            TextColumn::Ebcdic(cp) => cp.name(),
+            TextColumn::Ascii => "ASCII",
+        }
+    }
+
+    /// The other one, keeping `cp` for EBCDIC.
+    pub fn toggled(self, cp: CodePage) -> Self {
+        match self {
+            TextColumn::Ebcdic(_) => TextColumn::Ascii,
+            TextColumn::Ascii => TextColumn::Ebcdic(cp),
+        }
+    }
+
+    /// Printable character for `byte`, `·` otherwise.
+    fn char(self, byte: u8) -> char {
+        let c = match self {
+            TextColumn::Ebcdic(cp) => cp.char(byte),
+            TextColumn::Ascii if byte.is_ascii() => char::from(byte),
+            TextColumn::Ascii => '\0',
+        };
+        if c.is_control() { '·' } else { c }
+    }
+}
+
 /// A leaf part as drawn in the hex view.
 struct Leaf {
     range: Range<u64>,
@@ -150,7 +184,7 @@ impl Detail {
         area: Rect,
         block: Block,
         data: &[u8],
-        cp: CodePage,
+        text: TextColumn,
         focused: bool,
     ) {
         self.row_len = bytes_per_row(area.width);
@@ -172,7 +206,7 @@ impl Detail {
         for row in self.hex_top..(self.hex_top + visible).min(rows) {
             let start = self.range.start + row as u64 * row_len;
             let end = (start + row_len).min(self.range.end);
-            lines.push(self.byte_line(data, cp, start..end, &selected, focused));
+            lines.push(self.byte_line(data, text, start..end, &selected, focused));
             lines.push(self.box_line(start..end));
         }
         frame.render_widget(Paragraph::new(lines).block(block), area);
@@ -186,7 +220,7 @@ impl Detail {
     fn byte_line(
         &self,
         data: &[u8],
-        cp: CodePage,
+        text_column: TextColumn,
         row: Range<u64>,
         selected: &Range<u64>,
         focused: bool,
@@ -208,8 +242,7 @@ impl Detail {
             }
             spans.push(Span::styled(format!("{byte:02X}"), style));
             spans.push(Span::from(" "));
-            let c = cp.char(byte);
-            let c = if c.is_control() { '·' } else { c };
+            let c = text_column.char(byte);
             let style = if hit {
                 Style::new().bg(Color::Yellow).fg(Color::Black)
             } else {

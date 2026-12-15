@@ -231,7 +231,7 @@ impl Decoded { pub fn flatten(&self); pub fn leaves(&self); }
 ```rust
 pub enum Query {
     SfType(SfId), Name(String), Page(u32), Bytes(Vec<u8>),
-    Text { text: String, encoding: TextEncoding },   // Ebcdic(CodePage) | Ascii | Any(CodePage)
+    Text { text: String, encoding: TextEncoding, ignore_case: bool },   // Ebcdic(CodePage) | Ascii | Any(CodePage)
 }
 impl Query { pub fn parse(input: &str, cp: CodePage) -> Result<Query, QueryError>; }
 pub struct Searcher<'a> { … }
@@ -240,16 +240,20 @@ impl<'a> Searcher<'a> {
     /// Searches what `index` covers (`indexed` bytes so far), appending to `hits`.
     pub fn advance(&mut self, index: &Index, indexed: u64, budget: usize, hits: &mut Vec<Hit>) -> Progress;
 }
-pub struct Hit { pub rec: Option<RecIdx>, pub range: Range<u64> }   // None: bytes between records
+pub struct Hit {
+    pub rec: Option<RecIdx>,                 // None: bytes between records
+    pub range: Range<u64>,
+    pub encoding: Option<TextEncoding>,      // text: Ebcdic or Ascii, as found
+}
 ```
 
-- `Query::parse` is shared by every frontend: bare text is searched in EBCDIC and in ASCII, `e:` and `a:` pick one, `x:` takes hex (spaces allowed), `sf:` an acronym or a 3-byte ID, `name:` part of a Begin's token name (case ignored), `page:` a page number. Text that an encoding cannot express is an error, or skips that encoding for bare text.
+- `Query::parse` is shared by every frontend: bare text is searched in EBCDIC and in ASCII, `e:` and `a:` pick one, `x:` takes hex (spaces allowed), `sf:` an acronym or a 3-byte ID, `name:` part of a Begin's token name (case ignored), `page:` a page number. Text that an encoding cannot express is an error, or skips that encoding for bare text. Text ignores case unless it holds an uppercase letter ("smart case", as in vim), letters with accents included in EBCDIC.
 - `SfType`, `Name` and `Page` walk the index or the tree: near-instant.
-- `Bytes` and `Text` scan the mmap with `memchr::memmem`, one finder per encoding, matches merged in file order. A slice reads a few bytes past its end so that no match is lost at a boundary. Each hit is mapped to its record through `Index::at_offset`.
+- `Bytes` and `Text` scan the mmap, one pattern per encoding, matches merged in file order. An exact pattern uses `memchr::memmem`; ignoring case, each position accepts two bytes, candidates come from `memchr2` on the first one and the rest is checked in place. A slice reads a few bytes past its end so that no match is lost at a boundary. Each hit is mapped to its record through `Index::at_offset`.
 - The searcher only looks at what is indexed so far, so a search can start while indexing runs; it completes once the index is complete and everything is searched.
-- Measured from the page cache on `sample.afp` repeated to 400 MB: about 4.5 GB/s for one pattern, 2 GB/s for bare text (two patterns), under 10 ms for `sf:` and `name:`.
+- Measured from the page cache on `sample.afp` repeated to 400 MB: about 4.5 GB/s for one pattern, 2 GB/s for bare text (two patterns), 1 to 1.3 GB/s for bare lowercase text, under 10 ms for `sf:` and `name:`.
 
-The TUI runs the searcher in its event loop, 32 MB at a time, so the screen stays responsive. `/` opens the search, the first match after the hex cursor is shown (as in vim, so repeating a search moves on), `n`/`N` move between matches (wrapping), records holding a match are marked and matched bytes highlighted. It keeps at most 100,000 matches. Anomalies moved to `a`/`A`.
+The TUI runs the searcher in its event loop, 32 MB at a time, so the screen stays responsive. `/` opens the search, the first match after the hex cursor is shown (as in vim, so repeating a search moves on), `n`/`N` move between matches (wrapping), records holding a match are marked and matched bytes highlighted. It keeps at most 100,000 matches. Anomalies moved to `a`/`A`. The hex view's text column reads EBCDIC or ASCII: `t` toggles it, and showing a match switches it to the encoding the match was found in.
 
 ### anomaly
 

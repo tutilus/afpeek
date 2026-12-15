@@ -22,7 +22,7 @@ use afpeek_core::{
 };
 use anyhow::{Context, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
-use detail::Detail;
+use detail::{Detail, TextColumn};
 use ratatui::{
     DefaultTerminal, Frame,
     layout::{Constraint, Layout, Rect},
@@ -33,8 +33,8 @@ use ratatui::{
 use rows::{Row, Rows, layout_anomalies};
 use tree_view::TreeView;
 
-const HELP: &str =
-    "Tab: next panel  ←→ Space: fold  /: search  n/N: match  a/A: anomaly  p: page  q: quit";
+const HELP: &str = "Tab: next panel  ←→ Space: fold  /: search  n/N: match  a/A: anomaly  \
+                    t: text EBCDIC/ASCII  p: page  q: quit";
 
 /// Bytes indexed between two updates sent to the UI.
 const CHUNK_BYTES: usize = 16 << 20;
@@ -139,6 +139,8 @@ struct App<'a> {
     data: &'a [u8],
     envelope: Envelope,
     cp: CodePage,
+    /// Text column of the hex view: `t` toggles it, an ASCII match switches it.
+    text_column: TextColumn,
     index: Index,
     rows: Rows,
     progress: Progress,
@@ -163,6 +165,7 @@ impl<'a> App<'a> {
             data,
             envelope,
             cp: CodePage::default(),
+            text_column: TextColumn::Ebcdic(CodePage::default()),
             index: Index::default(),
             rows: Rows::default(),
             progress: Progress {
@@ -229,6 +232,7 @@ impl<'a> App<'a> {
             KeyCode::Char('N') => self.next_hit(false),
             KeyCode::Char('a') => self.next_anomaly(true),
             KeyCode::Char('A') => self.next_anomaly(false),
+            KeyCode::Char('t') => self.text_column = self.text_column.toggled(self.cp),
             code => self.key(code),
         }
         true
@@ -404,6 +408,14 @@ impl<'a> App<'a> {
         };
         search.current = Some(i);
         let hit = search.hits[i].clone();
+        // Show text in the encoding it was found in.
+        match hit.encoding {
+            Some(afpeek_core::TextEncoding::Ascii) => self.text_column = TextColumn::Ascii,
+            Some(afpeek_core::TextEncoding::Ebcdic(cp)) => {
+                self.text_column = TextColumn::Ebcdic(cp)
+            }
+            _ => {}
+        }
         // Bytes between records: show the record that follows.
         let rec = hit.rec.map_or_else(
             || {
@@ -680,7 +692,7 @@ impl<'a> App<'a> {
         parts_area: Rect,
         info_area: Rect,
     ) {
-        let hex_block = self.block(format!(" Hex — {} ", self.cp.name()), Focus::Hex);
+        let hex_block = self.block(format!(" Hex — {} ", self.text_column.name()), Focus::Hex);
         let parts_title = match self.detail.as_ref().map(|d| self.index.records[d.rec]) {
             Some(r) if r.is_line_data() => " Line data ".to_owned(),
             Some(r) => format!(" {} ", registry::display_name(r.id)),
@@ -702,7 +714,14 @@ impl<'a> App<'a> {
                 .map(|h| h.range.clone())
                 .collect()
         });
-        detail.draw_hex(frame, hex_area, hex_block, self.data, self.cp, focused);
+        detail.draw_hex(
+            frame,
+            hex_area,
+            hex_block,
+            self.data,
+            self.text_column,
+            focused,
+        );
         detail.draw_parts(frame, parts_area, parts_block);
         detail.draw_info(frame, info_area, info_block);
     }
@@ -1126,5 +1145,23 @@ mod tests {
             app.handle_key(KeyCode::Char('A'));
             assert_eq!(acronym(&app), "IMM");
         }
+    }
+
+    #[test]
+    fn text_column_follows_the_match_encoding() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        assert!(screen(&mut app).contains("┌ Hex — CP500 "));
+        // "glyf" is an ASCII table tag in the embedded TrueType font.
+        type_search(&mut app, "glyf");
+        let screen = screen(&mut app);
+        assert!(screen.contains("┌ Hex — ASCII "));
+        assert!(screen.contains("glyf"));
+        type_search(&mut app, "DOC00001");
+        assert_eq!(app.text_column, TextColumn::Ebcdic(CodePage::Cp500));
+        app.handle_key(KeyCode::Char('t'));
+        assert_eq!(app.text_column, TextColumn::Ascii);
+        app.handle_key(KeyCode::Char('t'));
+        assert_eq!(app.text_column, TextColumn::Ebcdic(CodePage::Cp500));
     }
 }

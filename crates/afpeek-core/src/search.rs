@@ -25,6 +25,8 @@ pub enum Query {
     Text {
         text: String,
         encoding: TextEncoding,
+        /// Letters match in either case, in both encodings.
+        ignore_case: bool,
     },
 }
 
@@ -62,11 +64,12 @@ impl std::error::Error for QueryError {}
 
 /// Syntax help for [`Query::parse`].
 pub const QUERY_SYNTAX: &str =
-    "text (EBCDIC and ASCII)  e:/a:text  x:5A0010  sf:BPG  name:INV  page:3";
+    "text (EBCDIC and ASCII, any case if lowercase)  e:/a:text  x:5A0010  sf:BPG  name:INV  page:3";
 
 impl Query {
     /// Parses `prefix:value`, or bare text searched in EBCDIC (`cp`) and ASCII:
     /// `sf:BPG` or `sf:D3A8AF`, `name:`, `page:`, `x:` (hex, spaces allowed), `e:`, `a:`.
+    /// Text ignores case unless it has an uppercase letter ("smart case", as in vim).
     pub fn parse(input: &str, cp: CodePage) -> Result<Query, QueryError> {
         let (prefix, value) = match input.split_once(':') {
             Some((p, v)) if ["sf", "name", "page", "x", "e", "a"].contains(&p) => (p, v),
@@ -78,6 +81,7 @@ impl Query {
         let text = |encoding| Query::Text {
             text: value.to_owned(),
             encoding,
+            ignore_case: !value.chars().any(char::is_uppercase),
         };
         let query = match prefix {
             "sf" => Query::SfType(parse_sf(value)?),
@@ -98,37 +102,113 @@ impl Query {
         Ok(query)
     }
 
-    /// Byte patterns scanned for, empty when the index or tree is walked instead.
-    fn patterns(&self) -> Result<Vec<Vec<u8>>, QueryError> {
-        let ascii = |text: &str| match text.chars().find(|c| !c.is_ascii()) {
-            Some(c) => Err(QueryError::Unencodable(c)),
-            None => Ok(text.as_bytes().to_vec()),
+    /// Patterns scanned for, empty when the index or tree is walked instead.
+    fn patterns(&self) -> Result<Vec<Pattern>, QueryError> {
+        let Query::Text {
+            text,
+            encoding,
+            ignore_case,
+        } = self
+        else {
+            return Ok(match self {
+                Query::Bytes(b) => vec![Pattern::exact(b, None)],
+                _ => Vec::new(),
+            });
+        };
+        let ignore_case = *ignore_case;
+        // Each character as the bytes it may take: both cases if ignored.
+        let ascii = |text: &str| {
+            text.chars()
+                .map(|c| match u8::try_from(c) {
+                    Ok(b) if b.is_ascii() && ignore_case => {
+                        Ok([b.to_ascii_lowercase(), b.to_ascii_uppercase()])
+                    }
+                    Ok(b) if b.is_ascii() => Ok([b, b]),
+                    _ => Err(QueryError::Unencodable(c)),
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(|bytes| Pattern::new(bytes, Some(TextEncoding::Ascii)))
         };
         let ebcdic = |text: &str, cp: CodePage| {
             text.chars()
-                .map(|c| cp.encode(c).ok_or(QueryError::Unencodable(c)))
-                .collect::<Result<Vec<u8>, _>>()
-        };
-        Ok(match self {
-            Query::Bytes(b) => vec![b.clone()],
-            Query::Text { text, encoding } => match *encoding {
-                TextEncoding::Ebcdic(cp) => vec![ebcdic(text, cp)?],
-                TextEncoding::Ascii => vec![ascii(text)?],
-                // Search in whichever encodings can express the text.
-                TextEncoding::Any(cp) => {
-                    let found: Vec<_> = [ebcdic(text, cp), ascii(text)]
-                        .into_iter()
-                        .filter_map(Result::ok)
-                        .collect();
-                    match found.as_slice() {
-                        [] => return Err(ebcdic(text, cp).unwrap_err()),
-                        [one, two] if one == two => vec![one.clone()],
-                        _ => found,
+                .map(|c| {
+                    let b = cp.encode(c).ok_or(QueryError::Unencodable(c))?;
+                    if !ignore_case {
+                        return Ok([b, b]);
                     }
+                    // A case with no single-character equivalent in `cp` keeps `c` (ß).
+                    let case = |cases: String| match cases.chars().collect::<Vec<_>>()[..] {
+                        [x] => cp.encode(x).unwrap_or(b),
+                        _ => b,
+                    };
+                    Ok([
+                        case(c.to_lowercase().collect()),
+                        case(c.to_uppercase().collect()),
+                    ])
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(|bytes| Pattern::new(bytes, Some(TextEncoding::Ebcdic(cp))))
+        };
+        Ok(match *encoding {
+            TextEncoding::Ebcdic(cp) => vec![ebcdic(text, cp)?],
+            TextEncoding::Ascii => vec![ascii(text)?],
+            // Search in whichever encodings can express the text.
+            TextEncoding::Any(cp) => {
+                let found: Vec<_> = [ebcdic(text, cp), ascii(text)]
+                    .into_iter()
+                    .filter_map(Result::ok)
+                    .collect();
+                match found.as_slice() {
+                    [] => return Err(ebcdic(text, cp).err().unwrap()),
+                    // Same bytes either way: one pass, shown as EBCDIC.
+                    [one, two] if one.bytes == two.bytes => found.into_iter().take(1).collect(),
+                    _ => found,
                 }
-            },
-            _ => Vec::new(),
+            }
         })
+    }
+}
+
+/// Bytes to find: each position accepts one of two bytes (letter cases).
+struct Pattern {
+    bytes: Vec<[u8; 2]>,
+    /// Set when every position has a single byte.
+    finder: Option<memmem::Finder<'static>>,
+    encoding: Option<TextEncoding>,
+}
+
+impl Pattern {
+    fn new(bytes: Vec<[u8; 2]>, encoding: Option<TextEncoding>) -> Self {
+        let finder = bytes.iter().all(|[a, b]| a == b).then(|| {
+            let needle: Vec<u8> = bytes.iter().map(|[a, _]| *a).collect();
+            memmem::Finder::new(&needle).into_owned()
+        });
+        Self {
+            bytes,
+            finder,
+            encoding,
+        }
+    }
+
+    fn exact(bytes: &[u8], encoding: Option<TextEncoding>) -> Self {
+        Self::new(bytes.iter().map(|&b| [b, b]).collect(), encoding)
+    }
+
+    /// Match starts in `window`, increasing.
+    fn find_iter<'w>(&'w self, window: &'w [u8]) -> Box<dyn Iterator<Item = usize> + 'w> {
+        if let Some(finder) = &self.finder {
+            return Box::new(finder.find_iter(window));
+        }
+        // Candidates on the first byte, then the rest checked in place.
+        let [a, b] = self.bytes[0];
+        let len = self.bytes.len();
+        Box::new(memchr::memchr2_iter(a, b, window).filter(move |&pos| {
+            window.get(pos..pos + len).is_some_and(|w| {
+                w.iter()
+                    .zip(&self.bytes)
+                    .all(|(&x, &[a, b])| x == a || x == b)
+            })
+        }))
     }
 }
 
@@ -162,13 +242,15 @@ fn parse_hex(value: &str) -> Result<Vec<u8>, QueryError> {
 pub struct Hit {
     pub rec: Option<RecIdx>,
     pub range: Range<u64>,
+    /// For text, the encoding it was found in: `Ebcdic` or `Ascii`.
+    pub encoding: Option<TextEncoding>,
 }
 
 /// Search in progress. Hits come in file order.
 pub struct Searcher<'a> {
     data: &'a [u8],
     query: Query,
-    finders: Vec<memmem::Finder<'static>>,
+    patterns: Vec<Pattern>,
     /// Next byte to scan, record or node to look at.
     next: u64,
     cp: CodePage,
@@ -177,15 +259,11 @@ pub struct Searcher<'a> {
 impl<'a> Searcher<'a> {
     /// `cp` decodes names for [`Query::Name`].
     pub fn new(data: &'a [u8], query: Query, cp: CodePage) -> Result<Self, QueryError> {
-        let finders = query
-            .patterns()?
-            .iter()
-            .map(|p| memmem::Finder::new(p).into_owned())
-            .collect();
+        let patterns = query.patterns()?;
         Ok(Self {
             data,
             query,
-            finders,
+            patterns,
             next: 0,
             cp,
         })
@@ -250,6 +328,7 @@ impl<'a> Searcher<'a> {
                 hits.push(Hit {
                     rec: Some(i as RecIdx),
                     range: rec.offset..rec.end(),
+                    encoding: None,
                 });
             }
         }
@@ -271,6 +350,7 @@ impl<'a> Searcher<'a> {
             hits.push(Hit {
                 rec: Some(node.begin),
                 range: start..start + 8,
+                encoding: None,
             });
         }
         self.next = end;
@@ -288,6 +368,7 @@ impl<'a> Searcher<'a> {
             hits.push(Hit {
                 rec: Some(begin),
                 range: rec.offset..rec.end(),
+                encoding: None,
             });
             self.next = 1;
         }
@@ -301,18 +382,18 @@ impl<'a> Searcher<'a> {
         let start = self.next.min(limit);
         let stop = start.saturating_add(budget as u64).min(limit);
         let longest = self
-            .finders
+            .patterns
             .iter()
-            .map(|f| f.needle().len())
+            .map(|p| p.bytes.len())
             .max()
             .unwrap_or(1);
         // Read past `stop` so that a match starting before it is complete.
         let window_end = (stop + longest as u64 - 1).min(self.data.len() as u64);
         let window = &self.data[start as usize..window_end as usize];
         let first = hits.len();
-        for finder in &self.finders {
-            let len = finder.needle().len() as u64;
-            for pos in finder.find_iter(window) {
+        for pattern in &self.patterns {
+            let len = pattern.bytes.len() as u64;
+            for pos in pattern.find_iter(window) {
                 let offset = start + pos as u64;
                 if offset >= stop {
                     break;
@@ -320,11 +401,12 @@ impl<'a> Searcher<'a> {
                 hits.push(Hit {
                     rec: index.at_offset(offset),
                     range: offset..offset + len,
+                    encoding: pattern.encoding,
                 });
             }
         }
         // Several patterns: keep file order.
-        if self.finders.len() > 1 {
+        if self.patterns.len() > 1 {
             hits[first..].sort_by_key(|h| h.range.start);
         }
         self.next = stop;
@@ -376,7 +458,8 @@ mod tests {
             p("abc:d"),
             Ok(Query::Text {
                 text: "abc:d".into(),
-                encoding: TextEncoding::Any(cp)
+                encoding: TextEncoding::Any(cp),
+                ignore_case: true,
             })
         );
         assert_eq!(p(""), Err(QueryError::Empty));
@@ -425,6 +508,36 @@ mod tests {
         let hits = search(&file, "x:C4D6C3F1");
         assert_eq!(recs(&hits), [Some(0)]);
         assert_eq!(hits[0].range, 9..13);
+    }
+
+    #[test]
+    fn lowercase_ignores_case() {
+        let file = file();
+        // "PAGE1" in EBCDIC, "ascii text" in ASCII.
+        assert_eq!(recs(&search(&file, "page")), [Some(1), Some(4)]);
+        assert_eq!(recs(&search(&file, "e:page1")), [Some(1)]);
+        assert!(search(&file, "Page").is_empty());
+        assert_eq!(recs(&search(&file, "a:ASCII")), []);
+        assert_eq!(recs(&search(&file, "a:ascii")), [Some(2), Some(5)]);
+        // Accented letters too, in EBCDIC.
+        let mut file = file.clone();
+        let cp = CodePage::Cp500;
+        let word: Vec<u8> = "ÉTÉ".chars().map(|c| cp.encode(c).unwrap()).collect();
+        file.extend(SfBuilder::new(NOP).data(&word).build());
+        assert_eq!(recs(&search(&file, "été")), [Some(8)]);
+        assert!(search(&file, "Été").is_empty());
+    }
+
+    #[test]
+    fn hits_tell_their_encoding() {
+        let file = file();
+        let encodings =
+            |input| -> Vec<_> { search(&file, input).iter().map(|h| h.encoding).collect() };
+        let cp = CodePage::Cp500;
+        assert_eq!(encodings("PAGE1"), [Some(TextEncoding::Ebcdic(cp))]);
+        assert_eq!(encodings("ascii"), [Some(TextEncoding::Ascii); 2]);
+        assert_eq!(encodings("x:40"), [None; 10]);
+        assert_eq!(encodings("sf:BPG"), [None; 2]);
     }
 
     #[test]

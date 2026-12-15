@@ -2,7 +2,7 @@
 
 **afpeek** (AFP + peek) is an explorer for AFP (MO:DCA) print files. It starts as a terminal UI that covers what AFP Lookup, AFP Explorer and AFP Dump do.
 
-> Work in progress. The TUI shows a file's Begin/End tree next to its structured fields, with the anomalies found (`a`/`A`), each field in hex with labeled boxes and decoded with its info sheet, jumps to a page (`p`) and searches (`/`, then `n`/`N`): text in EBCDIC and ASCII (`e:`, `a:`), hex (`x:5A0010`), structured field type (`sf:BPG`), Begin name (`name:`) or page (`page:3`).
+> Work in progress. The TUI shows a file's Begin/End tree next to its structured fields, with the anomalies found (`a`/`A`), each field in hex with labeled boxes and decoded with its info sheet, jumps to a page (`p`) and searches (`/`, then `n`/`N`): text in EBCDIC and ASCII (`e:`, `a:`; any case when typed in lowercase; `t` switches the hex view's text between them), hex (`x:5A0010`), structured field type (`sf:BPG`), Begin name (`name:`) or page (`page:3`).
 
 ## Goals
 
