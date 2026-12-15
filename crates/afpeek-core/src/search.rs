@@ -62,37 +62,87 @@ impl fmt::Display for QueryError {
 
 impl std::error::Error for QueryError {}
 
+/// How text matches letter case.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Case {
+    /// Ignored unless the text holds an uppercase letter, as vim's `smartcase`.
+    #[default]
+    Smart,
+    Sensitive,
+    Insensitive,
+}
+
+impl Case {
+    pub const ALL: [Case; 3] = [Case::Smart, Case::Sensitive, Case::Insensitive];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Case::Smart => "smart",
+            Case::Sensitive => "sensitive",
+            Case::Insensitive => "insensitive",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|c| c.name().eq_ignore_ascii_case(name))
+    }
+
+    fn ignores(self, text: &str) -> bool {
+        match self {
+            Case::Smart => !text.chars().any(char::is_uppercase),
+            Case::Sensitive => false,
+            Case::Insensitive => true,
+        }
+    }
+}
+
+/// Settings a frontend passes to [`Query::parse`], from its configuration.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SearchOptions {
+    /// EBCDIC code page for text.
+    pub cp: CodePage,
+    pub case: Case,
+}
+
 /// Syntax help for [`Query::parse`].
-pub const QUERY_SYNTAX: &str =
-    "text (EBCDIC and ASCII, any case if lowercase)  e:/a:text  x:5A0010  sf:BPG  name:INV  page:3";
+pub const QUERY_SYNTAX: &str = "text (EBCDIC and ASCII; \\c any case, \\C exact case)  e:/a:text  x:5A0010  sf:BPG  name:INV  page:3";
 
 impl Query {
-    /// Parses `prefix:value`, or bare text searched in EBCDIC (`cp`) and ASCII:
+    /// Parses `prefix:value`, or bare text searched in EBCDIC and ASCII:
     /// `sf:BPG` or `sf:D3A8AF`, `name:`, `page:`, `x:` (hex, spaces allowed), `e:`, `a:`.
-    /// Text ignores case unless it has an uppercase letter ("smart case", as in vim).
-    pub fn parse(input: &str, cp: CodePage) -> Result<Query, QueryError> {
+    /// In text, `\c` ignores case and `\C` matches it whatever `options.case`, as in vim.
+    pub fn parse(input: &str, options: &SearchOptions) -> Result<Query, QueryError> {
+        let cp = options.cp;
         let (prefix, value) = match input.split_once(':') {
             Some((p, v)) if ["sf", "name", "page", "x", "e", "a"].contains(&p) => (p, v),
             _ => ("", input),
+        };
+        let is_text = matches!(prefix, "" | "e" | "a");
+        let (value, case) = if is_text {
+            case_override(value, options.case)
+        } else {
+            (value.to_owned(), options.case)
         };
         if value.is_empty() {
             return Err(QueryError::Empty);
         }
         let text = |encoding| Query::Text {
-            text: value.to_owned(),
+            text: value.clone(),
             encoding,
-            ignore_case: !value.chars().any(char::is_uppercase),
+            ignore_case: case.ignores(&value),
         };
         let query = match prefix {
-            "sf" => Query::SfType(parse_sf(value)?),
-            "name" => Query::Name(value.to_owned()),
+            "sf" => Query::SfType(parse_sf(&value)?),
+            "name" => Query::Name(value.clone()),
             "page" => Query::Page(
                 value
                     .trim()
                     .parse()
-                    .map_err(|_| QueryError::BadPage(value.to_owned()))?,
+                    .map_err(|_| QueryError::BadPage(value.clone()))?,
             ),
-            "x" => Query::Bytes(parse_hex(value)?),
+            "x" => Query::Bytes(parse_hex(&value)?),
             "e" => text(TextEncoding::Ebcdic(cp)),
             "a" => text(TextEncoding::Ascii),
             _ => text(TextEncoding::Any(cp)),
@@ -210,6 +260,25 @@ impl Pattern {
             })
         }))
     }
+}
+
+/// Removes `\c` and `\C` from `text`; the last one sets the case.
+fn case_override(text: &str, case: Case) -> (String, Case) {
+    let mut out = String::with_capacity(text.len());
+    let mut case = case;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('\\', Some('c')) => case = Case::Insensitive,
+            ('\\', Some('C')) => case = Case::Sensitive,
+            _ => {
+                out.push(c);
+                continue;
+            }
+        }
+        chars.next();
+    }
+    (out, case)
 }
 
 fn parse_sf(value: &str) -> Result<SfId, QueryError> {
@@ -433,7 +502,7 @@ mod tests {
 
     fn search(file: &[u8], input: &str) -> Vec<Hit> {
         let index = Index::build(file);
-        let query = Query::parse(input, CodePage::Cp500).unwrap();
+        let query = Query::parse(input, &SearchOptions::default()).unwrap();
         let mut searcher = Searcher::new(file, query, CodePage::Cp500).unwrap();
         let mut hits = Vec::new();
         let progress = searcher.advance(&index, file.len() as u64, usize::MAX, &mut hits);
@@ -448,7 +517,7 @@ mod tests {
     #[test]
     fn parses_queries() {
         let cp = CodePage::Cp500;
-        let p = |s| Query::parse(s, cp);
+        let p = |s| Query::parse(s, &SearchOptions::default());
         assert_eq!(p("sf:bpg"), Ok(Query::SfType(SfId(BPG))));
         assert_eq!(p("sf:D3 A8 AF"), Ok(Query::SfType(SfId(BPG))));
         assert_eq!(p("x:5a 00"), Ok(Query::Bytes(vec![0x5A, 0])));
@@ -529,6 +598,42 @@ mod tests {
     }
 
     #[test]
+    fn case_follows_options_and_overrides() {
+        let file = file();
+        let with = |input: &str, case| {
+            let options = SearchOptions {
+                case,
+                ..Default::default()
+            };
+            let index = Index::build(&file);
+            let query = Query::parse(input, &options).unwrap();
+            let mut hits = Vec::new();
+            Searcher::new(&file, query, CodePage::Cp500)
+                .unwrap()
+                .advance(&index, file.len() as u64, usize::MAX, &mut hits);
+            hits.len()
+        };
+        // "PAGE1", "PAGE2" in EBCDIC.
+        assert_eq!(with("page", Case::Smart), 2);
+        assert_eq!(with("page", Case::Sensitive), 0);
+        assert_eq!(with("Page", Case::Insensitive), 2);
+        assert_eq!(with("Page", Case::Smart), 0);
+        // In-query overrides win, wherever they are.
+        assert_eq!(with("page\\C", Case::Smart), 0);
+        assert_eq!(with("\\cPage", Case::Sensitive), 2);
+        assert_eq!(with("e:Pa\\cge", Case::Smart), 2);
+        // Not in other queries, and not left alone.
+        let options = SearchOptions::default();
+        assert_eq!(Query::parse("\\c", &options), Err(QueryError::Empty));
+        assert_eq!(
+            Query::parse("x:5A\\c", &options),
+            Err(QueryError::BadHex("5A\\c".into()))
+        );
+        assert_eq!(Case::from_name("Sensitive"), Some(Case::Sensitive));
+        assert_eq!(Case::from_name("smartcase"), None);
+    }
+
+    #[test]
     fn hits_tell_their_encoding() {
         let file = file();
         let encodings =
@@ -556,7 +661,7 @@ mod tests {
         // Index and search in small steps, the search lagging behind.
         let mut builder = IndexBuilder::new(&file, crate::Envelope::Sf);
         let mut index = Index::default();
-        let query = Query::parse("x:40", CodePage::Cp500).unwrap();
+        let query = Query::parse("x:40", &SearchOptions::default()).unwrap();
         let mut searcher = Searcher::new(&file, query, CodePage::Cp500).unwrap();
         let mut hits = Vec::new();
         loop {
@@ -574,7 +679,7 @@ mod tests {
     fn matches_across_budget_boundaries() {
         let file = file();
         let index = Index::build(&file);
-        let query = Query::parse("a:ascii text", CodePage::Cp500).unwrap();
+        let query = Query::parse("a:ascii text", &SearchOptions::default()).unwrap();
         let mut searcher = Searcher::new(&file, query, CodePage::Cp500).unwrap();
         let mut hits = Vec::new();
         while !searcher

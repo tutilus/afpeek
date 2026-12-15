@@ -14,11 +14,20 @@ pub enum CodePage {
 }
 
 impl CodePage {
+    pub const ALL: [CodePage; 2] = [CodePage::Cp500, CodePage::Cp037];
+
     pub fn name(self) -> &'static str {
         match self {
             CodePage::Cp500 => "CP500",
             CodePage::Cp037 => "CP037",
         }
+    }
+
+    /// From its name, case ignored: `cp500`, `CP037`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|cp| cp.name().eq_ignore_ascii_case(name))
     }
 
     fn table(self) -> &'static [char; 256] {
@@ -141,6 +150,13 @@ mod tests {
         let page = [0xD7, 0xC1, 0xC7, 0xC5, 0xF0, 0xF0, 0xF0, 0xF1];
         assert_eq!(decode(&page, CodePage::default()), "PAGE0001");
         assert_eq!(decode(&[0x81, 0x40, 0x5A], CodePage::Cp500), "a ]");
+    }
+
+    #[test]
+    fn names() {
+        assert_eq!(CodePage::from_name("cp037"), Some(CodePage::Cp037));
+        assert_eq!(CodePage::from_name("CP500"), Some(CodePage::Cp500));
+        assert_eq!(CodePage::from_name("cp1047"), None);
     }
 
     #[test]

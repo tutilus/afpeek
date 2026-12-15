@@ -6,6 +6,7 @@ use afpeek_core::{
     AfpFile, AnomalyKind, CodePage, Decoded, Envelope, Hit, Index, IndexBuilder, Query, Role,
     Searcher, SfId, SfLayout, Tree, decode, ebcdic, envelope,
     registry::{self, SfType},
+    search::SearchOptions,
 };
 
 fn sample(name: &str) -> AfpFile {
@@ -336,7 +337,7 @@ fn variants_decode_without_panic() {
 
 /// Acronyms of the records hit by `input`, searched over the whole index.
 fn search(data: &[u8], index: &Index, input: &str) -> Vec<&'static str> {
-    let query = Query::parse(input, CodePage::Cp500).unwrap();
+    let query = Query::parse(input, &SearchOptions::default()).unwrap();
     let mut searcher = Searcher::new(data, query, CodePage::Cp500).unwrap();
     let mut hits = Vec::new();
     searcher.advance(index, data.len() as u64, usize::MAX, &mut hits);
@@ -379,7 +380,7 @@ fn search_while_indexing() {
     let data = file.bytes();
     let complete = |input: &str| {
         let index = Index::build(data);
-        let query = Query::parse(input, CodePage::Cp500).unwrap();
+        let query = Query::parse(input, &SearchOptions::default()).unwrap();
         let mut hits = Vec::new();
         Searcher::new(data, query, CodePage::Cp500)
             .unwrap()
@@ -389,7 +390,7 @@ fn search_while_indexing() {
     for input in ["sf:BPG", "name:PGN", "DOC00001", "page:3"] {
         let mut builder = IndexBuilder::new(data, Envelope::Rdw);
         let mut index = Index::default();
-        let query = Query::parse(input, CodePage::Cp500).unwrap();
+        let query = Query::parse(input, &SearchOptions::default()).unwrap();
         let mut searcher = Searcher::new(data, query, CodePage::Cp500).unwrap();
         let mut hits: Vec<Hit> = Vec::new();
         loop {

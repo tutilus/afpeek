@@ -3,6 +3,7 @@
 //! background; searches run in the UI loop, a slice at a time. Keys are listed
 //! in [`HELP`].
 
+mod config;
 mod detail;
 mod rows;
 mod tree_view;
@@ -18,9 +19,10 @@ use std::{
 
 use afpeek_core::{
     AfpFile, CodePage, Envelope, Hit, Index, IndexBuilder, NodeId, Progress, Query, Record,
-    Searcher, Tree, ebcdic, envelope, registry, search::QUERY_SYNTAX,
+    SearchOptions, Searcher, Tree, ebcdic, envelope, registry, search::QUERY_SYNTAX,
 };
 use anyhow::{Context, Result};
+use config::{Args, Config};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use detail::{Detail, TextColumn};
 use ratatui::{
@@ -40,8 +42,6 @@ const HELP: &str = "Tab: next panel  ←→ Space: fold  /: search  n/N: match  
 const CHUNK_BYTES: usize = 16 << 20;
 /// Bytes searched per UI loop iteration: a few milliseconds.
 const SEARCH_BYTES: usize = 32 << 20;
-/// Matches kept; the search stops beyond.
-const MAX_HITS: usize = 100_000;
 
 struct Chunk {
     index: Index,
@@ -49,9 +49,21 @@ struct Chunk {
 }
 
 fn main() -> Result<()> {
-    let path = std::env::args()
-        .nth(1)
-        .context("usage: afpeek <file.afp>")?;
+    let args = Args::parse(std::env::args().skip(1))
+        .map_err(|e| anyhow::anyhow!("{e}\n\n{}", config::USAGE))?;
+    if args.help {
+        println!("{}", config::USAGE);
+        return Ok(());
+    }
+    if args.print_config {
+        print!("{}", config::EXAMPLE);
+        return Ok(());
+    }
+    let path = args
+        .file
+        .clone()
+        .with_context(|| format!("no file given\n\n{}", config::USAGE))?;
+    let (config, warnings) = args.config().map_err(anyhow::Error::msg)?;
     let file = AfpFile::open(&path).with_context(|| format!("opening {path}"))?;
     let data = file.bytes();
     let envelope = envelope::detect(data);
@@ -62,7 +74,8 @@ fn main() -> Result<()> {
     let result = thread::scope(|s| {
         let stop = &stop;
         s.spawn(move || index_in_background(data, envelope, tx, stop));
-        let mut app = App::new(path, data, envelope);
+        let mut app = App::new(path, data, envelope, config);
+        app.warn(&warnings);
         let result = app.run(&mut terminal, &rx);
         stop.store(true, Ordering::Relaxed);
         result
@@ -119,11 +132,13 @@ struct Search<'a> {
     /// Match shown, once one is found.
     current: Option<usize>,
     progress: Progress,
+    /// Matches kept; the search stops beyond.
+    max: usize,
 }
 
 impl Search<'_> {
     fn is_complete(&self) -> bool {
-        self.progress.is_complete() || self.hits.len() >= MAX_HITS
+        self.progress.is_complete() || self.hits.len() >= self.max
     }
 
     /// Matches starting inside `range`.
@@ -139,6 +154,7 @@ struct App<'a> {
     data: &'a [u8],
     envelope: Envelope,
     cp: CodePage,
+    config: Config,
     /// Text column of the hex view: `t` toggles it, an ASCII match switches it.
     text_column: TextColumn,
     index: Index,
@@ -159,13 +175,14 @@ struct App<'a> {
 }
 
 impl<'a> App<'a> {
-    fn new(path: String, data: &'a [u8], envelope: Envelope) -> Self {
+    fn new(path: String, data: &'a [u8], envelope: Envelope, config: Config) -> Self {
         Self {
             path,
             data,
             envelope,
-            cp: CodePage::default(),
-            text_column: TextColumn::Ebcdic(CodePage::default()),
+            cp: config.code_page,
+            text_column: config.text_column(),
+            config,
             index: Index::default(),
             rows: Rows::default(),
             progress: Progress {
@@ -181,6 +198,15 @@ impl<'a> App<'a> {
             search: None,
             message: None,
         }
+    }
+
+    /// Shows configuration problems until the first key.
+    fn warn(&mut self, warnings: &[String]) {
+        self.message = match warnings {
+            [] => None,
+            [one] => Some(one.clone()),
+            [first, rest @ ..] => Some(format!("{first} (+{} more)", rest.len())),
+        };
     }
 
     fn run(&mut self, terminal: &mut DefaultTerminal, rx: &mpsc::Receiver<Chunk>) -> Result<()> {
@@ -308,8 +334,12 @@ impl<'a> App<'a> {
 
     /// Starts a search, replacing the previous one.
     fn start_search(&mut self, input: String) {
+        let options = SearchOptions {
+            cp: self.cp,
+            case: self.config.case,
+        };
         let query =
-            Query::parse(&input, self.cp).and_then(|q| Searcher::new(self.data, q, self.cp));
+            Query::parse(&input, &options).and_then(|q| Searcher::new(self.data, q, self.cp));
         match query {
             Ok(searcher) => {
                 self.search = Some(Search {
@@ -321,6 +351,7 @@ impl<'a> App<'a> {
                         done: 0,
                         total: self.data.len() as u64,
                     },
+                    max: self.config.max_matches,
                 });
                 self.advance_search();
             }
@@ -346,6 +377,7 @@ impl<'a> App<'a> {
                 SEARCH_BYTES,
                 &mut search.hits,
             );
+            search.hits.truncate(search.max);
         }
         if search.current.is_some() {
             return;
@@ -613,7 +645,7 @@ impl<'a> App<'a> {
         if let Some(search) = &self.search {
             let count = search.hits.len();
             let state = match (search.current, search.is_complete()) {
-                _ if count >= MAX_HITS => format!("{count}+ matches"),
+                _ if count >= search.max => format!("{count}+ matches"),
                 (Some(i), true) => format!("match {}/{count}", i + 1),
                 (Some(i), false) => format!("match {}/{count}…", i + 1),
                 (None, _) => format!("searching {:.0}%", search.progress.ratio() * 100.0),
@@ -806,7 +838,7 @@ mod tests {
 
     fn app(data: &[u8]) -> App<'_> {
         let envelope = envelope::detect(data);
-        let mut app = App::new("sample.afp".into(), data, envelope);
+        let mut app = App::new("sample.afp".into(), data, envelope, Config::default());
         app.index = Index::build_with(data, envelope);
         app.rows.update(&app.index);
         app.progress.done = app.progress.total;
@@ -1107,7 +1139,7 @@ mod tests {
     fn search_runs_while_indexing() {
         let file = sample();
         let data = file.bytes();
-        let mut app = App::new("sample.afp".into(), data, Envelope::Sf);
+        let mut app = App::new("sample.afp".into(), data, Envelope::Sf, Config::default());
         let mut builder = IndexBuilder::new(data, Envelope::Sf);
         let mut chunk = Index::default();
         app.progress = builder.advance(1 << 10, &mut chunk);
@@ -1163,5 +1195,44 @@ mod tests {
         assert_eq!(app.text_column, TextColumn::Ascii);
         app.handle_key(KeyCode::Char('t'));
         assert_eq!(app.text_column, TextColumn::Ebcdic(CodePage::Cp500));
+    }
+
+    #[test]
+    fn configuration_sets_search_and_display() {
+        let file = sample();
+        let data = file.bytes();
+        let config = Config {
+            case: afpeek_core::Case::Sensitive,
+            max_matches: 3,
+            code_page: CodePage::Cp037,
+            ascii: true,
+        };
+        let mut app = App::new("sample.afp".into(), data, Envelope::Sf, config);
+        app.index = Index::build(data);
+        app.rows.update(&app.index);
+        app.progress.done = app.progress.total;
+        assert!(screen(&mut app).contains("┌ Hex — ASCII "));
+        // Sensitive: "lorem" alone, not "Lorem".
+        type_search(&mut app, "lorem");
+        let search = app.search.as_ref().unwrap();
+        assert_eq!(search.hits.len(), 3);
+        assert!(screen(&mut app).contains("/lorem  3+ matches"));
+        // \c in the query still ignores case.
+        type_search(&mut app, "LOREM\\c");
+        assert!(app.search.is_some());
+        type_search(&mut app, "LOREM");
+        assert_eq!(app.message.as_deref(), Some("No match for LOREM"));
+        // The EBCDIC match switched the text column to the configured code page.
+        assert!(screen(&mut app).contains("┌ Hex — CP037 "));
+    }
+
+    #[test]
+    fn configuration_warnings_are_shown() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        app.warn(&["config.toml: unknown setting a.b".into(), "x".into()]);
+        assert!(screen(&mut app).contains("config.toml: unknown setting a.b (+1 more)"));
+        app.handle_key(KeyCode::Down);
+        assert!(app.message.is_none());
     }
 }

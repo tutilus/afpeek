@@ -233,7 +233,8 @@ pub enum Query {
     SfType(SfId), Name(String), Page(u32), Bytes(Vec<u8>),
     Text { text: String, encoding: TextEncoding, ignore_case: bool },   // Ebcdic(CodePage) | Ascii | Any(CodePage)
 }
-impl Query { pub fn parse(input: &str, cp: CodePage) -> Result<Query, QueryError>; }
+pub struct SearchOptions { pub cp: CodePage, pub case: Case }   // Case: Smart | Sensitive | Insensitive
+impl Query { pub fn parse(input: &str, options: &SearchOptions) -> Result<Query, QueryError>; }
 pub struct Searcher<'a> { … }
 impl<'a> Searcher<'a> {
     pub fn new(data: &'a [u8], query: Query, cp: CodePage) -> Result<Self, QueryError>;
@@ -247,7 +248,7 @@ pub struct Hit {
 }
 ```
 
-- `Query::parse` is shared by every frontend: bare text is searched in EBCDIC and in ASCII, `e:` and `a:` pick one, `x:` takes hex (spaces allowed), `sf:` an acronym or a 3-byte ID, `name:` part of a Begin's token name (case ignored), `page:` a page number. Text that an encoding cannot express is an error, or skips that encoding for bare text. Text ignores case unless it holds an uppercase letter ("smart case", as in vim), letters with accents included in EBCDIC.
+- `Query::parse` is shared by every frontend: bare text is searched in EBCDIC and in ASCII, `e:` and `a:` pick one, `x:` takes hex (spaces allowed), `sf:` an acronym or a 3-byte ID, `name:` part of a Begin's token name (case ignored), `page:` a page number. Text that an encoding cannot express is an error, or skips that encoding for bare text. Case follows `options.case`, smart by default: ignored unless the text holds an uppercase letter, as vim's `smartcase`, letters with accents included in EBCDIC. `\c` or `\C` anywhere in the text forces it, as in vim.
 - `SfType`, `Name` and `Page` walk the index or the tree: near-instant.
 - `Bytes` and `Text` scan the mmap, one pattern per encoding, matches merged in file order. An exact pattern uses `memchr::memmem`; ignoring case, each position accepts two bytes, candidates come from `memchr2` on the first one and the rest is checked in place. A slice reads a few bytes past its end so that no match is lost at a boundary. Each hit is mapped to its record through `Index::at_offset`.
 - The searcher only looks at what is indexed so far, so a search can start while indexing runs; it completes once the index is complete and everything is searched.
@@ -258,6 +259,27 @@ The TUI runs the searcher in its event loop, 32 MB at a time, so the screen stay
 ### anomaly
 
 `Anomaly { offset: u64, kind: AnomalyKind }` is shared by the envelope, index, tree and decoder, and displays as a short English message. The TUI lists index anomalies as red rows at their offset, marks records whose layout is inconsistent and nodes without End, and jumps between them with `a`/`A`. Kinds so far: `Unrecognized`, `BadLength`, `BadExtension`, `BadPadding`, `MissingEnd`, `UnmatchedEnd`, and from decoding `BadTriplet`, `BadGroup`, `ShortField`, listed in the TUI's info sheet for the selected record.
+
+## Configuration
+
+The core never reads a file: it takes options (`SearchOptions`, the `CodePage` given to `decode` and `Searcher`). Each frontend builds them, the TUI in `crates/afpeek-tui/src/config.rs`, by layers:
+
+1. defaults;
+2. `$XDG_CONFIG_HOME/afpeek/config.toml`, or `~/.config/afpeek/config.toml` (`--config <path>` to pick another, `--no-config` to skip it);
+3. command-line options: `--case`, `--code-page`, `--text`, `--max-matches`;
+4. in a search, `\c` or `\C`.
+
+```toml
+[search]
+case = "smart"          # smart, sensitive, insensitive
+max_matches = 100000
+
+[display]
+code_page = "cp500"     # cp500, cp037
+text_column = "ebcdic"  # ebcdic, ascii: hex view text column at startup
+```
+
+`afpeek --print-config` writes this example. The file is read as a plain TOML table (`toml`, no derive), setting by setting: a missing file is silent, an unreadable file, invalid TOML, an unknown setting or a bad value is reported in the status bar at startup, and that setting keeps its default while the others apply. A bad command-line option, typed on purpose, is an error.
 
 ## Planned, not built yet
 
@@ -281,3 +303,10 @@ The TUI runs the searcher in its event loop, 32 MB at a time, so the screen stay
 4. ~~**Hierarchy**: the Begin/End stack in the indexing pass, EBCDIC names (`ebcdic`), the tree in the TUI and "go to page N".~~ Done.
 5. ~~**Decoding**: `decode` and generic triplets, the full syntax of every field of `sample.afp`. In the TUI, the hex view with labeled boxes under the bytes, the synchronized decoded view and the info sheet.~~ Done.
 6. ~~**Search**: `Searcher` and its input in the TUI.~~ Done.
+7. ~~**Configuration**: `SearchOptions` in the core; `config.toml` read by the TUI with defaults on error; first settings: search case, default code page, initial text column, maximum matches; matching command-line options.~~ Done.
+8. **OCA decoders**, PTOCA first (the text of a page), then IOCA, GOCA, BCOCA and FOCA: `SfSyntax::content`, `Part`s for control sequences, orders and segments; reassembly of segmented fields where a decoder needs it.
+9. **Registry beyond the sample**: the syntax of the remaining MO:DCA structured fields and triplets, then FOCA and Line Data ones, checked on real files from `tests/data/private/`.
+10. **CLI** (`afpeek-cli`): index, tree, decode and search from the command line, with the shared query syntax and configuration.
+11. **Editing and extraction**: replacements overlaid on the file, a writer recomputing lengths, extraction of a page or a resource through it.
+
+The MCP server and rendering remain unordered.

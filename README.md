@@ -32,6 +32,7 @@ cargo test -p afpeek-core index::    # one module; append a test name to run a s
 cargo clippy --workspace --all-targets
 cargo fmt --all
 cargo run -p afpeek-tui -- file.afp
+cargo run -p afpeek-tui -- --help    # options: --case, --code-page, --text, --max-matches, --config
 nix build                            # reproducible package → ./result/bin/afpeek
 nix run . -- file.afp
 ```
@@ -53,6 +54,10 @@ Sample files to try it on are in [`tests/data/samples`](tests/data/samples):
 ```sh
 cargo run --release -p afpeek-tui -- tests/data/samples/sample.afp
 ```
+
+## Configuration
+
+Settings are read from `~/.config/afpeek/config.toml` (or `$XDG_CONFIG_HOME/afpeek/config.toml`); command-line options override them. `afpeek --print-config` writes a commented example: search case (`smart` by default, as vim's `smartcase`), maximum matches, EBCDIC code page (`cp500`, `cp037`), and the hex view's text column at startup. A bad file never prevents afpeek from starting: the problem is shown in the status bar and defaults apply. See `docs/architecture.md`, "Configuration".
 
 ## Documentation
 
