@@ -1281,4 +1281,30 @@ mod tests {
         assert!(screen.contains("│Self-defining field, extended format"));
         assert!(screen.contains("│IOCA Reference, p. 73"));
     }
+
+    #[test]
+    fn graphics_show_segments_and_orders() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        let gad = registry::sf_by_acronym("GAD").unwrap().id;
+        let gad = (0..app.index.records.len())
+            .find(|&i| app.index.records[i].id == gad)
+            .unwrap();
+        app.selected = app.rows.row_of_record(gad);
+        app.sync_detail();
+        app.focus = Focus::Parts;
+        while !detail(&app)
+            .selected_part()
+            .unwrap()
+            .label
+            .starts_with("GBOX")
+        {
+            app.handle_key(KeyCode::Down);
+        }
+        let screen = screen_sized(&mut app, 160, 50);
+        assert!(screen.contains("│  Segment 1"), "{screen}");
+        assert!(screen.contains("│    GBOX Box at Given Position"));
+        assert!(screen.contains("│Drawing order X'C0', long format"));
+        assert!(screen.contains("│GOCA for AFP Reference, p. 90"));
+    }
 }

@@ -89,6 +89,7 @@ const fn sdf(code: u16, name: &'static str, page: u16, fields: &'static [FieldDe
             page,
         },
         fields,
+        repeat: None,
     }
 }
 

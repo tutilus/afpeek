@@ -6,7 +6,7 @@ use std::{borrow::Cow, ops::Range};
 use afpeek_core::{
     CodePage, Decoded, Part, PartDef, Record, Role, Value, decode_in,
     registry::{
-        Spec, SpecDoc,
+        Spec, SpecDoc, goca,
         syntax::{INTRODUCER_SPEC, PADDING_SPEC},
     },
 };
@@ -388,6 +388,21 @@ impl Detail {
                     "Control sequence X'{:02X}', {chained}",
                     def.code
                 )));
+            }
+            PartDef::Sequence(def) if def.spec.doc == SpecDoc::Goca => {
+                let is_parameter = goca::gdd_parameter(def.code as u8)
+                    .is_some_and(|p| def.code <= 0xFF && std::ptr::eq(p, def));
+                let line = if std::ptr::eq(def, &goca::BEGIN_SEGMENT) {
+                    "Begin Segment command, followed by SEGL bytes of orders".to_owned()
+                } else if is_parameter {
+                    format!("GDD self-identifying parameter X'{:02X}'", def.code)
+                } else if def.code > 0xFF {
+                    format!("Drawing order X'{:04X}', extended format", def.code)
+                } else {
+                    let format = goca::Format::of(def.code as u8).name();
+                    format!("Drawing order X'{:02X}', {format} format", def.code)
+                };
+                lines.push(Line::from(line));
             }
             PartDef::Sequence(def) => {
                 let format = if def.code > 0xFF { "extended" } else { "long" };

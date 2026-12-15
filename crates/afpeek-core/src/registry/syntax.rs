@@ -132,19 +132,37 @@ pub enum Content {
     Ioca,
     /// IDD: Image Presentation Space, then self-defining fields.
     IocaDescriptor,
+    /// GOCA segments, possibly split over consecutive GADs.
+    Goca,
+    /// GDD: self-identifying parameters.
+    GocaDescriptor,
 }
 
 /// A self-identifying unit of object data: a PTOCA control sequence, an IOCA
 /// self-defining field… Its `fields` include its header, at the references' offsets.
 #[derive(Debug, PartialEq, Eq)]
 pub struct SequenceDef {
-    /// PTOCA: function type with its low-order bit cleared. IOCA: the code,
-    /// two bytes for the extended format (X'FE92').
+    /// PTOCA: function type with its low-order bit cleared. IOCA and GOCA: the
+    /// code, two bytes for the extended format (X'FE92').
     pub code: u16,
     /// Empty where the reference gives none.
     pub acronym: &'static str,
     pub name: &'static str,
     pub spec: Spec,
+    pub fields: &'static [FieldDef],
+    /// Fields repeated after `fields` up to the unit's end, such as GOCA points.
+    pub repeat: Option<&'static Repeat>,
+}
+
+/// Fields repeated from `offset` to the end of a unit, `size` bytes each, offsets
+/// relative to each repetition. Repetitions are numbered from `first`, as in the
+/// references (XPOS0, XPOS1…).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Repeat {
+    pub offset: u16,
+    pub size: u16,
+    pub first: u16,
+    pub label: &'static str,
     pub fields: &'static [FieldDef],
 }
 

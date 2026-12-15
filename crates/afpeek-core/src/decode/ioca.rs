@@ -4,85 +4,32 @@
 
 use std::ops::Range;
 
-use super::{Decoder, Part, PartDef, Role, Value};
+use super::Part;
+use super::stream::{Stream, Unit};
 use crate::anomaly::{Anomaly, AnomalyKind};
-use crate::introducer::{SfId, SfLayout};
+use crate::introducer::SfId;
 use crate::registry::ioca::{EXTENDED, EXTENDED_HEADER, IDD, LONG_HEADER, sdf_def};
 
 const IPD: SfId = SfId([0xD3, 0xEE, 0xFB]);
 /// Code of End Segment: what follows it is ignored (p. 165).
 const END_SEGMENT: u16 = 0x71;
 
-/// Object data spread over several records, read as one stream.
-struct Stream {
-    /// File ranges, in stream order.
-    pieces: Vec<Range<u64>>,
-    /// Stream offset of each piece.
-    starts: Vec<u64>,
-}
-
-impl Stream {
-    fn new(pieces: Vec<Range<u64>>) -> Self {
-        let mut starts = Vec::with_capacity(pieces.len());
-        let mut total = 0;
-        for p in &pieces {
-            starts.push(total);
-            total += p.end - p.start;
-        }
-        Self { pieces, starts }
-    }
-
-    fn len(&self) -> u64 {
-        self.starts
-            .last()
-            .zip(self.pieces.last())
-            .map_or(0, |(s, p)| s + p.end - p.start)
-    }
-
-    fn byte(&self, file: &[u8], at: u64) -> Option<u8> {
-        let i = self.starts.partition_point(|&s| s <= at).checked_sub(1)?;
-        let pos = self.pieces[i].start + (at - self.starts[i]);
-        (pos < self.pieces[i].end).then(|| file[pos as usize])
-    }
-}
-
-impl Decoder<'_> {
+impl super::Decoder<'_> {
     /// IDD data: the Image Presentation Space, then self-defining fields.
     pub(super) fn ioca_descriptor(&mut self, range: Range<u64>) -> Vec<Part> {
         let mut out = Vec::new();
         let pos = self.fields(IDD, range.start, range.start, range.end, &mut out);
-        let piece = pos..range.end;
-        let stream = Stream::new(vec![piece]);
+        let stream = Stream::new(std::iter::once(pos..range.end).collect());
         self.sdfs(&stream, 0, true, &mut out);
         out
     }
 
     /// IPD data: its part of the Image Segment.
     pub(super) fn ioca(&mut self, range: Range<u64>) -> Vec<Part> {
-        let records = self.records;
-        let is_ipd = |i: usize| records.get(i).is_some_and(|r| r.id == IPD);
-        let data = |i: usize| SfLayout::compute(self.file, &records[i]).0.data;
-        let mut first = self.current;
-        while first > 0 && is_ipd(first - 1) {
-            first -= 1;
-        }
-        let mut pieces: Vec<_> = (first..self.current).map(data).collect();
-        pieces.push(range);
         // A field header may continue in the next IPDs: up to 4 bytes.
-        let mut next = self.current + 1;
-        let mut ahead = 0;
-        while ahead < 4 && is_ipd(next) {
-            let piece = data(next);
-            ahead += piece.end - piece.start;
-            pieces.push(piece);
-            next += 1;
-        }
-        let stream = Stream::new(pieces);
-        let index = self.current - first;
-        // The segment is complete if no IPD follows: unless the index stops here.
-        let last = !is_ipd(self.current + 1) && self.current + 1 < records.len();
+        let data = self.object_data(IPD, range, 4);
         let mut out = Vec::new();
-        self.sdfs(&stream, index, last, &mut out);
+        self.sdfs(&data.stream, data.index, data.last, &mut out);
         out
     }
 
@@ -90,10 +37,9 @@ impl Decoder<'_> {
     /// is the record decoded. `last`: no more data follows the stream.
     fn sdfs(&mut self, stream: &Stream, index: usize, last: bool, out: &mut Vec<Part>) {
         let file = self.file;
-        let byte = |at: u64| stream.byte(file, at);
+        let byte = |at: u64| file[at as usize];
         let piece = stream.pieces[index].clone();
-        let here = stream.starts[index]..stream.starts[index] + (piece.end - piece.start);
-        // File offset of a stream offset inside this piece, or before it.
+        let here = stream.span(index);
         let to_file = |at: u64| piece.start + at - here.start;
         let mut at = 0;
         let mut ended = false;
@@ -106,12 +52,12 @@ impl Decoder<'_> {
                 return;
             }
             // Code and length: one byte each, or two for the extended format.
-            let header = match byte(at) {
-                Some(EXTENDED) => 4,
-                _ => 2,
-            };
-            let head: Option<Vec<u8>> = (at..at + header).map(&byte).collect();
-            let Some(head) = head else {
+            let extended = stream.uint(at, 1, byte) == Some(u64::from(EXTENDED));
+            let (header, size) = if extended { (4, 2) } else { (2, 1) };
+            let (Some(code), Some(length)) = (
+                stream.uint(at, size, byte),
+                stream.uint(at + size, size, byte),
+            ) else {
                 // The stream ends inside a header.
                 if at >= here.start {
                     let mut part = Part::unparsed(to_file(at)..piece.end);
@@ -126,105 +72,48 @@ impl Decoder<'_> {
                 }
                 return;
             };
-            let (code, length) = if header == 4 {
-                (
-                    u16::from_be_bytes([head[0], head[1]]),
-                    u16::from_be_bytes([head[2], head[3]]),
-                )
-            } else {
-                (u16::from(head[0]), u16::from(head[1]))
-            };
-            let total = header + u64::from(length);
-            let unit = at..at + total;
+            let code = code as u16;
+            let unit = at..at + header + length;
             if unit.end > here.start {
-                out.push(self.sdf(
-                    code,
-                    header,
-                    unit.clone(),
-                    &here,
-                    to_file,
-                    last,
-                    stream.len(),
-                ));
+                let def = sdf_def(code);
+                let label = match def {
+                    Some(d) if extended => format!("X'{code:04X}' {}", d.name),
+                    Some(d) => format!("X'{code:02X}' {}", d.name),
+                    None if extended => format!("Self-defining field X'{code:04X}'"),
+                    None => format!("Self-defining field X'{code:02X}'"),
+                };
+                let unit = Unit {
+                    def,
+                    label,
+                    header: if extended {
+                        EXTENDED_HEADER
+                    } else {
+                        LONG_HEADER
+                    },
+                    range: unit.clone(),
+                };
+                let part = self.unit(&unit, &here, piece.start);
+                // Reported once, where the field starts.
+                if def.is_none() && unit.range.start >= here.start {
+                    self.anomalies.push(Anomaly::new(
+                        part.range.start,
+                        AnomalyKind::UnknownSequence { code },
+                    ));
+                }
+                // Reported in the last record of the segment, where the data runs out.
+                if last && unit.range.end > stream.len() {
+                    self.anomalies.push(Anomaly::new(
+                        part.range.start,
+                        AnomalyKind::BadSequence {
+                            length: u16::try_from(length).unwrap_or(u16::MAX),
+                        },
+                    ));
+                }
+                out.push(part);
             }
             ended = code == END_SEGMENT;
             at = unit.end;
         }
-    }
-
-    /// The part of a self-defining field at stream range `unit` that lies in
-    /// `here`, the record decoded.
-    #[allow(clippy::too_many_arguments)]
-    fn sdf(
-        &mut self,
-        code: u16,
-        header: u64,
-        unit: Range<u64>,
-        here: &Range<u64>,
-        to_file: impl Fn(u64) -> u64,
-        last: bool,
-        stream_len: u64,
-    ) -> Part {
-        let def = sdf_def(code);
-        let starts_here = unit.start >= here.start;
-        let ends_here = unit.end <= here.end;
-        let mut label = match def {
-            Some(d) if header == 4 => format!("X'{code:04X}' {}", d.name),
-            Some(d) => format!("X'{code:02X}' {}", d.name),
-            None if header == 4 => format!("Self-defining field X'{code:04X}'"),
-            None => format!("Self-defining field X'{code:02X}'"),
-        };
-        match (starts_here, ends_here) {
-            (false, false) => label.push_str(" (continued, continues)"),
-            (false, true) => label.push_str(" (continued)"),
-            (true, false) => label.push_str(" (continues)"),
-            (true, true) => {}
-        }
-        let range = to_file(unit.start.max(here.start))..to_file(unit.end.min(here.end));
-        let mut part = Part::new(range.clone(), Role::Sequence, label);
-        match def {
-            Some(d) => part.def = PartDef::Sequence(d),
-            // Reported once, where the field starts.
-            None if starts_here => self.anomalies.push(Anomaly::new(
-                range.start,
-                AnomalyKind::UnknownSequence { code },
-            )),
-            None => {}
-        }
-        // Reported in the last record of the segment, where the data runs out.
-        if last && unit.end > stream_len {
-            let length = u16::try_from(unit.end - unit.start - header).unwrap_or(u16::MAX);
-            self.anomalies.push(Anomaly::new(
-                range.start,
-                AnomalyKind::BadSequence { length },
-            ));
-        }
-        let base = to_file(unit.start);
-        let headers = if header == 4 {
-            EXTENDED_HEADER
-        } else {
-            LONG_HEADER
-        };
-        self.clip = !(starts_here && ends_here);
-        self.clip_after = !ends_here;
-        let children = &mut part.children;
-        let mut pos = self.fields(headers, base, range.start, range.end, children);
-        if let Some(Part {
-            value: Value::Code { meaning, .. },
-            ..
-        }) = children.first_mut().filter(|p| p.label == "ID")
-        {
-            *meaning = def.map(|d| d.name);
-        }
-        if let Some(d) = def {
-            pos = self.fields(d.fields, base, pos, range.end, children);
-        }
-        self.clip = false;
-        self.clip_after = false;
-        if pos < range.end {
-            children.push(Part::unparsed(pos..range.end));
-        }
-        part
     }
 }
 

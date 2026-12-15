@@ -24,8 +24,10 @@ afpeek-core
 ├── index       IndexBuilder, Index, Record
 ├── tree        Tree, Node, NodeId, RecIdx: the hierarchy
 ├── decode      Decoded, Part, PartDef, Role, Value: on-demand decoding
+│   ├── stream  object data over several records, units cut by a record
 │   ├── ptoca   PTOCA control sequences and code points
-│   └── ioca    IOCA self-defining fields, across IPDs
+│   ├── ioca    IOCA self-defining fields, across IPDs
+│   └── goca    GOCA segments and drawing orders, across GADs; GDD parameters
 ├── search      Query, Searcher, Hit, TextEncoding
 └── anomaly     Anomaly, AnomalyKind
 ```
@@ -116,22 +118,30 @@ pub enum FieldType {
 
 The introducer, its extension, the triplet header and padding are described the same way (`INTRODUCER`, `EXTENSION`, `TRIPLET_HEADER`, `PADDING`).
 
-Described today: every structured field and triplet of `sample.afp` (MO:DCA ch. 5 and 6), that is Begin and End of documents, page groups, pages, resources, resource groups, page segments, objects and environment groups; MCF, MDR, MPO, MIO, MPS, IMM, IPS, IPO, IOB, OBD, OBP, PGD, TLE, NOP, and the data and descriptor fields whose content belongs to an OCA (PTX, IPD, GAD, OCD, PTD, IDD, GDD), kept as UNDF. Triplets X'01', X'02', X'04', X'10', X'1F', X'21', X'24', X'26', X'36', X'43', X'4B', X'4C', X'5D', X'8B'. Tests check that tables are sorted, registered, and that fields neither overlap nor run past their bits.
+Described today: every structured field and triplet of `sample.afp` (MO:DCA ch. 5 and 6), that is Begin and End of documents, page groups, pages, resources, resource groups, page segments, objects and environment groups; MCF, MDR, MPO, MIO, MPS, IMM, IPS, IPO, IOB, OBD, OBP, PGD, TLE, NOP, and the data and descriptor fields whose content belongs to an OCA (PTX, IPD, GAD, OCD, PTD, IDD, GDD), kept as UNDF unless an OCA decoder reads them. Triplets X'01', X'02', X'04', X'10', X'1F', X'21', X'24', X'26', X'36', X'43', X'4B', X'4C', X'5D', X'8B'. Tests check that tables are sorted, registered, and that fields neither overlap nor run past their bits.
 
-`SfSyntax::content: Option<Content>` names the object content architecture of the field's last parameter, decoded by a submodule of `decode`: `Content::Ptoca` on PTX, `Content::Ioca` on IPD, `Content::IocaDescriptor` on IDD.
+`SfSyntax::content: Option<Content>` names the object content architecture of the field's last parameter, decoded by a submodule of `decode`: `Content::Ptoca` on PTX, `Content::Ioca` on IPD, `Content::IocaDescriptor` on IDD, `Content::Goca` on GAD, `Content::GocaDescriptor` on GDD.
 
-Units of object data (PTOCA control sequences, IOCA self-defining fields, later GOCA orders) share one type, with the same `FieldDef`s:
+Units of object data (PTOCA control sequences, IOCA self-defining fields, GOCA orders) share one type, with the same `FieldDef`s:
 
 ```rust
 pub struct SequenceDef { pub code: u16, pub acronym: &'static str, pub name: &'static str,
-                         pub spec: Spec, pub fields: &'static [FieldDef] }
+                         pub spec: Spec, pub fields: &'static [FieldDef],
+                         pub repeat: Option<&'static Repeat> }
+/// Fields repeated from `offset` to the unit's end, `size` bytes each (GOCA points).
+pub struct Repeat { pub offset: u16, pub size: u16, pub first: u16, pub label: &'static str,
+                    pub fields: &'static [FieldDef] }
 registry::ptoca::sequence(function: u8) -> Option<&'static SequenceDef>;   // chained (odd) or not
 registry::ioca::sdf_def(code: u16) -> Option<&'static SequenceDef>;        // X'70', X'FE92'…
+registry::goca::order_def(code: u16) -> Option<&'static SequenceDef>;      // X'C1', X'FEDC'…
+registry::goca::gdd_parameter(code: u8) -> Option<&'static SequenceDef>;   // X'F6'…
 ```
 
 PTOCA (`registry::ptoca`, table 4 p. 25 and ch. 4): all 31 sequences are described. Offsets count from the Control Sequence Prefix as in the unchained syntax tables, so a chained sequence, which has no prefix, keeps the same offsets; GAR, GIR and GOR tables count from LENGTH and are shifted by 2.
 
 IOCA (`registry::ioca`, table 3 p. 22, ch. 5, appendix D for the IDD): the 27 self-defining fields, long format (code, 1-byte length) or extended (`X'FE'` code, 2-byte length, p. 21), offsets as printed from the code; plus the IDD's fixed parameters. Variable lists (band bit counts, color names, tile entries) are kept as one UNDF field.
+
+GOCA (`registry::goca`, table 20 p. 200, ch. 7): the 61 drawing orders, with End Segment (X'71') and Set Pick Identifier (X'43'), which some printers accept as No-Ops (p. 81), and the obsolete Set Marker Precision (appendix C). `Format::of(code)` gives the order format (p. 77): fixed 1-byte (X'00'), fixed 2-byte (bit 0 of the code off, bit 4 on, and X'71' per p. 81), long (code, 1-byte length) or extended (X'FE', qualifier, 2-byte length); an extended order's `code` is X'FE' then its qualifier. Offsets are as printed, from the code. Lists of points, offsets and dashes are a `Repeat`, numbered as in the references (XPOS0 or XPOS1 first); the gradients' color data, whose layout depends on the color space, stays one UNDF field. Also the Begin Segment command (BSI, p. 75) and the GDD's parameters: Set Current Defaults (p. 66, items kept as one UNDF field), Window Specification (p. 182) and the retired Drawing Order Subset (p. 197).
 
 ### ebcdic
 
@@ -243,6 +253,8 @@ impl Decoded { pub fn flatten(&self); pub fn leaves(&self); }
 - Layout anomalies (`SfLayout`) are included in `Decoded::anomalies`.
 - PTOCA (`decode::ptoca`): the data is a stream of control sequences and runs of code points. `2B D3` starts an unchained sequence; an odd function type chains the next one, which starts at its length (p. 36). Each sequence is a `Sequence` part holding its introducer fields and parameters (`PartDef::Sequence`); code points form `Text` parts. A bad length yields `BadSequence` and leaves the rest `Unparsed`; an unknown function type yields `UnknownSequence`; missing mandatory parameters `ShortField`; extra parameters are `Unparsed` (p. 39). Code points are read with the default code page: the active font's encoding (SCFL → MCF → code page) is not resolved yet.
 - IOCA (`decode::ioca`): an Image Segment may be split anywhere over consecutive IPDs (IOCA p. 165), and FOP cuts Image Data every 8192 bytes. `decode_in` therefore reads the IPDs from the first of the run as one stream, walks the self-defining fields by their lengths up to the record decoded (headers only, the image data is skipped), and reads a few bytes of the next IPD for a header cut at the end. A field cut by the record is shown with what lies in it, labeled "(continued)" or "(continues)", without anomaly. A field that the last IPD of the run leaves incomplete yields `BadSequence`; an unknown code `UnknownSequence`, once, where the field starts; data after End Segment is ignored (p. 165). The IDD's fixed parameters come first, then its self-defining fields. The TUI decodes with `decode_in`, and decodes the last indexed record again when the index grows.
+- Shared by these decoders (`decode::stream`): `Stream` reads ranges of some underlying coordinates as one; `object_data` gathers the run of records around the one decoded; `Decoder::unit` lays out one unit (header, fields, repetitions) clipped to a window, labeling what is cut.
+- GOCA (`decode::goca`): GADs may carry partial segments (GOCA p. 188), so their data is one stream, as for IOCA, read a few bytes past the record to see the next segment's flags. Each segment is a `Group` part holding its Begin Segment and orders. An order may end in an appended segment (APP = B'11', p. 76): the data of a segment and of the segments appended to it form a second stream, whose orders are walked by their format; an order split between segments appears in each, labeled "(continued)" or "(continues)". An order left incomplete when no appended segment follows, a segment that the last GAD cuts short, or data that is not a Begin Segment yield anomalies; an unknown order code `UnknownSequence`, and is skipped by its format. The GDD's parameters are long-format units.
 
 ### search: incremental search
 
@@ -302,7 +314,7 @@ text_column = "ebcdic"  # ebcdic, ascii: hex view text column at startup
 ## Planned, not built yet
 
 - **Segmented fields** (flag bit 2, MO:DCA ch. 3 p. 24): one parameter spread over consecutive structured fields. The index flags them; reassembly comes with the OCA decoders that need it.
-- **OCA decoders** (IOCA, GOCA, BCOCA, FOCA, after PTOCA): submodules of `decode`, selected by `SfSyntax::content`. They also produce `Part`s, so they show up as boxes with no extra UI code. The descriptors (PTD, IDD, GDD) carry OCA data too.
+- **OCA decoders** (BCOCA, FOCA, after PTOCA, IOCA and GOCA): submodules of `decode`, selected by `SfSyntax::content`. They also produce `Part`s, so they show up as boxes with no extra UI code. The descriptors (PTD, IDD, GDD) carry OCA data too.
 - **Text encoding from fonts**: PTOCA code points follow the active coded font (SCFL local ID, mapped by the MCF to a code page, possibly double-byte or Unicode). Resolving it needs the page's environment, so it waits until the decoder can see beyond the record.
 - **Editing**: the mmap is never modified. Changes will be a list of replacements overlaid on the file, and a writer will recompute lengths.
 - **Extraction**: writing a `Node`'s byte ranges (a page, a resource) through the same writer.
@@ -326,11 +338,15 @@ text_column = "ebcdic"  # ebcdic, ascii: hex view text column at startup
 8. **OCA decoders**, in sub-steps: `SfSyntax::content`, `Part`s for control sequences, orders and segments; reassembly of segmented fields where a decoder needs it.
    1. ~~**PTOCA**: the 31 control sequences and code points of PTX.~~ Done.
    2. ~~**IOCA**: image segments and self-defining fields of IPD (and IDD), across IPDs.~~ Done.
-   3. **GOCA**: drawing orders of GAD (and GDD).
+   3. ~~**GOCA**: drawing orders of GAD (and GDD), across GADs and appended segments.~~ Done.
    4. **BCOCA**: bar code data of BDA (and BDD).
    5. **FOCA**: font objects (FNC, FNO, FNI, CPC…).
-9. **Registry beyond the sample**: the syntax of the remaining MO:DCA structured fields and triplets, then FOCA and Line Data ones, checked on real files from `tests/data/private/`.
-10. **CLI** (`afpeek-cli`): index, tree, decode and search from the command line, with the shared query syntax and configuration.
-11. **Editing and extraction**: replacements overlaid on the file, a writer recomputing lengths, extraction of a page or a resource through it.
+9. **Search, second round** (TUI on top of the core):
+   1. **By record type from the list**: a key on the selected record searches its type (`sf:` with its ID, as vim's `*`), so finding every NOP needs no typing; `sf:` stays available in `/`.
+   2. **Match list popup**: the matches of the current search in a scrollable popup, the number of matches in its title (marked as partial while the search runs, or truncated at `max_matches`), one line per match (offset, record type, page, context) and a summary of the counts per record type; Enter goes to the match. The counts come from the core so the CLI and MCP can reuse them; only visible lines are built.
+10. **Compact hex view**: a key toggles the labeled boxes under the bytes, so that without them each row of bytes takes one line and more of the record fits on screen; bytes keep their color by role, and the cursor, the selected part and match highlights work the same. Its initial state is a `config.toml` setting with a matching command-line option.
+11. **Registry beyond the sample**: the syntax of the remaining MO:DCA structured fields and triplets, then FOCA and Line Data ones, checked on real files from `tests/data/private/`.
+12. **CLI** (`afpeek-cli`): index, tree, decode and search from the command line, with the shared query syntax and configuration.
+13. **Editing and extraction**: replacements overlaid on the file, a writer recomputing lengths, extraction of a page or a resource through it.
 
 The MCP server and rendering remain unordered.

@@ -66,6 +66,7 @@ const fn seq(
             page,
         },
         fields,
+        repeat: None,
     }
 }
 

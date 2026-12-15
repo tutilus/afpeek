@@ -499,3 +499,63 @@ fn sample_images_decode_across_ipds() {
         );
     }
 }
+
+#[test]
+fn sample_graphics_decode_into_segments_and_orders() {
+    let file = sample("sample.afp");
+    let data = file.bytes();
+    let index = Index::build(data);
+    let decoded = decode_all(data, &index);
+    let gdd = find(&decoded, "GDD").next().unwrap();
+    let params: Vec<_> = gdd
+        .parts
+        .last()
+        .unwrap()
+        .children
+        .iter()
+        .map(|p| p.label.to_string())
+        .collect();
+    assert_eq!(
+        params,
+        ["X'F7' Drawing Order Subset", "X'F6' Window Specification"]
+    );
+    assert!(values(gdd, 2).contains(&"XRESOL=2400".to_owned()));
+
+    // FOP draws the SVG bar chart in three segments.
+    let gad = find(&decoded, "GAD").next().unwrap();
+    let segments = &gad.parts.last().unwrap().children;
+    let orders: Vec<Vec<&str>> = segments
+        .iter()
+        .map(|s| {
+            s.children
+                .iter()
+                .map(|o| o.label.split(' ').next().unwrap())
+                .collect()
+        })
+        .collect();
+    let bar = ["GSPCOL", "GBAR", "GBOX", "GEAR"];
+    let mut first = vec!["BSI", "GSFLW", "GBOX"];
+    for _ in 0..4 {
+        first.extend(bar);
+    }
+    assert_eq!(
+        orders,
+        [
+            first,
+            vec!["BSI", "GSFLW", "GLINE"],
+            vec!["BSI", "GSPCOL", "GSFLW", "GSAP", "GFARC"],
+        ]
+    );
+    let gline = &segments[1].children[2];
+    let points: Vec<_> = gline.children[2..]
+        .iter()
+        .map(|p| {
+            format!(
+                "{} {}",
+                p.children[0].value_text(),
+                p.children[1].value_text()
+            )
+        })
+        .collect();
+    assert_eq!(points, ["76 76", "1058 76"]);
+}

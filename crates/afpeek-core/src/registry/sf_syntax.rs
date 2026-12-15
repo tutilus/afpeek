@@ -86,7 +86,7 @@ pub(super) static SF_SYNTAX: &[SfSyntax] = &[
         reserved(12, 3, M),
     ], Tail::Triplets),
     // GDD, p. 208.
-    sf(0xD3A6BB, &[rest(0, Undf, "GOCAdes", "Up to 32,759 bytes of GOCA-defined descriptor data", O)], Tail::None),
+    object(0xD3A6BB, &[rest(0, Undf, "GOCAdes", "Up to 32,759 bytes of GOCA-defined descriptor data", O)], Content::GocaDescriptor),
     // IDD, p. 209.
     object(0xD3A6FB, &[rest(0, Undf, "IOCAdes", "Up to 32,759 bytes of IOCA-defined descriptor data", O)], Content::IocaDescriptor),
     // BPS, p. 167.
@@ -217,7 +217,7 @@ pub(super) static SF_SYNTAX: &[SfSyntax] = &[
     // PTX, p. 355.
     object(0xD3EE9B, &[rest(0, Undf, "PTOCAdat", "Up to 32,759 bytes of PTOCA-defined data", O)], Content::Ptoca),
     // GAD, p. 207.
-    sf(0xD3EEBB, &[rest(0, Undf, "GOCAdat", "Up to 32,759 bytes of GOCA-defined data", O)], Tail::None),
+    object(0xD3EEBB, &[rest(0, Undf, "GOCAdat", "Up to 32,759 bytes of GOCA-defined data", O)], Content::Goca),
     // NOP, p. 312.
     sf(0xD3EEEE, &[rest(0, Undf, "UndfData", "Up to 32,759 bytes of data with no architectural definition", O)], Tail::None),
     // IPD, p. 231.

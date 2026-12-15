@@ -4,8 +4,10 @@
 //! `Unparsed`, and damaged lengths become anomalies, never failures. Object data
 //! is decoded by a submodule per content architecture.
 
+mod goca;
 mod ioca;
 mod ptoca;
+mod stream;
 
 use std::{borrow::Cow, ops::Range};
 
@@ -336,6 +338,8 @@ impl Decoder<'_> {
                 Content::Ptoca => self.ptoca(range),
                 Content::Ioca => self.ioca(range),
                 Content::IocaDescriptor => self.ioca_descriptor(range),
+                Content::Goca => self.goca(range),
+                Content::GocaDescriptor => self.goca_descriptor(range),
             };
         }
         match s.tail {

@@ -4,7 +4,9 @@
 //! Static tables built from the AFPC references (see `docs/references.md`):
 //! MO:DCA tables 53 and 55, FOCA tables 22 and 23, Line Data appendix B,
 //! type and category codes from MO:DCA ch. 3; syntax from MO:DCA ch. 5 and 6.
+//! Object data units (PTOCA, IOCA, GOCA) are in their own modules.
 
+pub mod goca;
 pub mod ioca;
 pub mod ptoca;
 mod sf_syntax;
@@ -31,6 +33,7 @@ pub enum SpecDoc {
     LineData,
     Ptoca,
     Ioca,
+    Goca,
 }
 
 impl SpecDoc {
@@ -41,6 +44,7 @@ impl SpecDoc {
             SpecDoc::LineData => "AFP Programming Guide and Line Data Reference",
             SpecDoc::Ptoca => "PTOCA Reference",
             SpecDoc::Ioca => "IOCA Reference",
+            SpecDoc::Goca => "GOCA for AFP Reference",
         }
     }
 }
@@ -445,6 +449,66 @@ mod tests {
         check_fields("IDD", ioca::IDD, 0);
         assert_eq!(ioca::sdf_def(0xFE92).unwrap().name, "Image Data");
         assert!(ioca::sdf_def(0x99).is_none());
+    }
+
+    #[test]
+    fn goca_orders_are_sorted_and_fit_their_format() {
+        use goca::Format;
+        let orders = goca::ORDERS;
+        assert!(orders.windows(2).all(|w| w[0].code < w[1].code));
+        assert_eq!(orders.len(), 61, "GOCA table 20");
+        for o in orders {
+            let format = match o.code {
+                c if c > 0xFF => {
+                    assert_eq!(c >> 8, u16::from(goca::EXTENDED), "{}", o.acronym);
+                    Format::Extended
+                }
+                c => Format::of(c as u8),
+            };
+            let start = match format {
+                Format::Fixed1 => 1,
+                Format::Fixed2 => {
+                    // One operand byte (p. 78).
+                    assert!(o.fields.iter().all(|f| f.offset == 1), "{}", o.acronym);
+                    1
+                }
+                Format::Long => 2,
+                Format::Extended => 4,
+            };
+            check_fields(o.acronym, o.fields, start);
+            if let Some(r) = o.repeat {
+                let after = o.fields.last().map_or(start, |f| match f.len {
+                    syntax::Len::Fixed(n) => f.offset + n,
+                    syntax::Len::Rest => u16::MAX,
+                });
+                assert!(r.offset >= after, "{}", o.acronym);
+                check_fields(o.acronym, r.fields, 0);
+                let size = r.fields.last().map(|f| f.offset + 1).unwrap_or(0);
+                assert!(size <= r.size, "{}", o.acronym);
+            }
+        }
+        assert_eq!(goca::order_def(0xC1).unwrap().acronym, "GLINE");
+        assert_eq!(goca::order_def(0xFEDD).unwrap().acronym, "GRGD");
+        assert!(goca::order_def(0xC9).is_none());
+        check_fields("BSI", goca::BEGIN_SEGMENT.fields, 2);
+        let params = goca::GDD_PARAMETERS;
+        assert!(params.windows(2).all(|w| w[0].code < w[1].code));
+        for p in params {
+            check_fields(p.name, p.fields, 2);
+        }
+    }
+
+    #[test]
+    fn goca_order_formats() {
+        use goca::Format;
+        assert_eq!(Format::of(0x00), Format::Fixed1);
+        assert_eq!(Format::of(0x68), Format::Fixed2);
+        assert_eq!(Format::of(0x0A), Format::Fixed2);
+        assert_eq!(Format::of(0x71), Format::Fixed2);
+        assert_eq!(Format::of(0x60), Format::Long);
+        assert_eq!(Format::of(0x11), Format::Long);
+        assert_eq!(Format::of(0xC1), Format::Long);
+        assert_eq!(Format::of(0xFE), Format::Extended);
     }
 
     #[test]

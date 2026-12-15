@@ -12,7 +12,7 @@ Synthetic but realistic AFP files, produced by Apache FOP from `sample.fo`. They
 
 - **Resource group** (BRG): a page segment (BPS) holding an IOCA image, an IOCA image object, and an embedded TrueType font (DejaVu Sans) in an object container (BOC, 93 OCD).
 - **Document** (BDT) with 3 **page groups** (BNG), one per FO page sequence, each preceded by an IMM and TLEs.
-- **Pages**: active environment group (MCF, MPO, MPS, PGD, PTD), PTOCA text (PTX) in Helvetica, Times, Courier and DejaVu, page overlay and page segment includes (IPO, IPS), object include (IOB), TLE and NOP, and a GOCA graphic (BGR, GDD, GAD) from SVG.
+- **Pages**: active environment group (MCF, MPO, MPS, PGD, PTD), PTOCA text (PTX) in Helvetica, Times, Courier and DejaVu, page overlay and page segment includes (IPO, IPS), object include (IOB), TLE and NOP, and a GOCA graphic (BGR, GDD, GAD) from SVG: a bar chart drawn in three segments (boxes in areas, a line, a full arc).
 
 Every structured field and triplet it holds has its syntax in the registry: each record decodes with no unparsed byte and no anomaly.
 
