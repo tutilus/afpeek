@@ -8,6 +8,7 @@ Synthetic but realistic AFP files, produced by Apache FOP from `sample.fo`. They
 | `sample-rdw.afp` | Same records behind RDWs, plus 2 line data records before the document (mixed document). |
 | `sample-damaged.afp` | `sample.afp` with the damages listed below. |
 | `sample-barcode.afp` | `sample.afp` with two bar code objects added to page 4 (see below). |
+| `sample-font.afp` | `sample.afp` with a FOCA code page, font character set and coded font added to the resource group (see below). |
 
 ## What `sample.afp` covers
 
@@ -28,6 +29,16 @@ FOP draws bar codes as graphics, never as BCOCA, so `derive.py` adds two bar cod
 
 Every record decodes with no unparsed byte and no anomaly.
 
+## Fonts in `sample-font.afp`
+
+FOP references printer fonts and embeds TrueType fonts in object containers, never FOCA fonts, so `derive.py` adds three resources at the end of the resource group, each in a BRS/ERS with a Resource Object Type (X'21') triplet, built from the FOCA Reference (ch. 6):
+
+1. `T1SAMPLE`, a single-byte code page (BCP with a Local Date and Time Stamp (X'62') triplet, CPD, CPC, CPI, ECP) mapping `A` and space.
+2. `C0SAMPLE`, a raster font character set at 240 pels per inch (BFN, FND, FNC, FNP, FNO, FNI, FNM, FNG, EFN) with two 8×8-pel characters.
+3. `X0SAMPLE`, the coded font made of both (BCF, CFC, CFI, ECF).
+
+Every record decodes with no unparsed byte and no anomaly.
+
 ## Damages in `sample-damaged.afp`
 
 1. Extension flag set on the first IMM: the extension length runs past the field (`BadExtension`).
@@ -44,7 +55,7 @@ Decoding adds one anomaly: the bogus IMM extension swallows the IMM's name (`Sho
 tests/data/samples/generate.sh
 ```
 
-It runs FOP with a full JDK through the flake's locked nixpkgs, then `derive.py` for the three variants. Output is deterministic.
+It runs FOP with a full JDK through the flake's locked nixpkgs, then `derive.py` for the four variants. Output is deterministic.
 
 - `fop.xconf.in`: FOP configuration. IBM core fonts with built-in metrics, plus DejaVu Sans embedded (`@DEJAVU_TTF@` is filled in by the script).
 - `logo.png`, `badge.png`: generated test images.

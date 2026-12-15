@@ -7,6 +7,7 @@
 //! Object data units (PTOCA, IOCA, GOCA) are in their own modules.
 
 pub mod bcoca;
+mod foca;
 pub mod goca;
 pub mod ioca;
 pub mod ptoca;
@@ -20,6 +21,7 @@ use std::borrow::Cow;
 
 use crate::introducer::SfId;
 
+use foca::FOCA_SYNTAX;
 use sf_syntax::SF_SYNTAX;
 use sf_table::SF_DEFS;
 use syntax::{SfSyntax, TripletSyntax};
@@ -125,18 +127,36 @@ pub fn triplets() -> &'static [TripletDef] {
 
 /// Syntax of a structured field, if described yet.
 pub fn sf_syntax(id: SfId) -> Option<&'static SfSyntax> {
-    SF_SYNTAX
-        .binary_search_by_key(&id, |s| s.id)
-        .ok()
-        .map(|i| &SF_SYNTAX[i])
+    [SF_SYNTAX, FOCA_SYNTAX].into_iter().find_map(|table| {
+        table
+            .binary_search_by_key(&id, |s| s.id)
+            .ok()
+            .map(|i| &table[i])
+    })
 }
 
-/// Syntax of the current definition of a triplet, if described yet.
+/// Syntax of the first form of a triplet, if described yet; see [`triplet_form`].
 pub fn triplet_syntax(id: u8) -> Option<&'static TripletSyntax> {
-    TRIPLET_SYNTAX
-        .binary_search_by_key(&id, |s| s.id)
-        .ok()
-        .map(|i| &TRIPLET_SYNTAX[i])
+    let i = TRIPLET_SYNTAX.partition_point(|s| s.id < id);
+    TRIPLET_SYNTAX.get(i).filter(|s| s.id == id)
+}
+
+/// Definition and syntax of a triplet, from its ID and its byte 2 when the ID has
+/// several forms (FOCA X'63' Type 1 and Type 2).
+pub fn triplet_form(
+    id: u8,
+    byte2: Option<u8>,
+) -> (Option<&'static TripletDef>, Option<&'static TripletSyntax>) {
+    let start = TRIPLET_SYNTAX.partition_point(|s| s.id < id);
+    let end = TRIPLET_SYNTAX.partition_point(|s| s.id <= id);
+    let syntax = TRIPLET_SYNTAX[start..end]
+        .iter()
+        .find(|s| s.qualifier.is_none() || s.qualifier == byte2);
+    let def = match syntax {
+        Some(s) => triplet_variants(id).get(usize::from(s.variant)),
+        None => triplet(id),
+    };
+    (def, syntax)
 }
 
 /// Function from the ID's type code (MO:DCA ch. 3, table 7).
@@ -406,23 +426,59 @@ mod tests {
 
     #[test]
     fn sf_syntax_is_sorted_and_registered() {
-        assert!(SF_SYNTAX.windows(2).all(|w| w[0].id < w[1].id));
-        for s in SF_SYNTAX {
+        for table in [SF_SYNTAX, FOCA_SYNTAX] {
+            assert!(table.windows(2).all(|w| w[0].id < w[1].id));
+        }
+        assert!(
+            FOCA_SYNTAX
+                .iter()
+                .all(|f| SF_SYNTAX.iter().all(|s| s.id != f.id))
+        );
+        assert_eq!(FOCA_SYNTAX.len(), 19, "FOCA ch. 6, without NOP");
+        for s in SF_SYNTAX.iter().chain(FOCA_SYNTAX) {
             let def = sf(s.id).unwrap_or_else(|| panic!("{} not registered", s.id));
             check_fields(def.acronym, s.fields, 0);
-            if let syntax::Tail::Groups(g) = s.tail {
-                check_fields(def.acronym, g.fields, 0);
+            match s.tail {
+                syntax::Tail::Groups(g) => check_fields(def.acronym, g.fields, 0),
+                syntax::Tail::Controlled(c) => {
+                    for (_, g) in c.formats {
+                        check_fields(def.acronym, g.fields, 0);
+                    }
+                    assert!(c.format(c.default).is_some(), "{}", def.acronym);
+                    assert!(sf(c.control).is_some());
+                }
+                _ => {}
             }
         }
     }
 
     #[test]
     fn triplet_syntax_is_sorted_and_registered() {
-        assert!(TRIPLET_SYNTAX.windows(2).all(|w| w[0].id < w[1].id));
+        // Sorted by ID, then qualifier; several forms only with qualifiers.
+        assert!(TRIPLET_SYNTAX.windows(2).all(|w| {
+            (w[0].id, w[0].qualifier) < (w[1].id, w[1].qualifier)
+                && (w[0].id < w[1].id || w[0].qualifier.is_some())
+        }));
         for s in TRIPLET_SYNTAX {
-            let def = triplet(s.id).unwrap_or_else(|| panic!("X'{:02X}' not registered", s.id));
+            let def = triplet_variants(s.id)
+                .get(usize::from(s.variant))
+                .unwrap_or_else(|| panic!("X'{:02X}' not registered", s.id));
             check_fields(def.name, s.fields, 2);
         }
+    }
+
+    #[test]
+    fn triplet_forms() {
+        let name = |id, byte2| triplet_form(id, byte2).0.map(|d| d.name);
+        assert_eq!(name(0x63, Some(0x01)), Some("CRC Resource Management"));
+        assert_eq!(name(0x63, Some(0x02)), Some("Font Resource Management"));
+        // An unknown form keeps the first definition, without syntax.
+        assert_eq!(name(0x63, Some(0x07)), Some("CRC Resource Management"));
+        assert!(triplet_form(0x63, Some(0x07)).1.is_none());
+        assert_eq!(
+            triplet_form(0x02, None).1.unwrap().fields[0].name,
+            "FQNType"
+        );
     }
 
     #[test]

@@ -168,7 +168,7 @@ impl Decoder<'_> {
 
     /// Repetitions of `r` in a unit at `base`, from `from` to `end`; those that
     /// begin before `from` are in a previous record.
-    fn repeat(
+    pub(super) fn repeat(
         &mut self,
         r: &'static Repeat,
         base: u64,

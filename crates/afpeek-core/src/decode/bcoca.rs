@@ -7,16 +7,13 @@ use std::ops::Range;
 
 use super::{Part, PartDef, Role};
 use crate::anomaly::{Anomaly, AnomalyKind};
-use crate::introducer::{SfId, SfLayout};
+use crate::introducer::SfId;
 use crate::registry::bcoca::{BSA, BSD, DATA, SpecialFunctions, special_functions};
 use crate::registry::syntax::{Len, SequenceDef};
-use crate::registry::{SfCategory, SfType};
 
 const BDD: SfId = SfId([0xD3, 0xA6, 0xEB]);
-/// Object Environment Group: it holds the BDD, between BBC and the BDAs.
-const OEG: SfCategory = SfCategory(0xC7);
 /// Bytes of the BSD that give the bar code type and modifier (p. 31).
-const TYPE: usize = 12;
+const TYPE: u16 = 12;
 
 impl super::Decoder<'_> {
     /// BDD data: the BSD, then triplets (p. 176).
@@ -140,18 +137,7 @@ impl super::Decoder<'_> {
     /// Type and modifier from the BDD of the current BDA's object: the nearest
     /// before it, within the object.
     fn bar_code_type(&self) -> Option<(u8, u8)> {
-        for rec in self.records[..self.current].iter().rev() {
-            if rec.id == BDD {
-                let data = SfLayout::compute(self.file, rec).0.data;
-                let at = data.start as usize + TYPE;
-                return (data.end as usize >= at + 2).then(|| (self.file[at], self.file[at + 1]));
-            }
-            // The Begin of the object, or of anything else: no BDD.
-            if SfType::of(rec.id) == SfType::Begin && SfCategory::of(rec.id) != OEG {
-                return None;
-            }
-        }
-        None
+        Some((self.control(BDD, TYPE)?, self.control(BDD, TYPE + 1)?))
     }
 }
 

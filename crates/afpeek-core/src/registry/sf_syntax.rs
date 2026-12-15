@@ -41,6 +41,7 @@ static TRIPLET_GROUPS: GroupDef = GroupDef {
         M,
     )],
     triplets: true,
+    repeat: None,
 };
 
 /// MPS: groups as long as its RGLength field.
@@ -51,6 +52,7 @@ static MPS_GROUPS: GroupDef = GroupDef {
         field(4, 8, Char, "PsegName", "Name of page segment", M),
     ],
     triplets: false,
+    repeat: None,
 };
 
 static IOB_X_ROTATION: &[(u32, &str)] = &[

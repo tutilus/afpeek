@@ -1337,4 +1337,24 @@ mod tests {
         );
         assert!(screen.contains("│BCOCA Reference, p. 131"));
     }
+
+    #[test]
+    fn font_resources_show_their_groups() {
+        let file = sample_named("sample-font.afp");
+        let mut app = app(file.bytes());
+        let cpi = registry::sf_by_acronym("CPI").unwrap().id;
+        let cpi = (0..app.index.records.len())
+            .find(|&i| app.index.records[i].id == cpi)
+            .unwrap();
+        app.selected = app.rows.row_of_record(cpi);
+        app.sync_detail();
+        app.focus = Focus::Parts;
+        while detail(&app).selected_part().unwrap().label != "CodePoint" {
+            app.handle_key(KeyCode::Down);
+        }
+        let screen = screen_sized(&mut app, 160, 50);
+        assert!(screen.contains("│Repeating group 1"), "{screen}");
+        assert!(screen.contains("│  CodePoint  193"), "{screen}");
+        assert!(screen.contains("│FOCA Reference, p. 140"), "{screen}");
+    }
 }

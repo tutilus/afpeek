@@ -188,7 +188,27 @@ static DATA_OBJECT_FONT_FLAGS: &[BitDef] = &[
 ];
 
 const fn triplet(id: u8, fields: &'static [super::syntax::FieldDef]) -> TripletSyntax {
-    TripletSyntax { id, fields }
+    TripletSyntax {
+        id,
+        qualifier: None,
+        variant: 0,
+        fields,
+    }
+}
+
+/// A form selected by byte 2, defined by `triplet_variants(id)[variant]`.
+const fn form(
+    id: u8,
+    qualifier: u8,
+    variant: u8,
+    fields: &'static [super::syntax::FieldDef],
+) -> TripletSyntax {
+    TripletSyntax {
+        id,
+        qualifier: Some(qualifier),
+        variant,
+        fields,
+    }
 }
 
 #[rustfmt::skip]
@@ -326,6 +346,68 @@ pub(super) static TRIPLET_SYNTAX: &[TripletSyntax] = &[
     // p. 421.
     triplet(0x5D, &[
         field(2, 2, Ubin, "Hscale", "Specifies the horizontal scale factor in 1440ths of an inch (20ths of a point)", M),
+    ]),
+    // p. 424.
+    triplet(0x62, &[
+        field(2, 1, Code(&[(0x00, "Creation"), (0x01, "Retired value"), (0x03, "Revision")]), "StampType", "Specifies the date and time stamp type", M),
+        field(3, 1, Code(&[(0x40, "19xx")]), "THunYear", "Hundreds position and implied thousands position of year; X'F0'–X'F9': 20xx–29xx", M),
+        field(4, 2, Code(&[]), "TenYear", "Tens and units position of year", M),
+        field(6, 3, Code(&[]), "Day", "Day of year", M),
+        field(9, 2, Code(&[]), "Hour", "Hour of day", M),
+        field(11, 2, Code(&[]), "Minute", "Minute of hour", M),
+        field(13, 2, Code(&[]), "Second", "Second of minute", M),
+        field(15, 2, Code(&[]), "HundSec", "Hundredth of second", M),
+    ]),
+    // FOCA p. 180.
+    form(0x63, 0x01, 0, &[
+        field(2, 1, Code(&[(0x01, "CRC Resource Management")]), "FmtQual", "Format Qualifier", M),
+        field(3, 2, Ubin, "RMValue", "Retired Resource Management value", M),
+        field(5, 1, Bits(&[
+            flag(0, "Private", &[(0, "Contains no privately owned information"), (1, "Contains privately owned information")]),
+        ]), "ResClassFlg", "Resource Class Flags", M),
+    ]),
+    // FOCA p. 181.
+    form(0x63, 0x02, 1, &[
+        field(2, 1, Code(&[(0x02, "Font Resource Management")]), "FmtQual", "Format Qualifier", M),
+        field(3, 4, Ubin, "RMValue", "Engineering Change (EC) information", M),
+        field(7, 1, Code(&[]), "Year", "Thousands and hundreds position of the year; X'F0'–X'F9': 20xx–29xx", M),
+        field(8, 2, Code(&[]), "Year", "Tens and units position of the year", M),
+        field(10, 3, Code(&[]), "Day", "Day of the year", M),
+        field(13, 2, Code(&[]), "Hour", "Hour of the day", M),
+        field(15, 2, Code(&[]), "Minute", "Minute of the hour", M),
+        field(17, 2, Code(&[]), "Second", "Second of the minute", M),
+        field(19, 2, Code(&[]), "DecSec", "Hundredths of the second", M),
+    ]),
+    // FOCA p. 183.
+    triplet(0x64, &[
+        field(2, 1, Code(&[
+            (0x00, "Reserved"),
+            (0x01, "MVS"),
+            (0x02, "VM"),
+            (0x03, "PC"),
+            (0x04, "VSE"),
+        ]), "FmtQual", "System of origin", M),
+        field(3, 8, Char, "HostID", "Host/System Identifier", M),
+        field(11, 6, Char, "MediaID", "Media Identifier", M),
+        field(17, 44, Char, "DataSID", "Data Set Identifier", M),
+    ]),
+    // p. 426.
+    triplet(0x65, &[
+        rest(2, Char, "Comment", "Text of the comment", M),
+    ]),
+    // FOCA p. 185.
+    triplet(0x6D, &[
+        field(2, 2, Code(&[]), "GCSGID", "Graphic Character Set GID", M),
+    ]),
+    // FOCA p. 186.
+    triplet(0x79, &[
+        field(2, 1, Code(&[(0x00, "Fixed metrics, 10 inches")]), "UnitBase", "Metric technology unit base", M),
+        field(3, 2, Ubin, "XUPUB", "Units per unit base in the X direction", M),
+        field(5, 2, Ubin, "YUPUB", "Units per unit base in the Y direction", M),
+        field(7, 2, Sbin, "H-uniform increment", "Uniform character increment value for horizontal writing", M),
+        field(9, 2, Sbin, "V-uniform increment", "Uniform character increment value for vertical writing", M),
+        field(11, 2, Sbin, "H-baseline adjustment", "Baseline offset adjustment value for horizontal writing", M),
+        field(13, 2, Sbin, "V-baseline adjustment", "Baseline offset adjustment value for vertical writing", M),
     ]),
     // p. 464.
     triplet(0x8B, &[

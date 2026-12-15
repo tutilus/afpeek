@@ -95,6 +95,8 @@ pub enum Tail {
     None,
     Triplets,
     Groups(&'static GroupDef),
+    /// Groups whose format is set by an earlier structured field of the resource.
+    Controlled(&'static Controlled),
 }
 
 /// Repeating group (MO:DCA ch. 3, p. 28).
@@ -104,6 +106,8 @@ pub struct GroupDef {
     pub fields: &'static [FieldDef],
     /// Triplets follow the group's fields, up to the group's end.
     pub triplets: bool,
+    /// Fields repeated after `fields` up to the group's end.
+    pub repeat: Option<&'static Repeat>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +116,37 @@ pub enum GroupLength {
     Leading(u8),
     /// Every group has the length given by the fixed field at this offset.
     Field(u16),
+    Fixed(u16),
+    /// A count byte at this offset, then `unit` bytes per count: the group is
+    /// `at + 1 + unit × count` bytes.
+    Counted {
+        at: u16,
+        unit: u16,
+    },
+    /// The value of the control field of a [`Controlled`] tail.
+    Control,
+}
+
+/// Repeating groups set by a byte of an earlier structured field of the same
+/// resource, such as the FOCA CFI group length in the CFC (FOCA ch. 6).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Controlled {
+    pub control: SfId,
+    pub offset: u16,
+    /// Value assumed when the control field is not found: the one the reference
+    /// requires or gives as default.
+    pub default: u8,
+    /// Group format for a control value; `None` matches any value.
+    pub formats: &'static [(Option<u8>, &'static GroupDef)],
+}
+
+impl Controlled {
+    pub fn format(&self, value: u8) -> Option<&'static GroupDef> {
+        self.formats
+            .iter()
+            .find(|(v, _)| v.is_none_or(|v| v == value))
+            .map(|&(_, g)| g)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -174,6 +209,10 @@ pub struct Repeat {
 #[derive(Debug, PartialEq, Eq)]
 pub struct TripletSyntax {
     pub id: u8,
+    /// Byte 2 that selects this form, when the ID has several (FOCA X'63').
+    pub qualifier: Option<u8>,
+    /// Index of its definition in `triplet_variants(id)`.
+    pub variant: u8,
     pub fields: &'static [FieldDef],
 }
 

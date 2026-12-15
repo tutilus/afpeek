@@ -15,9 +15,9 @@ use std::{borrow::Cow, ops::Range};
 use crate::anomaly::{Anomaly, AnomalyKind};
 use crate::ebcdic::{self, CodePage};
 use crate::index::Record;
-use crate::introducer::SfLayout;
+use crate::introducer::{SfId, SfLayout};
 use crate::registry::{
-    self, SfDef, TripletDef,
+    self, SfDef, SfType, TripletDef,
     syntax::{
         self, BitDef, Content, FieldDef, FieldType, GroupDef, GroupLength, Len, SequenceDef,
         TRIPLET_HEADER, Tail,
@@ -350,7 +350,6 @@ impl Decoder<'_> {
             Tail::Groups(group) => {
                 let fixed = &out[first..];
                 let length = match group.length {
-                    GroupLength::Leading(_) => None,
                     GroupLength::Field(offset) => Some(
                         fixed
                             .iter()
@@ -360,8 +359,17 @@ impl Decoder<'_> {
                                 _ => 0,
                             }),
                     ),
+                    _ => None,
                 };
                 self.groups(group, length, pos, data.end, out);
+            }
+            Tail::Controlled(c) => {
+                let value = self.control(c.control, c.offset).unwrap_or(c.default);
+                match c.format(value) {
+                    Some(group) => self.groups(group, Some(u64::from(value)), pos, data.end, out),
+                    None if pos < data.end => out.push(Part::unparsed(pos..data.end)),
+                    None => {}
+                }
             }
             Tail::None if pos < data.end => out.push(Part::unparsed(pos..data.end)),
             Tail::None => {}
@@ -520,7 +528,8 @@ impl Decoder<'_> {
 
     fn triplet(&mut self, range: Range<u64>) -> Part {
         let id = self.file[range.start as usize + 1];
-        let def = registry::triplet(id);
+        let byte2 = self.file[range.start as usize + 2];
+        let (def, syntax) = registry::triplet_form(id, Some(byte2));
         let label = match def {
             Some(d) => format!("X'{id:02X}' {}", d.name),
             None => format!("Triplet X'{id:02X}'"),
@@ -540,13 +549,29 @@ impl Decoder<'_> {
         if let Some(Value::Code { meaning, .. }) = children.get_mut(1).map(|p| &mut p.value) {
             *meaning = def.map(|d| d.name);
         }
-        if let Some(s) = registry::triplet_syntax(id) {
+        if let Some(s) = syntax {
             pos = self.fields(s.fields, range.start, pos, range.end, children);
         }
         if pos < range.end {
             children.push(Part::unparsed(pos..range.end));
         }
         part
+    }
+
+    /// Byte `offset` of the data of the nearest record `sf` before the current one,
+    /// within the same object or resource: the search stops at a Begin.
+    fn control(&self, sf: SfId, offset: u16) -> Option<u8> {
+        for rec in self.records[..self.current].iter().rev() {
+            if rec.id == sf {
+                let data = SfLayout::compute(self.file, rec).0.data;
+                let at = data.start + u64::from(offset);
+                return (at < data.end).then(|| self.file[at as usize]);
+            }
+            if SfType::of(rec.id) == SfType::Begin {
+                return None;
+            }
+        }
+        None
     }
 
     /// Repeating groups filling `from..end` (MO:DCA ch. 3, p. 28).
@@ -571,7 +596,14 @@ impl Decoder<'_> {
                         .fold(0u64, |n, &b| n << 8 | u64::from(b));
                     (len, size)
                 }
-                (GroupLength::Field(_), len) => (len.unwrap_or(0), 1),
+                (GroupLength::Field(_) | GroupLength::Control, len) => (len.unwrap_or(0), 1),
+                (GroupLength::Fixed(n), _) => (u64::from(n), 1),
+                (GroupLength::Counted { at, unit }, _) => {
+                    let at = u64::from(at);
+                    let count = (pos + at < end).then(|| self.file[(pos + at) as usize]);
+                    let len = count.map_or(at + 1, |n| at + 1 + u64::from(unit) * u64::from(n));
+                    (len, at + 1)
+                }
             };
             let stop = pos + len;
             if len < min || stop > end {
@@ -582,7 +614,10 @@ impl Decoder<'_> {
                 return;
             }
             let mut part = Part::new(pos..stop, Role::Group, format!("Repeating group {n}"));
-            let after = self.fields(group.fields, pos, pos, stop, &mut part.children);
+            let mut after = self.fields(group.fields, pos, pos, stop, &mut part.children);
+            if let Some(r) = group.repeat {
+                after = self.repeat(r, pos, after, stop, &mut part.children);
+            }
             if group.triplets {
                 self.triplets(after, stop, &mut part.children);
             } else if after < stop {
@@ -942,5 +977,134 @@ mod tests {
             Some("Object data is carried in OCD structured fields")
         );
         assert_eq!(d.parts[4].children[4].value, Value::Text("http://a".into()));
+    }
+
+    const BCP: [u8; 3] = [0xD3, 0xA8, 0x87];
+    const CPC: [u8; 3] = [0xD3, 0xA7, 0x87];
+    const CPI: [u8; 3] = [0xD3, 0x8C, 0x87];
+    const BFN: [u8; 3] = [0xD3, 0xA8, 0x89];
+    const FNC: [u8; 3] = [0xD3, 0xA7, 0x89];
+    const FNI: [u8; 3] = [0xD3, 0x8C, 0x89];
+
+    /// A CPC with CPI groups of format `cpirglen`.
+    fn cpc(cpirglen: u8) -> Vec<u8> {
+        let mut d = ebcdic("SP010000").to_vec();
+        d.extend_from_slice(&[0x00, cpirglen, 0x40, 0x40, 0x00]);
+        SfBuilder::new(CPC).data(&d).build()
+    }
+
+    /// Decodes the last record of `file` with its neighbours.
+    fn decode_last_in(file: &[u8]) -> Decoded {
+        let index = Index::build(file);
+        let last = index.records.len() - 1;
+        let d = decode_in(file, &index.records, last, CodePage::Cp500);
+        let leaves = d.leaves();
+        assert!(
+            leaves
+                .windows(2)
+                .all(|w| w[0].range.end == w[1].range.start)
+        );
+        assert_eq!(leaves.last().unwrap().range.end, index.records[last].end());
+        d
+    }
+
+    fn group_values(d: &Decoded) -> Vec<Vec<String>> {
+        d.parts
+            .iter()
+            .filter(|p| p.role == Role::Group)
+            .map(|g| {
+                g.children
+                    .iter()
+                    .map(|c| format!("{}={}", c.label, c.value_text()))
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn groups_follow_their_control_field() {
+        // Double-byte code points: CPC byte 9 is X'0B'.
+        let mut cpi = ebcdic("LA020000").to_vec();
+        cpi.extend_from_slice(&[0x00, 0x42, 0xC1]);
+        let mut file = SfBuilder::new(BCP).data(&ebcdic("T1SAMPLE")).build();
+        file.extend(cpc(0x0B));
+        file.extend(SfBuilder::new(CPI).data(&cpi).build());
+        let d = decode_last_in(&file);
+        assert!(d.anomalies.is_empty(), "{:?}", d.anomalies);
+        assert_eq!(
+            group_values(&d),
+            [["GCGID=\"LA020000\"", "PrtFlags=X'00'", "CodePoint=17089"]]
+        );
+        // Without a CPC, the default single-byte format: 10 bytes.
+        let file = SfBuilder::new(CPI).data(&cpi[..10]).build();
+        let d = decode_last_in(&file);
+        assert!(d.anomalies.is_empty(), "{:?}", d.anomalies);
+        assert_eq!(group_values(&d)[0][2], "CodePoint=66");
+    }
+
+    #[test]
+    fn counted_groups_with_unicode_values() {
+        // X'FE': single-byte code point, a count, then 4-byte Unicode values.
+        let mut cpi = ebcdic("LA020000").to_vec();
+        cpi.extend_from_slice(&[0x00, 0xC1, 2, 0, 0, 0, 0x41, 0, 0, 0x03, 0x01]);
+        cpi.extend(ebcdic("SP010000"));
+        cpi.extend_from_slice(&[0x00, 0x40, 0]);
+        let mut file = cpc(0xFE);
+        file.extend(SfBuilder::new(CPI).data(&cpi).build());
+        let d = decode_last_in(&file);
+        assert!(d.anomalies.is_empty(), "{:?}", d.anomalies);
+        let groups: Vec<_> = d.parts.iter().filter(|p| p.role == Role::Group).collect();
+        assert_eq!(groups.len(), 2);
+        let first: Vec<_> = groups[0]
+            .children
+            .iter()
+            .map(|c| c.label.to_string())
+            .collect();
+        assert_eq!(
+            first,
+            [
+                "GCGID",
+                "PrtFlags",
+                "CodePoint",
+                "Count",
+                "Unicode scalar value 1",
+                "Unicode scalar value 2"
+            ]
+        );
+        assert_eq!(
+            groups[0].children[5].children[0].value,
+            Value::Unsigned(0x301)
+        );
+        assert_eq!(groups[1].children.len(), 4);
+    }
+
+    #[test]
+    fn short_groups_omit_optional_fields() {
+        // An outline font: FNI groups of 10 bytes (FNC byte 15).
+        let mut fnc = vec![0x01, 0x1F, 0x00, 0x00, 0x02, 0x02, 0x03, 0xE8, 0x03, 0xE8];
+        fnc.extend_from_slice(&[0, 0, 0, 0, 0x1A, 0x0A, 0x00, 0, 0, 0, 0x16, 0x00]);
+        let mut fni = ebcdic("LA020000").to_vec();
+        fni.extend_from_slice(&[0x02, 0x9A]);
+        let mut file = SfBuilder::new(BFN).data(&ebcdic("CZSAMPLE")).build();
+        file.extend(SfBuilder::new(FNC).data(&fnc).build());
+        file.extend(SfBuilder::new(FNI).data(&fni).build());
+        let d = decode_last_in(&file);
+        assert!(d.anomalies.is_empty(), "{:?}", d.anomalies);
+        assert_eq!(group_values(&d), [["GCGID=\"LA020000\"", "CharInc=666"]]);
+    }
+
+    #[test]
+    fn triplet_form_follows_its_qualifier() {
+        // BCP with a Font Resource Management triplet (X'63' Type 2).
+        let mut data = ebcdic("T1SAMPLE").to_vec();
+        data.extend_from_slice(&[21, 0x63, 0x02, 0, 0, 0, 1]);
+        data.extend_from_slice(&[0xF2, 0xF6, 0xF3, 0xF4, 0xF9, 0xF1, 0xF2, 0xF3, 0xF0]);
+        data.extend_from_slice(&[0xF0, 0xF0, 0xF0, 0xF0, 0xF0]);
+        let d = decode_last_in(&SfBuilder::new(BCP).data(&data).build());
+        assert!(d.anomalies.is_empty(), "{:?}", d.anomalies);
+        let t = d.parts.last().unwrap();
+        assert_eq!(t.label, "X'63' Font Resource Management");
+        assert_eq!(t.children[3].label, "RMValue");
+        assert_eq!(t.children[3].value, Value::Unsigned(1));
     }
 }

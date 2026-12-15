@@ -98,13 +98,20 @@ Syntax, for the fields described so far, mirrors the references' syntax tables (
 
 ```rust
 pub fn sf_syntax(id: SfId) -> Option<&'static SfSyntax>;
-pub fn triplet_syntax(id: u8) -> Option<&'static TripletSyntax>;   // current definition
+pub fn triplet_syntax(id: u8) -> Option<&'static TripletSyntax>;   // first form
+pub fn triplet_form(id: u8, byte2: Option<u8>)                      // definition and syntax
+    -> (Option<&'static TripletDef>, Option<&'static TripletSyntax>);
 
 pub struct SfSyntax { pub id: SfId, pub fields: &'static [FieldDef], pub tail: Tail }
-pub enum Tail { None, Triplets, Groups(&'static GroupDef) }       // after the fixed fields
-pub struct GroupDef { pub length: GroupLength, pub fields: &'static [FieldDef], pub triplets: bool }
-pub enum GroupLength { Leading(u8), Field(u16) }   // RGLength first, or a fixed field
-pub struct TripletSyntax { pub id: u8, pub fields: &'static [FieldDef] }   // after Tlength, Tid
+pub enum Tail { None, Triplets, Groups(&'static GroupDef), Controlled(&'static Controlled) }
+pub struct GroupDef { pub length: GroupLength, pub fields: &'static [FieldDef], pub triplets: bool,
+                      pub repeat: Option<&'static Repeat> }
+pub enum GroupLength { Leading(u8), Field(u16), Fixed(u16), Counted { at: u16, unit: u16 }, Control }
+/// Groups set by byte `offset` of an earlier SF `control` of the resource (FOCA).
+pub struct Controlled { pub control: SfId, pub offset: u16, pub default: u8,
+                        pub formats: &'static [(Option<u8>, &'static GroupDef)] }
+pub struct TripletSyntax { pub id: u8, pub qualifier: Option<u8>, pub variant: u8,
+                           pub fields: &'static [FieldDef] }   // after Tlength, Tid
 pub struct FieldDef {
     pub offset: u16, pub len: Len, pub name: &'static str,   // Len: Fixed(n) or Rest ("n")
     pub ty: FieldType, pub meaning: &'static str, pub mandatory: bool,
@@ -143,6 +150,8 @@ PTOCA (`registry::ptoca`, table 4 p. 25 and ch. 4): all 31 sequences are describ
 IOCA (`registry::ioca`, table 3 p. 22, ch. 5, appendix D for the IDD): the 27 self-defining fields, long format (code, 1-byte length) or extended (`X'FE'` code, 2-byte length, p. 21), offsets as printed from the code; plus the IDD's fixed parameters. Variable lists (band bit counts, color names, tile entries) are kept as one UNDF field.
 
 GOCA (`registry::goca`, table 20 p. 200, ch. 7): the 61 drawing orders, with End Segment (X'71') and Set Pick Identifier (X'43'), which some printers accept as No-Ops (p. 81), and the obsolete Set Marker Precision (appendix C). `Format::of(code)` gives the order format (p. 77): fixed 1-byte (X'00'), fixed 2-byte (bit 0 of the code off, bit 4 on, and X'71' per p. 81), long (code, 1-byte length) or extended (X'FE', qualifier, 2-byte length); an extended order's `code` is X'FE' then its qualifier. Offsets are as printed, from the code. Lists of points, offsets and dashes are a `Repeat`, numbered as in the references (XPOS0 or XPOS1 first); the gradients' color data, whose layout depends on the color space, stays one UNDF field. Also the Begin Segment command (BSI, p. 75) and the GDD's parameters: Set Current Defaults (p. 66, items kept as one UNDF field), Window Specification (p. 182) and the retired Drawing Order Subset (p. 197).
+
+FOCA (`registry::foca`, FOCA ch. 6): the 19 font structured fields of code pages (BCP, CPD, CPC, CPI, ECP), font character sets (BFN, FND, FNC, FNP, FNO, FNI, FNM, FNG, EFN) and coded fonts (BCF, CFC, CFI, ECF), in a table of their own searched after the MO:DCA one. The repeating groups of CFI, CPI, FNI, FNM, FNO and FNP are `Controlled`: their length, or for CPI their format (single- or double-byte code points, with Unicode values for X'FE' and X'FF', p. 135), is a byte of the CFC, CPC or FNC before them; without it, the only or default value the reference gives. FNG pattern data (raster patterns, or outline font objects that may cross into the next FNG) and the FNN's name map stay one UNDF field. The FOCA triplets X'63' (Type 1 and Type 2, selected by byte 2: a `TripletSyntax` with a qualifier and the index of its definition among the ID's variants), X'64', X'6D' and X'79' are described, with X'62' and X'65' from MO:DCA.
 
 BCOCA (`registry::bcoca`, ch. 4): the Bar Code Symbol Descriptor (BSD, table 8 p. 31) and the Bar Code Symbol Data (BSA, table 20 p. 94) as `SequenceDef`s, then the symbol's data. The special-function parameters of the 2D bar codes (p. 99: Aztec Code, Data Matrix, Han Xin Code, Intelligent Mail Package Barcode, MaxiCode, PDF417, QR Code, QR Code with Image) are `SpecialFunctions`, found by bar code type and modifier (`special_functions`): fixed fields from offset 5, then `Counted` fields, each a length then as many bytes (Aztec append ID, Macro PDF417 control block, USPS banner, QR Code with Image's image information blocks, kept as one field). BBC and EBC, and the Color Specification triplet (X'4E', MO:DCA p. 406) that a BDD may carry, are in the MO:DCA tables.
 
@@ -251,7 +260,7 @@ impl Decoded { pub fn flatten(&self); pub fn leaves(&self); }
 - `Unparsed` covers what the registry cannot describe yet: decoding may be partial but never blocks.
 - Fixed fields are laid out from the syntax table. A missing trailing optional field is normal (MO:DCA ch. 3, p. 30); a missing mandatory one, or one cut short, yields `ShortField`.
 - Triplets are read by a generic loop: 1 length byte (inclusive), 1 ID byte, then data (MO:DCA ch. 6, p. 360). A length below 3 or past the area yields `BadTriplet`, and the rest of the area becomes `Unparsed`. An unknown triplet keeps its Tlength and Tid.
-- Repeating groups (MO:DCA ch. 3, p. 28) are cut by their RGLength or by a fixed field; a bad length yields `BadGroup`.
+- Repeating groups (MO:DCA ch. 3, p. 28) are cut by their RGLength, a fixed field, a fixed size, a count, or a control field read by `Decoder::control` from the nearest earlier record with that ID, the search stopping at a Begin (FOCA); a bad length yields `BadGroup`. A triplet with several forms is decoded by the form its byte 2 selects.
 - The prefix splits into RDW (z/OS record length, not an AFPC definition) and the `0x5A` carriage control. A line data record is its RDW and its text.
 - Layout anomalies (`SfLayout`) are included in `Decoded::anomalies`.
 - PTOCA (`decode::ptoca`): the data is a stream of control sequences and runs of code points. `2B D3` starts an unchained sequence; an odd function type chains the next one, which starts at its length (p. 36). Each sequence is a `Sequence` part holding its introducer fields and parameters (`PartDef::Sequence`); code points form `Text` parts. A bad length yields `BadSequence` and leaves the rest `Unparsed`; an unknown function type yields `UnknownSequence`; missing mandatory parameters `ShortField`; extra parameters are `Unparsed` (p. 39). Code points are read with the default code page: the active font's encoding (SCFL → MCF → code page) is not resolved yet.
@@ -318,7 +327,7 @@ text_column = "ebcdic"  # ebcdic, ascii: hex view text column at startup
 ## Planned, not built yet
 
 - **Segmented fields** (flag bit 2, MO:DCA ch. 3 p. 24): one parameter spread over consecutive structured fields. The index flags them; reassembly comes with the OCA decoders that need it.
-- **OCA decoders** (FOCA, after PTOCA, IOCA, GOCA and BCOCA): submodules of `decode`, selected by `SfSyntax::content`. They also produce `Part`s, so they show up as boxes with no extra UI code. The descriptors (PTD, IDD, GDD) carry OCA data too.
+- **More OCA decoders** (after PTOCA, IOCA, GOCA and BCOCA; FOCA fonts are structured fields): submodules of `decode`, selected by `SfSyntax::content`. They also produce `Part`s, so they show up as boxes with no extra UI code. The descriptors (PTD, IDD, GDD) carry OCA data too.
 - **Text encoding from fonts**: PTOCA code points follow the active coded font (SCFL local ID, mapped by the MCF to a code page, possibly double-byte or Unicode). Resolving it needs the page's environment, so it waits until the decoder can see beyond the record.
 - **Editing**: the mmap is never modified. Changes will be a list of replacements overlaid on the file, and a writer will recompute lengths.
 - **Extraction**: writing a `Node`'s byte ranges (a page, a resource) through the same writer.
@@ -327,7 +336,7 @@ text_column = "ebcdic"  # ebcdic, ascii: hex view text column at startup
 ## Tests
 
 - **Synthetic fields**: a test-only structured field builder (`testutil`) produces precise cases (extension, padding, triplets, Begin without End, stray bytes).
-- **Samples**: `tests/data/samples/` holds realistic files generated by Apache FOP (resources, page groups, text, images, graphics, embedded font), an RDW variant, a damaged variant and a variant with bar codes (which FOP does not produce as BCOCA), checked by `crates/afpeek-core/tests/samples.rs`. See its README.
+- **Samples**: `tests/data/samples/` holds realistic files generated by Apache FOP (resources, page groups, text, images, graphics, embedded font), an RDW variant, a damaged variant, and variants with bar codes and with FOCA fonts (which FOP does not produce), checked by `crates/afpeek-core/tests/samples.rs`. See its README.
 - **Real files**: placed in `tests/data/private/`, which is not tracked since they may contain customer data. Tests using them are skipped when the folder is empty.
 
 ## Build order
@@ -339,17 +348,17 @@ text_column = "ebcdic"  # ebcdic, ascii: hex view text column at startup
 5. ~~**Decoding**: `decode` and generic triplets, the full syntax of every field of `sample.afp`. In the TUI, the hex view with labeled boxes under the bytes, the synchronized decoded view and the info sheet.~~ Done.
 6. ~~**Search**: `Searcher` and its input in the TUI.~~ Done.
 7. ~~**Configuration**: `SearchOptions` in the core; `config.toml` read by the TUI with defaults on error; first settings: search case, default code page, initial text column, maximum matches; matching command-line options.~~ Done.
-8. **OCA decoders**, in sub-steps: `SfSyntax::content`, `Part`s for control sequences, orders and segments; reassembly of segmented fields where a decoder needs it.
+8. ~~**OCA decoders**, in sub-steps: `SfSyntax::content`, `Part`s for control sequences, orders and segments; reassembly of segmented fields where a decoder needs it.~~ Done.
    1. ~~**PTOCA**: the 31 control sequences and code points of PTX.~~ Done.
    2. ~~**IOCA**: image segments and self-defining fields of IPD (and IDD), across IPDs.~~ Done.
    3. ~~**GOCA**: drawing orders of GAD (and GDD), across GADs and appended segments.~~ Done.
    4. ~~**BCOCA**: bar code data of BDA (and BDD), with the special functions of 2D bar codes; `sample-barcode.afp`.~~ Done.
-   5. **FOCA**: font objects (FNC, FNO, FNI, CPC…).
+   5. ~~**FOCA**: font objects (FNC, FNO, FNI, CPC…), with repeating groups set by their control fields and the FOCA triplets; `sample-font.afp`.~~ Done.
 9. **Search, second round** (TUI on top of the core):
    1. **By record type from the list**: a key on the selected record searches its type (`sf:` with its ID, as vim's `*`), so finding every NOP needs no typing; `sf:` stays available in `/`.
    2. **Match list popup**: the matches of the current search in a scrollable popup, the number of matches in its title (marked as partial while the search runs, or truncated at `max_matches`), one line per match (offset, record type, page, context) and a summary of the counts per record type; Enter goes to the match. The counts come from the core so the CLI and MCP can reuse them; only visible lines are built.
 10. **Compact hex view**: a key toggles the labeled boxes under the bytes, so that without them each row of bytes takes one line and more of the record fits on screen; bytes keep their color by role, and the cursor, the selected part and match highlights work the same. Its initial state is a `config.toml` setting with a matching command-line option.
-11. **Registry beyond the sample**: the syntax of the remaining MO:DCA structured fields and triplets, then FOCA and Line Data ones, checked on real files from `tests/data/private/`.
+11. **Registry beyond the sample**: the syntax of the remaining MO:DCA structured fields and triplets, then Line Data ones (and FNG, FNN details), checked on real files from `tests/data/private/`.
 12. **CLI** (`afpeek-cli`): index, tree, decode and search from the command line, with the shared query syntax and configuration.
 13. **Editing and extraction**: replacements overlaid on the file, a writer recomputing lengths, extraction of a page or a resource through it.
 

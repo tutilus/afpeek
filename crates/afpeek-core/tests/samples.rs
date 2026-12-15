@@ -613,3 +613,66 @@ fn barcode_sample_decodes_bar_codes() {
     assert_eq!(qr[3], "QR Code Special-Function Parameters ");
     assert_eq!(qr[4], "Data 21 bytes");
 }
+
+#[test]
+fn font_sample_decodes_font_resources() {
+    let file = sample("sample-font.afp");
+    let data = file.bytes();
+    let index = Index::build(data);
+    assert!(index.anomalies.is_empty());
+    let tree = &index.tree;
+    // Three resources, each a BRS holding its Begin.
+    assert_eq!(tree.len(), NODES + 6);
+    let fonts: Vec<_> = (0..tree.len() as u32)
+        .filter(|&id| ["BCP", "BFN", "BCF"].contains(&acronym(tree, id)))
+        .map(|id| (acronym(tree, id), name(tree, id)))
+        .collect();
+    assert_eq!(
+        fonts,
+        [
+            ("BCP", "T1SAMPLE".into()),
+            ("BFN", "C0SAMPLE".into()),
+            ("BCF", "X0SAMPLE".into())
+        ]
+    );
+
+    let decoded = decode_all(data, &index);
+    for d in &decoded {
+        assert!(d.anomalies.is_empty(), "{:?}", d.anomalies);
+        let unparsed = d
+            .flatten()
+            .into_iter()
+            .any(|(_, p)| p.role == Role::Unparsed);
+        assert!(!unparsed, "{}", d.def.unwrap().acronym);
+    }
+    // Repeating groups sized by the control fields of CPC, FNC and CFC.
+    let groups = |acronym: &str| -> Vec<Vec<String>> {
+        let d = find(&decoded, acronym).next().unwrap();
+        d.parts
+            .iter()
+            .filter(|p| p.role == Role::Group)
+            .map(|g| {
+                g.children
+                    .iter()
+                    .map(|c| format!("{}={}", c.label, c.value_text()))
+                    .collect()
+            })
+            .collect()
+    };
+    let cpi = groups("CPI");
+    assert_eq!(cpi.len(), 2);
+    assert_eq!(cpi[0][0], "GCGID=\"LA020000\"");
+    assert_eq!(cpi[0][2], "CodePoint=193");
+    let fni = groups("FNI");
+    assert_eq!(fni.len(), 2);
+    assert_eq!(fni[1][5], "FNMCnt=1");
+    assert_eq!(groups("FNM")[1][2], "PatDOset=8");
+    assert_eq!(groups("FNO")[0][1], "CharRot=X'0000' 0 degrees");
+    assert_eq!(groups("FNP")[0][10], "UscorePos=-2");
+    assert_eq!(groups("CFI")[0][1], "CPName=\"T1SAMPLE\"");
+    let bcp = find(&decoded, "BCP").next().unwrap();
+    assert_eq!(
+        bcp.parts.last().unwrap().label,
+        "X'62' Local Date and Time Stamp"
+    );
+}
