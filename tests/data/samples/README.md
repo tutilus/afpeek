@@ -7,6 +7,7 @@ Synthetic but realistic AFP files, produced by Apache FOP from `sample.fo`. They
 | `sample.afp` | 0x5A stream, 4 pages, 205 structured fields, 30 Begin/End nodes, no anomaly. |
 | `sample-rdw.afp` | Same records behind RDWs, plus 2 line data records before the document (mixed document). |
 | `sample-damaged.afp` | `sample.afp` with the damages listed below. |
+| `sample-barcode.afp` | `sample.afp` with two bar code objects added to page 4 (see below). |
 
 ## What `sample.afp` covers
 
@@ -17,6 +18,15 @@ Synthetic but realistic AFP files, produced by Apache FOP from `sample.fo`. They
 Every structured field and triplet it holds has its syntax in the registry: each record decodes with no unparsed byte and no anomaly.
 
 Search is checked on it for each kind of query: `DOC00001` (EBCDIC name on BDT and EDT), `e:Lorem` (PTOCA text), `a:glyf` (a TrueType table tag in the embedded font), `x:D3A8AF`, `sf:BPG`, `name:pgn`, `page:4`; and on `sample-rdw.afp` while it is being indexed.
+
+## Bar codes in `sample-barcode.afp`
+
+FOP draws bar codes as graphics, never as BCOCA, so `derive.py` adds two bar code objects after the GOCA graphic of page 4, built from the BCOCA Reference and reusing the graphic's object area (OBD, OBP):
+
+1. `BCD00001`: Code 128 (type X'11', modifier X'02'), HRI below, data `AFPEEK-128`.
+2. `BCD00002`: QR Code (type X'20', modifier X'02') with QR Code special functions (EBCDIC data converted from code page 500, error correction level M), and a Color Specification (X'4E') triplet in its BDD.
+
+Every record decodes with no unparsed byte and no anomaly.
 
 ## Damages in `sample-damaged.afp`
 
@@ -34,7 +44,7 @@ Decoding adds one anomaly: the bogus IMM extension swallows the IMM's name (`Sho
 tests/data/samples/generate.sh
 ```
 
-It runs FOP with a full JDK through the flake's locked nixpkgs, then `derive.py` for the two variants. Output is deterministic.
+It runs FOP with a full JDK through the flake's locked nixpkgs, then `derive.py` for the three variants. Output is deterministic.
 
 - `fop.xconf.in`: FOP configuration. IBM core fonts with built-in metrics, plus DejaVu Sans embedded (`@DEJAVU_TTF@` is filled in by the script).
 - `logo.png`, `badge.png`: generated test images.

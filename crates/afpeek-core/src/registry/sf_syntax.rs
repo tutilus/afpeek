@@ -87,6 +87,8 @@ pub(super) static SF_SYNTAX: &[SfSyntax] = &[
     ], Tail::Triplets),
     // GDD, p. 208.
     object(0xD3A6BB, &[rest(0, Undf, "GOCAdes", "Up to 32,759 bytes of GOCA-defined descriptor data", O)], Content::GocaDescriptor),
+    // BDD, p. 134; BCOCA appendix B, p. 176.
+    object(0xD3A6EB, &[rest(0, Undf, "BCOCAdes", "Up to 32,759 bytes of BCOCA-defined descriptor data", O)], Content::BcocaDescriptor),
     // IDD, p. 209.
     object(0xD3A6FB, &[rest(0, Undf, "IOCAdes", "Up to 32,759 bytes of IOCA-defined descriptor data", O)], Content::IocaDescriptor),
     // BPS, p. 167.
@@ -117,6 +119,8 @@ pub(super) static SF_SYNTAX: &[SfSyntax] = &[
         field(0, 8, Char, "RSName", "Identifier of the resource", M),
         reserved(8, 2, M),
     ], Tail::Triplets),
+    // BBC, p. 131.
+    sf(0xD3A8EB, &named("BCdoName", "Name of the bar code data object", O), Tail::Triplets),
     // BIM, p. 145.
     sf(0xD3A8FB, &named("IdoName", "Name of the image data object", O), Tail::Triplets),
     // EPS, p. 202.
@@ -141,6 +145,8 @@ pub(super) static SF_SYNTAX: &[SfSyntax] = &[
     sf(0xD3A9C9, &named("AEGName", "Name of the active environment group", O), Tail::None),
     // ERS, p. 205.
     sf(0xD3A9CE, &named("RSName", "Name of the resource", O), Tail::None),
+    // EBC, p. 187.
+    sf(0xD3A9EB, &named("BCdoName", "Name of the bar code data object", O), Tail::Triplets),
     // EIM, p. 193.
     sf(0xD3A9FB, &named("IdoName", "Name of the image data object", O), Tail::Triplets),
     // MCF, p. 250.
@@ -218,6 +224,8 @@ pub(super) static SF_SYNTAX: &[SfSyntax] = &[
     object(0xD3EE9B, &[rest(0, Undf, "PTOCAdat", "Up to 32,759 bytes of PTOCA-defined data", O)], Content::Ptoca),
     // GAD, p. 207.
     object(0xD3EEBB, &[rest(0, Undf, "GOCAdat", "Up to 32,759 bytes of GOCA-defined data", O)], Content::Goca),
+    // BDA, p. 133; BCOCA appendix B, p. 176.
+    object(0xD3EEEB, &[rest(0, Undf, "BCOCAdat", "Up to 32,759 bytes of BCOCA-defined data", O)], Content::Bcoca),
     // NOP, p. 312.
     sf(0xD3EEEE, &[rest(0, Undf, "UndfData", "Up to 32,759 bytes of data with no architectural definition", O)], Tail::None),
     // IPD, p. 231.

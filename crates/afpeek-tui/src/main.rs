@@ -832,11 +832,12 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
 
     fn sample() -> AfpFile {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/data/samples/sample.afp"
-        );
-        AfpFile::open(path).unwrap()
+        sample_named("sample.afp")
+    }
+
+    fn sample_named(name: &str) -> AfpFile {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/data/samples/");
+        AfpFile::open(format!("{dir}{name}")).unwrap()
     }
 
     fn app(data: &[u8]) -> App<'_> {
@@ -1306,5 +1307,34 @@ mod tests {
         assert!(screen.contains("│    GBOX Box at Given Position"));
         assert!(screen.contains("│Drawing order X'C0', long format"));
         assert!(screen.contains("│GOCA for AFP Reference, p. 90"));
+    }
+
+    #[test]
+    fn bar_codes_show_their_special_functions() {
+        let file = sample_named("sample-barcode.afp");
+        let mut app = app(file.bytes());
+        let bda = registry::sf_by_acronym("BDA").unwrap().id;
+        let qr = (0..app.index.records.len())
+            .filter(|&i| app.index.records[i].id == bda)
+            .nth(1)
+            .unwrap();
+        app.selected = app.rows.row_of_record(qr);
+        app.sync_detail();
+        app.focus = Focus::Parts;
+        while !detail(&app)
+            .selected_part()
+            .unwrap()
+            .label
+            .starts_with("QR Code")
+        {
+            app.handle_key(KeyCode::Down);
+        }
+        let screen = screen_sized(&mut app, 160, 50);
+        assert!(screen.contains("│  BSA Bar Code Symbol Data"), "{screen}");
+        assert!(
+            screen.contains("│Special functions, bar code type X'20'"),
+            "{screen}"
+        );
+        assert!(screen.contains("│BCOCA Reference, p. 131"));
     }
 }

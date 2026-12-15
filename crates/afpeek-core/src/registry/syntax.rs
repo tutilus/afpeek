@@ -136,6 +136,10 @@ pub enum Content {
     Goca,
     /// GDD: self-identifying parameters.
     GocaDescriptor,
+    /// BDA: Bar Code Symbol Data, read with the object's BDD.
+    Bcoca,
+    /// BDD: Bar Code Symbol Descriptor, then triplets.
+    BcocaDescriptor,
 }
 
 /// A self-identifying unit of object data: a PTOCA control sequence, an IOCA

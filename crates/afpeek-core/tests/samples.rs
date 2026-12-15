@@ -559,3 +559,57 @@ fn sample_graphics_decode_into_segments_and_orders() {
         .collect();
     assert_eq!(points, ["76 76", "1058 76"]);
 }
+
+#[test]
+fn barcode_sample_decodes_bar_codes() {
+    let file = sample("sample-barcode.afp");
+    let data = file.bytes();
+    let index = Index::build(data);
+    assert!(index.anomalies.is_empty());
+    let tree = &index.tree;
+    // Two bar code objects, with their environment groups, in page 4.
+    assert_eq!(tree.len(), NODES + 4);
+    let objects: Vec<_> = (0..tree.len() as u32)
+        .filter(|&id| acronym(tree, id) == "BBC")
+        .collect();
+    let names: Vec<_> = objects.iter().map(|&id| name(tree, id)).collect();
+    assert_eq!(names, ["BCD00001", "BCD00002"]);
+    let page = tree.ancestors(objects[0]).nth(1).unwrap();
+    assert_eq!(tree.page_number(page), Some(4));
+
+    let decoded = decode_all(data, &index);
+    for d in &decoded {
+        assert!(d.anomalies.is_empty(), "{:?}", d.anomalies);
+        let unparsed = d
+            .flatten()
+            .into_iter()
+            .any(|(_, p)| p.role == Role::Unparsed);
+        assert!(!unparsed, "{}", d.def.unwrap().acronym);
+    }
+    let bdds: Vec<_> = find(&decoded, "BDD").collect();
+    assert!(values(bdds[0], 2).contains(&"Modifier=X'02'".to_owned()));
+    let triplet = &bdds[1].parts.last().unwrap().children[1];
+    assert_eq!(triplet.label, "X'4E' Color Specification");
+
+    // The Code 128 symbol has no special functions; the QR Code has some.
+    let structure = |d: &Decoded| -> Vec<String> {
+        d.parts.last().unwrap().children[0]
+            .children
+            .iter()
+            .map(|p| format!("{} {}", p.label, p.value_text()))
+            .collect()
+    };
+    let bdas: Vec<_> = find(&decoded, "BDA").collect();
+    assert_eq!(
+        structure(bdas[0]),
+        [
+            "Bar code flags X'20' HRI below",
+            "X offset 32",
+            "Y offset 64",
+            "Data 10 bytes"
+        ]
+    );
+    let qr = structure(bdas[1]);
+    assert_eq!(qr[3], "QR Code Special-Function Parameters ");
+    assert_eq!(qr[4], "Data 21 bytes");
+}

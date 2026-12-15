@@ -306,6 +306,23 @@ pub(super) static TRIPLET_SYNTAX: &[TripletSyntax] = &[
         field(3, 3, Ubin, "XoaSize", "Object area extent for the X axis", M),
         field(6, 3, Ubin, "YoaSize", "Object area extent for the Y axis", M),
     ]),
+    // p. 406.
+    triplet(0x4E, &[
+        reserved(2, 1, M),
+        field(3, 1, Code(&[
+            (0x01, "RGB"),
+            (0x04, "CMYK"),
+            (0x06, "Highlight color space"),
+            (0x08, "CIELAB"),
+            (0x40, "Standard OCA color space"),
+        ]), "ColSpce", "Color space", M),
+        reserved(4, 4, M),
+        field(8, 1, Ubin, "ColSize1", "Number of bits in component 1", M),
+        field(9, 1, Ubin, "ColSize2", "Number of bits in component 2", M),
+        field(10, 1, Ubin, "ColSize3", "Number of bits in component 3", M),
+        field(11, 1, Ubin, "ColSize4", "Number of bits in component 4", M),
+        rest(12, Undf, "Color", "Color specification", M),
+    ]),
     // p. 421.
     triplet(0x5D, &[
         field(2, 2, Ubin, "Hscale", "Specifies the horizontal scale factor in 1440ths of an inch (20ths of a point)", M),

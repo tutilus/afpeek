@@ -6,6 +6,7 @@
 //! type and category codes from MO:DCA ch. 3; syntax from MO:DCA ch. 5 and 6.
 //! Object data units (PTOCA, IOCA, GOCA) are in their own modules.
 
+pub mod bcoca;
 pub mod goca;
 pub mod ioca;
 pub mod ptoca;
@@ -34,6 +35,7 @@ pub enum SpecDoc {
     Ptoca,
     Ioca,
     Goca,
+    Bcoca,
 }
 
 impl SpecDoc {
@@ -45,6 +47,7 @@ impl SpecDoc {
             SpecDoc::Ptoca => "PTOCA Reference",
             SpecDoc::Ioca => "IOCA Reference",
             SpecDoc::Goca => "GOCA for AFP Reference",
+            SpecDoc::Bcoca => "BCOCA Reference",
         }
     }
 }
@@ -496,6 +499,37 @@ mod tests {
         for p in params {
             check_fields(p.name, p.fields, 2);
         }
+    }
+
+    #[test]
+    fn bcoca_structures_fit() {
+        check_fields("BSD", bcoca::BSD.fields, 0);
+        assert_eq!(
+            bcoca::BSD.fields.last().unwrap().offset,
+            21,
+            "23 bytes, p. 31"
+        );
+        check_fields("BSA", bcoca::BSA.fields, 0);
+        let specials = bcoca::SPECIAL_FUNCTIONS;
+        assert_eq!(specials.len(), 8, "p. 99");
+        for s in specials {
+            check_fields(s.def.name, s.def.fields, 5);
+            for c in s.counted {
+                assert_eq!(c.length.offset, 0, "{}", s.def.name);
+                assert_eq!(
+                    c.length.len,
+                    syntax::Len::Fixed(c.data.offset),
+                    "{}",
+                    s.def.name
+                );
+                assert_eq!(c.data.len, syntax::Len::Rest, "{}", s.def.name);
+            }
+        }
+        assert!(triplet_syntax(0x4E).is_some());
+        let qr = |m| bcoca::special_functions(0x20, m).map(|s| s.def.spec.page);
+        assert_eq!((qr(0x02), qr(0x12), qr(0x00)), (Some(131), Some(139), None));
+        assert!(bcoca::special_functions(0x1C, 0x01).is_some());
+        assert!(bcoca::special_functions(0x01, 0x01).is_none());
     }
 
     #[test]

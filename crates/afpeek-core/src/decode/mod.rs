@@ -4,6 +4,7 @@
 //! `Unparsed`, and damaged lengths become anomalies, never failures. Object data
 //! is decoded by a submodule per content architecture.
 
+mod bcoca;
 mod goca;
 mod ioca;
 mod ptoca;
@@ -340,6 +341,8 @@ impl Decoder<'_> {
                 Content::IocaDescriptor => self.ioca_descriptor(range),
                 Content::Goca => self.goca(range),
                 Content::GocaDescriptor => self.goca_descriptor(range),
+                Content::Bcoca => self.bcoca(range),
+                Content::BcocaDescriptor => self.bcoca_descriptor(range),
             };
         }
         match s.tail {

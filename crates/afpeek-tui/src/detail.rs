@@ -404,6 +404,14 @@ impl Detail {
                 };
                 lines.push(Line::from(line));
             }
+            PartDef::Sequence(def) if def.spec.doc == SpecDoc::Bcoca => {
+                let line = if def.acronym.is_empty() {
+                    format!("Special functions, bar code type X'{:02X}'", def.code)
+                } else {
+                    "BCOCA data structure".to_owned()
+                };
+                lines.push(Line::from(line));
+            }
             PartDef::Sequence(def) => {
                 let format = if def.code > 0xFF { "extended" } else { "long" };
                 lines.push(Line::from(format!("Self-defining field, {format} format")));
