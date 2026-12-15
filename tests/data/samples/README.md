@@ -16,6 +16,8 @@ Synthetic but realistic AFP files, produced by Apache FOP from `sample.fo`. They
 
 Every structured field and triplet it holds has its syntax in the registry: each record decodes with no unparsed byte and no anomaly.
 
+Search is checked on it for each kind of query: `DOC00001` (EBCDIC name on BDT and EDT), `e:Lorem` (PTOCA text), `a:glyf` (a TrueType table tag in the embedded font), `x:D3A8AF`, `sf:BPG`, `name:pgn`, `page:4`; and on `sample-rdw.afp` while it is being indexed.
+
 ## Damages in `sample-damaged.afp`
 
 1. Extension flag set on the first IMM: the extension length runs past the field (`BadExtension`).

@@ -2,7 +2,7 @@
 
 **afpeek** (AFP + peek) is an explorer for AFP (MO:DCA) print files. It starts as a terminal UI that covers what AFP Lookup, AFP Explorer and AFP Dump do.
 
-> Work in progress. The TUI shows a file's Begin/End tree next to its structured fields, with the anomalies found, and can jump to a page (`p`).
+> Work in progress. The TUI shows a file's Begin/End tree next to its structured fields, with the anomalies found (`a`/`A`), each field in hex with labeled boxes and decoded with its info sheet, jumps to a page (`p`) and searches (`/`, then `n`/`N`): text in EBCDIC and ASCII (`e:`, `a:`), hex (`x:5A0010`), structured field type (`sf:BPG`), Begin name (`name:`) or page (`page:3`).
 
 ## Goals
 
@@ -43,7 +43,7 @@ nix run . -- file.afp
 
 One repository, several crates:
 
-- `crates/afpeek-core`: the AFP library, with no UI dependency, designed to be published and reused on its own. Modules: `file` (memory mapping), `envelope` (`0x5A` stream or RDW detection), `introducer` (SFI and field layout), `index` (incremental single pass producing records and anomalies), `anomaly`, `registry` (structured field and triplet names from the references). `cargo run --release -p afpeek-core --example index -- file.afp` prints indexing statistics.
+- `crates/afpeek-core`: the AFP library, with no UI dependency, designed to be published and reused on its own. Modules: `file` (memory mapping), `envelope` (`0x5A` stream or RDW detection), `introducer` (SFI and field layout), `index` (incremental single pass producing records and anomalies), `anomaly`, `tree` (Begin/End hierarchy), `ebcdic`, `registry` (structured field and triplet names and syntax from the references), `decode` (a record into parts with their byte ranges), `search` (incremental search). `cargo run --release -p afpeek-core --example index -- file.afp` prints indexing statistics.
 - `crates/afpeek-tui`: the `afpeek` binary (ratatui + crossterm).
 
 Future frontends (`afpeek-cli`, `afpeek-mcp`) and rendering (`afpeek-render`) will join the workspace the same way. The library will only move to its own repository if an external project needs an independent release cycle, using `git subtree split` or `git filter-repo --subdirectory-filter crates/afpeek-core` to keep its history.

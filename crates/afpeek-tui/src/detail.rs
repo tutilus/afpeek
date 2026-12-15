@@ -43,6 +43,8 @@ pub struct Detail {
     pub selected: usize,
     pub cursor: u64,
     hex_top: usize,
+    /// Search matches in this record, highlighted.
+    pub hits: Vec<Range<u64>>,
     /// Bytes per hex row, set from the width at each draw.
     row_len: usize,
     parts_top: usize,
@@ -69,6 +71,7 @@ impl Detail {
             selected: 0,
             cursor: 0,
             hex_top: 0,
+            hits: Vec::new(),
             row_len: 16,
             parts_top: 0,
         };
@@ -189,10 +192,14 @@ impl Detail {
         focused: bool,
     ) -> Line<'static> {
         let mut spans = vec![Span::from(format!("{:>10X}  ", row.start)).fg(Color::DarkGray)];
-        let mut text = String::new();
+        let mut text = Vec::new();
         for off in row.clone() {
             let byte = data[off as usize];
+            let hit = self.hits.iter().any(|h| h.contains(&off));
             let mut style = Style::new().fg(self.leaf_at(off).map_or(Color::Reset, |l| l.color));
+            if hit {
+                style = style.bg(Color::Yellow).fg(Color::Black);
+            }
             if selected.contains(&off) {
                 style = style.add_modifier(Modifier::REVERSED);
             }
@@ -202,11 +209,17 @@ impl Detail {
             spans.push(Span::styled(format!("{byte:02X}"), style));
             spans.push(Span::from(" "));
             let c = cp.char(byte);
-            text.push(if c.is_control() { '·' } else { c });
+            let c = if c.is_control() { '·' } else { c };
+            let style = if hit {
+                Style::new().bg(Color::Yellow).fg(Color::Black)
+            } else {
+                Style::new().fg(Color::DarkGray)
+            };
+            text.push(Span::styled(c.to_string(), style));
         }
         let pad = 3 * (self.row_len - (row.end - row.start) as usize);
         spans.push(Span::from(" ".repeat(pad + 1)));
-        spans.push(Span::from(text).fg(Color::DarkGray));
+        spans.extend(text);
         Line::from(spans)
     }
 

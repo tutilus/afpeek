@@ -60,6 +60,15 @@ impl Index {
         index
     }
 
+    /// Record holding the byte at `offset`, prefix included; `None` between records.
+    pub fn at_offset(&self, offset: u64) -> Option<RecIdx> {
+        let i = self
+            .records
+            .partition_point(|r| r.offset <= offset)
+            .checked_sub(1)?;
+        (offset < self.records[i].end()).then_some(i as RecIdx)
+    }
+
     /// Appends a chunk produced by [`IndexBuilder::advance`].
     pub fn append(&mut self, chunk: Index) {
         self.records.extend(chunk.records);
@@ -260,6 +269,20 @@ mod tests {
 
     fn unrecognized(offset: u64, skipped: u64) -> Anomaly {
         Anomaly::new(offset, AnomalyKind::Unrecognized { skipped })
+    }
+
+    #[test]
+    fn maps_offsets_to_records() {
+        let mut file = SfBuilder::new(NOP).data(b"AB").build();
+        file.extend_from_slice(b"xx");
+        file.extend(SfBuilder::new(NOP).build());
+        let index = Index::build(&file);
+        assert_eq!(index.at_offset(0), Some(0));
+        assert_eq!(index.at_offset(10), Some(0));
+        assert_eq!(index.at_offset(11), None);
+        assert_eq!(index.at_offset(13), Some(1));
+        assert_eq!(index.at_offset(21), Some(1));
+        assert_eq!(index.at_offset(22), None);
     }
 
     #[test]

@@ -1,0 +1,473 @@
+//! Incremental search over the index, the tree or the raw bytes.
+//!
+//! A [`Searcher`] advances by budget like indexing, and can run while the index
+//! is still being built: it only looks at what is indexed so far.
+
+use std::{fmt, ops::Range};
+
+use memchr::memmem;
+
+use crate::ebcdic::{self, CodePage};
+use crate::index::Index;
+use crate::introducer::{SfId, SfLayout};
+use crate::registry;
+use crate::tree::RecIdx;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Query {
+    /// Records with this ID.
+    SfType(SfId),
+    /// Begin fields whose token name contains this text, case ignored.
+    Name(String),
+    /// Begin Page of the n-th page, from 1.
+    Page(u32),
+    Bytes(Vec<u8>),
+    Text {
+        text: String,
+        encoding: TextEncoding,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextEncoding {
+    Ebcdic(CodePage),
+    Ascii,
+    /// Both at once.
+    Any(CodePage),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryError {
+    Empty,
+    UnknownSf(String),
+    BadHex(String),
+    BadPage(String),
+    /// Character with no code in the requested encoding.
+    Unencodable(char),
+}
+
+impl fmt::Display for QueryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            QueryError::Empty => write!(f, "empty search"),
+            QueryError::UnknownSf(s) => write!(f, "unknown structured field {s}"),
+            QueryError::BadHex(s) => write!(f, "invalid hex {s}"),
+            QueryError::BadPage(s) => write!(f, "invalid page {s}"),
+            QueryError::Unencodable(c) => write!(f, "{c:?} cannot be encoded"),
+        }
+    }
+}
+
+impl std::error::Error for QueryError {}
+
+/// Syntax help for [`Query::parse`].
+pub const QUERY_SYNTAX: &str =
+    "text (EBCDIC and ASCII)  e:/a:text  x:5A0010  sf:BPG  name:INV  page:3";
+
+impl Query {
+    /// Parses `prefix:value`, or bare text searched in EBCDIC (`cp`) and ASCII:
+    /// `sf:BPG` or `sf:D3A8AF`, `name:`, `page:`, `x:` (hex, spaces allowed), `e:`, `a:`.
+    pub fn parse(input: &str, cp: CodePage) -> Result<Query, QueryError> {
+        let (prefix, value) = match input.split_once(':') {
+            Some((p, v)) if ["sf", "name", "page", "x", "e", "a"].contains(&p) => (p, v),
+            _ => ("", input),
+        };
+        if value.is_empty() {
+            return Err(QueryError::Empty);
+        }
+        let text = |encoding| Query::Text {
+            text: value.to_owned(),
+            encoding,
+        };
+        let query = match prefix {
+            "sf" => Query::SfType(parse_sf(value)?),
+            "name" => Query::Name(value.to_owned()),
+            "page" => Query::Page(
+                value
+                    .trim()
+                    .parse()
+                    .map_err(|_| QueryError::BadPage(value.to_owned()))?,
+            ),
+            "x" => Query::Bytes(parse_hex(value)?),
+            "e" => text(TextEncoding::Ebcdic(cp)),
+            "a" => text(TextEncoding::Ascii),
+            _ => text(TextEncoding::Any(cp)),
+        };
+        // Check the encoding now, so the searcher cannot fail.
+        query.patterns()?;
+        Ok(query)
+    }
+
+    /// Byte patterns scanned for, empty when the index or tree is walked instead.
+    fn patterns(&self) -> Result<Vec<Vec<u8>>, QueryError> {
+        let ascii = |text: &str| match text.chars().find(|c| !c.is_ascii()) {
+            Some(c) => Err(QueryError::Unencodable(c)),
+            None => Ok(text.as_bytes().to_vec()),
+        };
+        let ebcdic = |text: &str, cp: CodePage| {
+            text.chars()
+                .map(|c| cp.encode(c).ok_or(QueryError::Unencodable(c)))
+                .collect::<Result<Vec<u8>, _>>()
+        };
+        Ok(match self {
+            Query::Bytes(b) => vec![b.clone()],
+            Query::Text { text, encoding } => match *encoding {
+                TextEncoding::Ebcdic(cp) => vec![ebcdic(text, cp)?],
+                TextEncoding::Ascii => vec![ascii(text)?],
+                // Search in whichever encodings can express the text.
+                TextEncoding::Any(cp) => {
+                    let found: Vec<_> = [ebcdic(text, cp), ascii(text)]
+                        .into_iter()
+                        .filter_map(Result::ok)
+                        .collect();
+                    match found.as_slice() {
+                        [] => return Err(ebcdic(text, cp).unwrap_err()),
+                        [one, two] if one == two => vec![one.clone()],
+                        _ => found,
+                    }
+                }
+            },
+            _ => Vec::new(),
+        })
+    }
+}
+
+fn parse_sf(value: &str) -> Result<SfId, QueryError> {
+    if let Some(def) = registry::sf_by_acronym(value.trim()) {
+        return Ok(def.id);
+    }
+    match parse_hex(value).as_deref() {
+        Ok(&[a, b, c]) => Ok(SfId([a, b, c])),
+        _ => Err(QueryError::UnknownSf(value.to_owned())),
+    }
+}
+
+fn parse_hex(value: &str) -> Result<Vec<u8>, QueryError> {
+    let digits: Vec<u8> = value.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let bad = || QueryError::BadHex(value.to_owned());
+    if digits.is_empty() || !digits.len().is_multiple_of(2) {
+        return Err(bad());
+    }
+    digits
+        .chunks(2)
+        .map(|pair| {
+            let s = std::str::from_utf8(pair).map_err(|_| bad())?;
+            u8::from_str_radix(s, 16).map_err(|_| bad())
+        })
+        .collect()
+}
+
+/// A match: its record (`None` for bytes outside any record) and its bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hit {
+    pub rec: Option<RecIdx>,
+    pub range: Range<u64>,
+}
+
+/// Search in progress. Hits come in file order.
+pub struct Searcher<'a> {
+    data: &'a [u8],
+    query: Query,
+    finders: Vec<memmem::Finder<'static>>,
+    /// Next byte to scan, record or node to look at.
+    next: u64,
+    cp: CodePage,
+}
+
+impl<'a> Searcher<'a> {
+    /// `cp` decodes names for [`Query::Name`].
+    pub fn new(data: &'a [u8], query: Query, cp: CodePage) -> Result<Self, QueryError> {
+        let finders = query
+            .patterns()?
+            .iter()
+            .map(|p| memmem::Finder::new(p).into_owned())
+            .collect();
+        Ok(Self {
+            data,
+            query,
+            finders,
+            next: 0,
+            cp,
+        })
+    }
+
+    pub fn query(&self) -> &Query {
+        &self.query
+    }
+
+    /// Searches at least `budget` bytes (a record or node counts for 16) of what
+    /// `index` covers, `indexed` being the bytes indexed so far, appending to `hits`.
+    /// Returns how far the search got, in file bytes.
+    pub fn advance(
+        &mut self,
+        index: &Index,
+        indexed: u64,
+        budget: usize,
+        hits: &mut Vec<Hit>,
+    ) -> crate::Progress {
+        let total = self.data.len() as u64;
+        let budget_items = (budget / 16).max(1) as u64;
+        let done = match &self.query {
+            Query::SfType(id) => self.walk_records(index, *id, budget_items, hits),
+            Query::Name(name) => {
+                let name = name.to_lowercase();
+                self.walk_names(index, &name, budget_items, hits)
+            }
+            Query::Page(n) => self.page(index, *n, hits),
+            Query::Bytes(_) | Query::Text { .. } => self.scan(index, indexed, budget, hits),
+        };
+        let complete = indexed >= total && done;
+        crate::Progress {
+            done: if complete {
+                total
+            } else {
+                self.position(index).min(indexed)
+            },
+            total,
+        }
+    }
+
+    /// File offset reached, for progress.
+    fn position(&self, index: &Index) -> u64 {
+        let rec_offset = |i: usize| index.records.get(i).map_or(u64::MAX, |r| r.offset);
+        match self.query {
+            Query::SfType(_) | Query::Page(_) => rec_offset(self.next as usize),
+            Query::Name(_) => index
+                .tree
+                .nodes()
+                .get(self.next as usize)
+                .map_or(u64::MAX, |n| rec_offset(n.begin as usize)),
+            _ => self.next,
+        }
+    }
+
+    /// Returns whether every indexed record was looked at.
+    fn walk_records(&mut self, index: &Index, id: SfId, budget: u64, hits: &mut Vec<Hit>) -> bool {
+        let end = (self.next + budget).min(index.records.len() as u64);
+        for i in self.next..end {
+            let rec = &index.records[i as usize];
+            if rec.id == id {
+                hits.push(Hit {
+                    rec: Some(i as RecIdx),
+                    range: rec.offset..rec.end(),
+                });
+            }
+        }
+        self.next = end;
+        end == index.records.len() as u64
+    }
+
+    fn walk_names(&mut self, index: &Index, name: &str, budget: u64, hits: &mut Vec<Hit>) -> bool {
+        let nodes = index.tree.nodes();
+        let end = (self.next + budget).min(nodes.len() as u64);
+        for node in &nodes[self.next as usize..end as usize] {
+            let Some(raw) = node.name else { continue };
+            if !ebcdic::decode(&raw, self.cp).to_lowercase().contains(name) {
+                continue;
+            }
+            // The name is the first 8 data bytes of a Begin (MO:DCA p. 34).
+            let rec = &index.records[node.begin as usize];
+            let start = SfLayout::compute(self.data, rec).0.data.start;
+            hits.push(Hit {
+                rec: Some(node.begin),
+                range: start..start + 8,
+            });
+        }
+        self.next = end;
+        end == nodes.len() as u64
+    }
+
+    fn page(&mut self, index: &Index, n: u32, hits: &mut Vec<Hit>) -> bool {
+        let pages = index.tree.pages();
+        let page = (n as usize).checked_sub(1).and_then(|i| pages.get(i));
+        if self.next == 0
+            && let Some(&page) = page
+        {
+            let begin = index.tree.node(page).begin;
+            let rec = &index.records[begin as usize];
+            hits.push(Hit {
+                rec: Some(begin),
+                range: rec.offset..rec.end(),
+            });
+            self.next = 1;
+        }
+        // Retried until found; once the index is complete, absence is final.
+        true
+    }
+
+    /// Scans `budget` bytes of the indexed part. A match may run past it.
+    fn scan(&mut self, index: &Index, indexed: u64, budget: usize, hits: &mut Vec<Hit>) -> bool {
+        let limit = indexed.min(self.data.len() as u64);
+        let start = self.next.min(limit);
+        let stop = start.saturating_add(budget as u64).min(limit);
+        let longest = self
+            .finders
+            .iter()
+            .map(|f| f.needle().len())
+            .max()
+            .unwrap_or(1);
+        // Read past `stop` so that a match starting before it is complete.
+        let window_end = (stop + longest as u64 - 1).min(self.data.len() as u64);
+        let window = &self.data[start as usize..window_end as usize];
+        let first = hits.len();
+        for finder in &self.finders {
+            let len = finder.needle().len() as u64;
+            for pos in finder.find_iter(window) {
+                let offset = start + pos as u64;
+                if offset >= stop {
+                    break;
+                }
+                hits.push(Hit {
+                    rec: index.at_offset(offset),
+                    range: offset..offset + len,
+                });
+            }
+        }
+        // Several patterns: keep file order.
+        if self.finders.len() > 1 {
+            hits[first..].sort_by_key(|h| h.range.start);
+        }
+        self.next = stop;
+        stop >= limit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::IndexBuilder;
+    use crate::testutil::{BDT, BPG, EDT, EPG, NOP, SfBuilder, ebcdic};
+
+    fn file() -> Vec<u8> {
+        let mut file = SfBuilder::new(BDT).data(&ebcdic("DOC1")).build();
+        for name in ["PAGE1", "PAGE2"] {
+            file.extend(SfBuilder::new(BPG).data(&ebcdic(name)).build());
+            file.extend(SfBuilder::new(NOP).data(b"ascii text").build());
+            file.extend(SfBuilder::new(EPG).build());
+        }
+        file.extend(SfBuilder::new(EDT).build());
+        file
+    }
+
+    fn search(file: &[u8], input: &str) -> Vec<Hit> {
+        let index = Index::build(file);
+        let query = Query::parse(input, CodePage::Cp500).unwrap();
+        let mut searcher = Searcher::new(file, query, CodePage::Cp500).unwrap();
+        let mut hits = Vec::new();
+        let progress = searcher.advance(&index, file.len() as u64, usize::MAX, &mut hits);
+        assert!(progress.is_complete());
+        hits
+    }
+
+    fn recs(hits: &[Hit]) -> Vec<Option<RecIdx>> {
+        hits.iter().map(|h| h.rec).collect()
+    }
+
+    #[test]
+    fn parses_queries() {
+        let cp = CodePage::Cp500;
+        let p = |s| Query::parse(s, cp);
+        assert_eq!(p("sf:bpg"), Ok(Query::SfType(SfId(BPG))));
+        assert_eq!(p("sf:D3 A8 AF"), Ok(Query::SfType(SfId(BPG))));
+        assert_eq!(p("x:5a 00"), Ok(Query::Bytes(vec![0x5A, 0])));
+        assert_eq!(p("page:2"), Ok(Query::Page(2)));
+        assert_eq!(p("name:pa"), Ok(Query::Name("pa".into())));
+        assert_eq!(
+            p("abc:d"),
+            Ok(Query::Text {
+                text: "abc:d".into(),
+                encoding: TextEncoding::Any(cp)
+            })
+        );
+        assert_eq!(p(""), Err(QueryError::Empty));
+        assert_eq!(p("sf:XYZ"), Err(QueryError::UnknownSf("XYZ".into())));
+        assert_eq!(p("x:5"), Err(QueryError::BadHex("5".into())));
+        assert_eq!(p("page:two"), Err(QueryError::BadPage("two".into())));
+        assert_eq!(p("a:é"), Err(QueryError::Unencodable('é')));
+        // é exists in CP500 only: bare text still searches it there.
+        assert!(p("é").is_ok());
+        assert_eq!(p("e:€"), Err(QueryError::Unencodable('€')));
+    }
+
+    #[test]
+    fn finds_records_by_type() {
+        let file = file();
+        let hits = search(&file, "sf:BPG");
+        assert_eq!(recs(&hits), [Some(1), Some(4)]);
+        assert_eq!(hits[0].range, 17..34);
+    }
+
+    #[test]
+    fn finds_begin_names() {
+        let file = file();
+        let hits = search(&file, "name:page");
+        assert_eq!(recs(&hits), [Some(1), Some(4)]);
+        // The name bytes of the first BPG.
+        assert_eq!(hits[0].range, 26..34);
+        assert_eq!(recs(&search(&file, "name:2")), [Some(4)]);
+    }
+
+    #[test]
+    fn finds_a_page() {
+        let file = file();
+        assert_eq!(recs(&search(&file, "page:2")), [Some(4)]);
+        assert!(search(&file, "page:3").is_empty());
+    }
+
+    #[test]
+    fn finds_text_in_both_encodings() {
+        let file = file();
+        // "PAGE" in EBCDIC in the BPGs, "text" in ASCII in the NOPs.
+        assert_eq!(recs(&search(&file, "PAGE")), [Some(1), Some(4)]);
+        assert_eq!(recs(&search(&file, "text")), [Some(2), Some(5)]);
+        assert!(search(&file, "e:text").is_empty());
+        assert!(search(&file, "a:PAGE").is_empty());
+        let hits = search(&file, "x:C4D6C3F1");
+        assert_eq!(recs(&hits), [Some(0)]);
+        assert_eq!(hits[0].range, 9..13);
+    }
+
+    #[test]
+    fn bytes_outside_records_have_no_record() {
+        let mut file = file();
+        file.extend_from_slice(b"\x01\x02stray");
+        let hits = search(&file, "a:stray");
+        assert_eq!(recs(&hits), [None]);
+    }
+
+    #[test]
+    fn small_budgets_and_partial_index_find_the_same_hits() {
+        let file = file();
+        let expected = search(&file, "x:40");
+        assert!(expected.len() > 2);
+        // Index and search in small steps, the search lagging behind.
+        let mut builder = IndexBuilder::new(&file, crate::Envelope::Sf);
+        let mut index = Index::default();
+        let query = Query::parse("x:40", CodePage::Cp500).unwrap();
+        let mut searcher = Searcher::new(&file, query, CodePage::Cp500).unwrap();
+        let mut hits = Vec::new();
+        loop {
+            let indexed = builder.advance(20, &mut index);
+            let progress = searcher.advance(&index, indexed.done, 7, &mut hits);
+            if progress.is_complete() {
+                break;
+            }
+            assert!(progress.done <= indexed.done);
+        }
+        assert_eq!(hits, expected);
+    }
+
+    #[test]
+    fn matches_across_budget_boundaries() {
+        let file = file();
+        let index = Index::build(&file);
+        let query = Query::parse("a:ascii text", CodePage::Cp500).unwrap();
+        let mut searcher = Searcher::new(&file, query, CodePage::Cp500).unwrap();
+        let mut hits = Vec::new();
+        while !searcher
+            .advance(&index, file.len() as u64, 3, &mut hits)
+            .is_complete()
+        {}
+        assert_eq!(recs(&hits), [Some(2), Some(5)]);
+    }
+}

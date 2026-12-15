@@ -1,6 +1,7 @@
 //! `afpeek <file.afp>`: the tree, the records with their anomalies, and the
 //! selected record in hex and decoded, while the file is indexed in the
-//! background. Keys are listed in [`HELP`].
+//! background; searches run in the UI loop, a slice at a time. Keys are listed
+//! in [`HELP`].
 
 mod detail;
 mod rows;
@@ -16,8 +17,8 @@ use std::{
 };
 
 use afpeek_core::{
-    AfpFile, CodePage, Envelope, Index, IndexBuilder, NodeId, Progress, Record, Tree, ebcdic,
-    envelope, registry,
+    AfpFile, CodePage, Envelope, Hit, Index, IndexBuilder, NodeId, Progress, Query, Record,
+    Searcher, Tree, ebcdic, envelope, registry, search::QUERY_SYNTAX,
 };
 use anyhow::{Context, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
@@ -32,10 +33,15 @@ use ratatui::{
 use rows::{Row, Rows, layout_anomalies};
 use tree_view::TreeView;
 
-const HELP: &str = "Tab: next panel  ←→ Space: fold  n/N: anomaly  p: page  q: quit";
+const HELP: &str =
+    "Tab: next panel  ←→ Space: fold  /: search  n/N: match  a/A: anomaly  p: page  q: quit";
 
 /// Bytes indexed between two updates sent to the UI.
 const CHUNK_BYTES: usize = 16 << 20;
+/// Bytes searched per UI loop iteration: a few milliseconds.
+const SEARCH_BYTES: usize = 32 << 20;
+/// Matches kept; the search stops beyond.
+const MAX_HITS: usize = 100_000;
 
 struct Chunk {
     index: Index,
@@ -99,6 +105,35 @@ impl Focus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptKind {
+    Page,
+    Search,
+}
+
+struct Search<'a> {
+    input: String,
+    searcher: Searcher<'a>,
+    /// In file order.
+    hits: Vec<Hit>,
+    /// Match shown, once one is found.
+    current: Option<usize>,
+    progress: Progress,
+}
+
+impl Search<'_> {
+    fn is_complete(&self) -> bool {
+        self.progress.is_complete() || self.hits.len() >= MAX_HITS
+    }
+
+    /// Matches starting inside `range`.
+    fn within(&self, range: std::ops::Range<u64>) -> &[Hit] {
+        let start = self.hits.partition_point(|h| h.range.start < range.start);
+        let end = self.hits.partition_point(|h| h.range.start < range.end);
+        &self.hits[start..end]
+    }
+}
+
 struct App<'a> {
     path: String,
     data: &'a [u8],
@@ -115,8 +150,9 @@ struct App<'a> {
     tree_view: TreeView,
     /// The selected record, decoded when it changes.
     detail: Option<Detail>,
-    /// Page number being typed after `p`.
-    prompt: Option<String>,
+    /// Page number after `p`, or search after `/`, being typed.
+    prompt: Option<(PromptKind, String)>,
+    search: Option<Search<'a>>,
     message: Option<String>,
 }
 
@@ -139,6 +175,7 @@ impl<'a> App<'a> {
             tree_view: TreeView::default(),
             detail: None,
             prompt: None,
+            search: None,
             message: None,
         }
     }
@@ -150,10 +187,12 @@ impl<'a> App<'a> {
                 self.rows.update(&self.index);
                 self.progress = chunk.progress;
             }
+            self.advance_search();
             terminal.draw(|frame| self.draw(frame))?;
 
-            // Poll often while indexing, to refresh the list and the gauge.
-            let ms = if self.progress.is_complete() {
+            // Poll often while indexing or searching, to refresh the screen.
+            let searching = self.search.as_ref().is_some_and(|s| !s.is_complete());
+            let ms = if self.progress.is_complete() && !searching {
                 1000
             } else {
                 50
@@ -167,26 +206,38 @@ impl<'a> App<'a> {
             if key.kind != KeyEventKind::Press {
                 continue;
             }
-            self.message = None;
-            if self.prompt.is_some() {
-                self.prompt_key(key.code);
-                continue;
-            }
-            match key.code {
-                KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
-                KeyCode::Tab => self.focus = self.focus.cycle(true),
-                KeyCode::BackTab => self.focus = self.focus.cycle(false),
-                KeyCode::Char('p') => self.prompt = Some(String::new()),
-                code => self.key(code),
+            if !self.handle_key(key.code) {
+                return Ok(());
             }
         }
+    }
+
+    /// Returns `false` to quit.
+    fn handle_key(&mut self, code: KeyCode) -> bool {
+        self.message = None;
+        if self.prompt.is_some() {
+            self.prompt_key(code);
+            return true;
+        }
+        match code {
+            KeyCode::Char('q') | KeyCode::Esc => return false,
+            KeyCode::Tab => self.focus = self.focus.cycle(true),
+            KeyCode::BackTab => self.focus = self.focus.cycle(false),
+            KeyCode::Char('p') => self.prompt = Some((PromptKind::Page, String::new())),
+            KeyCode::Char('/') => self.prompt = Some((PromptKind::Search, String::new())),
+            KeyCode::Char('n') => self.next_hit(true),
+            KeyCode::Char('N') => self.next_hit(false),
+            KeyCode::Char('a') => self.next_anomaly(true),
+            KeyCode::Char('A') => self.next_anomaly(false),
+            code => self.key(code),
+        }
+        true
     }
 
     fn key(&mut self, code: KeyCode) {
         match (self.focus, code) {
             (Focus::Records, _) => self.records_key(code),
             (Focus::Tree, _) => self.tree_key(code),
-            (Focus::Hex | Focus::Parts, KeyCode::Char('n' | 'N')) => self.records_key(code),
             (focus, code) => {
                 self.sync_detail();
                 if let Some(detail) = &mut self.detail {
@@ -213,10 +264,6 @@ impl<'a> App<'a> {
 
     fn records_key(&mut self, code: KeyCode) {
         let last = self.rows.len(&self.index).saturating_sub(1);
-        let anomaly = |forward| {
-            self.rows
-                .find_anomaly(&self.index, self.data, self.selected, forward)
-        };
         let sel = self.selected;
         self.selected = match code {
             KeyCode::Down | KeyCode::Char('j') => sel + 1,
@@ -225,8 +272,6 @@ impl<'a> App<'a> {
             KeyCode::PageUp => sel.saturating_sub(20),
             KeyCode::Home | KeyCode::Char('g') => 0,
             KeyCode::End | KeyCode::Char('G') => last,
-            KeyCode::Char('n') => anomaly(true).unwrap_or(sel),
-            KeyCode::Char('N') => anomaly(false).unwrap_or(sel),
             KeyCode::Enter => {
                 self.focus = Focus::Parts;
                 sel
@@ -234,9 +279,148 @@ impl<'a> App<'a> {
             _ => sel,
         }
         .min(last);
-        // Keep the tree on the node holding the selected record.
+        self.sync_tree();
+    }
+
+    /// Keeps the tree on the node holding the selected record.
+    fn sync_tree(&mut self) {
         if let Some(node) = self.current_record().and_then(|r| self.tree().node_of(r)) {
             self.tree_view.select(&self.index.tree, node);
+        }
+    }
+
+    fn next_anomaly(&mut self, forward: bool) {
+        let found = self
+            .rows
+            .find_anomaly(&self.index, self.data, self.selected, forward);
+        match found {
+            Some(row) => {
+                self.selected = row;
+                self.sync_tree();
+            }
+            None => self.message = Some("No more anomalies".into()),
+        }
+    }
+
+    /// Starts a search, replacing the previous one.
+    fn start_search(&mut self, input: String) {
+        let query =
+            Query::parse(&input, self.cp).and_then(|q| Searcher::new(self.data, q, self.cp));
+        match query {
+            Ok(searcher) => {
+                self.search = Some(Search {
+                    input,
+                    searcher,
+                    hits: Vec::new(),
+                    current: None,
+                    progress: Progress {
+                        done: 0,
+                        total: self.data.len() as u64,
+                    },
+                });
+                self.advance_search();
+            }
+            Err(e) => self.message = Some(format!("Search: {e}")),
+        }
+    }
+
+    /// Searches one more slice, and shows the first match after the hex cursor,
+    /// as vim does: repeating a search moves on.
+    fn advance_search(&mut self) {
+        let from = match (&self.detail, self.current_record()) {
+            (Some(d), Some(r)) if d.rec == r as usize => d.cursor + 1,
+            (_, Some(r)) => self.index.records[r as usize].offset,
+            _ => 0,
+        };
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        if !search.is_complete() {
+            search.progress = search.searcher.advance(
+                &self.index,
+                self.progress.done,
+                SEARCH_BYTES,
+                &mut search.hits,
+            );
+        }
+        if search.current.is_some() {
+            return;
+        }
+        let after = search.hits.iter().position(|h| h.range.start >= from);
+        let first = match after {
+            Some(i) => Some(i),
+            // Wrap only once nothing more can come after the selection.
+            None if search.is_complete() && !search.hits.is_empty() => Some(0),
+            None => None,
+        };
+        match first {
+            Some(i) => {
+                self.go_to_hit(i);
+                if after.is_none() {
+                    self.message = Some("Search wrapped".into());
+                }
+            }
+            None if search.is_complete() => {
+                self.message = Some(format!("No match for {}", search.input));
+                self.search = None;
+            }
+            None => {}
+        }
+    }
+
+    fn next_hit(&mut self, forward: bool) {
+        let Some(search) = &self.search else {
+            self.message = Some("No search: / to start one".into());
+            return;
+        };
+        let Some(current) = search.current else {
+            return;
+        };
+        let len = search.hits.len();
+        let next = if forward {
+            current + 1
+        } else {
+            current + len - 1
+        } % len;
+        let wrapped = if forward {
+            next < current
+        } else {
+            next > current
+        };
+        if wrapped && !search.is_complete() {
+            self.message = Some("Still searching".into());
+            return;
+        }
+        self.go_to_hit(next);
+        if wrapped {
+            self.message = Some("Search wrapped".into());
+        }
+    }
+
+    /// Selects the record of match `i` and puts the hex cursor on it.
+    fn go_to_hit(&mut self, i: usize) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        search.current = Some(i);
+        let hit = search.hits[i].clone();
+        // Bytes between records: show the record that follows.
+        let rec = hit.rec.map_or_else(
+            || {
+                self.index
+                    .records
+                    .partition_point(|r| r.offset < hit.range.start)
+            },
+            |r| r as usize,
+        );
+        let last = self.rows.len(&self.index).saturating_sub(1);
+        self.selected = self.rows.row_of_record(rec).min(last);
+        self.sync_tree();
+        self.sync_detail();
+        if let Some(detail) = &mut self.detail
+            && hit.rec.is_some()
+        {
+            detail.set_cursor(hit.range.start);
         }
     }
 
@@ -268,10 +452,6 @@ impl<'a> App<'a> {
                 }
             }
             KeyCode::Enter => self.focus = Focus::Records,
-            KeyCode::Char('n' | 'N') => {
-                self.records_key(code);
-                return;
-            }
             _ => {}
         }
         if let Some(node) = self.tree_view.selected() {
@@ -280,20 +460,27 @@ impl<'a> App<'a> {
     }
 
     fn prompt_key(&mut self, code: KeyCode) {
-        let Some(input) = &mut self.prompt else {
+        let Some((kind, input)) = &mut self.prompt else {
             return;
         };
-        match code {
-            KeyCode::Char(c) if c.is_ascii_digit() && input.len() < 12 => input.push(c),
-            KeyCode::Backspace => {
+        let kind = *kind;
+        match (code, kind) {
+            (KeyCode::Char(c), PromptKind::Page) if c.is_ascii_digit() && input.len() < 12 => {
+                input.push(c)
+            }
+            (KeyCode::Char(c), PromptKind::Search) if input.len() < 256 => input.push(c),
+            (KeyCode::Backspace, _) => {
                 input.pop();
             }
-            KeyCode::Enter => {
-                let n: usize = input.parse().unwrap_or(0);
+            (KeyCode::Enter, _) => {
+                let input = std::mem::take(input);
                 self.prompt = None;
-                self.go_to_page(n);
+                match kind {
+                    PromptKind::Page => self.go_to_page(input.parse().unwrap_or(0)),
+                    PromptKind::Search => self.start_search(input),
+                }
             }
-            KeyCode::Esc => self.prompt = None,
+            (KeyCode::Esc, _) => self.prompt = None,
             _ => {}
         }
     }
@@ -370,10 +557,20 @@ impl<'a> App<'a> {
         match self.rows.get(row) {
             Row::Anomaly(k) => {
                 let a = &self.index.anomalies[k];
-                Line::from(format!("{:>12X}  !! {}", a.offset, a.kind)).fg(Color::Red)
+                Line::from(format!(" {:>11X}  !! {}", a.offset, a.kind)).fg(Color::Red)
             }
             Row::Record(i) => {
-                let mut line = Line::from(record_text(&self.index.records[i]));
+                let rec = &self.index.records[i];
+                let found = self
+                    .search
+                    .as_ref()
+                    .is_some_and(|s| !s.within(rec.offset..rec.end()).is_empty());
+                let marker = if found {
+                    Span::from("●").fg(Color::Yellow)
+                } else {
+                    Span::from(" ")
+                };
+                let mut line = Line::from(vec![marker, Span::from(record_text(rec))]);
                 // Layout anomalies are computed for visible rows only.
                 for a in layout_anomalies(self.data, &self.index, i) {
                     line.push_span(Span::from(format!("  ! {}", a.kind)).fg(Color::Red));
@@ -383,14 +580,38 @@ impl<'a> App<'a> {
         }
     }
 
-    /// Path to the selected record, or the prompt, or a message.
+    /// Path to the selected record and the search state, or the prompt, or a message.
     fn status(&self) -> Line<'static> {
-        if let Some(input) = &self.prompt {
-            return Line::from(format!("Go to page: {input}▏  (Enter, Esc)")).bold();
+        match &self.prompt {
+            Some((PromptKind::Page, input)) => {
+                return Line::from(format!("Go to page: {input}▏  (Enter, Esc)")).bold();
+            }
+            Some((PromptKind::Search, input)) => {
+                return Line::from(vec![
+                    Span::from(format!("/{input}▏")).bold(),
+                    Span::from(format!("  {QUERY_SYNTAX}")).fg(Color::DarkGray),
+                ]);
+            }
+            None => {}
         }
         if let Some(message) = &self.message {
             return Line::from(message.clone()).fg(Color::Yellow);
         }
+        let mut line = self.breadcrumb();
+        if let Some(search) = &self.search {
+            let count = search.hits.len();
+            let state = match (search.current, search.is_complete()) {
+                _ if count >= MAX_HITS => format!("{count}+ matches"),
+                (Some(i), true) => format!("match {}/{count}", i + 1),
+                (Some(i), false) => format!("match {}/{count}…", i + 1),
+                (None, _) => format!("searching {:.0}%", search.progress.ratio() * 100.0),
+            };
+            line.push_span(Span::from(format!("   /{}  {state}", search.input)).fg(Color::Yellow));
+        }
+        line
+    }
+
+    fn breadcrumb(&self) -> Line<'static> {
         let tree = self.tree();
         let Some(node) = self.current_record().and_then(|r| tree.node_of(r)) else {
             return Line::from(HELP).fg(Color::DarkGray);
@@ -474,6 +695,13 @@ impl<'a> App<'a> {
             return;
         };
         let focused = self.focus == Focus::Hex;
+        detail.hits = self.search.as_ref().map_or_else(Vec::new, |s| {
+            let rec = &self.index.records[detail.rec];
+            s.within(rec.offset..rec.end())
+                .iter()
+                .map(|h| h.range.clone())
+                .collect()
+        });
         detail.draw_hex(frame, hex_area, hex_block, self.data, self.cp, focused);
         detail.draw_parts(frame, parts_area, parts_block);
         detail.draw_info(frame, info_area, info_block);
@@ -535,7 +763,7 @@ fn record_text(r: &Record) -> String {
         registry::sf(r.id).map_or("?", |d| d.acronym)
     };
     format!(
-        "{:>12X}  {}  {acronym:<6} {:<40}  len={:>5}  flags={:02X}",
+        "{:>11X}  {}  {acronym:<6} {:<40}  len={:>5}  flags={:02X}",
         r.offset,
         r.id,
         registry::display_name(r.id),
@@ -588,7 +816,7 @@ mod tests {
     fn go_to_page_selects_its_begin_and_shows_the_path() {
         let file = sample();
         let mut app = app(file.bytes());
-        app.prompt = Some(String::new());
+        app.prompt = Some((PromptKind::Page, String::new()));
         for c in [KeyCode::Char('4'), KeyCode::Enter] {
             app.prompt_key(c);
         }
@@ -755,5 +983,148 @@ mod tests {
         let screen = screen_sized(&mut app, 140, 45);
         assert!(screen.contains("invalid extension length 212"));
         assert!(screen.contains("MMPName missing or cut short"));
+    }
+
+    fn type_search(app: &mut App, input: &str) {
+        app.handle_key(KeyCode::Char('/'));
+        for c in input.chars() {
+            app.handle_key(KeyCode::Char(c));
+        }
+        app.handle_key(KeyCode::Enter);
+    }
+
+    fn acronym(app: &App) -> &'static str {
+        let rec = app.current_record().unwrap();
+        registry::sf(app.index.records[rec as usize].id)
+            .unwrap()
+            .acronym
+    }
+
+    #[test]
+    fn search_shows_matches_in_turn() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        type_search(&mut app, "DOC00001");
+        assert_eq!(acronym(&app), "BDT");
+        // The hex cursor is on the match, inside the name.
+        assert_eq!(detail(&app).selected_part().unwrap().label, "DocName");
+        let screen = screen(&mut app);
+        assert!(screen.contains("/DOC00001  match 1/2"));
+        assert!(screen.contains("│●      C2FE1  D3A8A8  BDT"));
+        app.next_hit(true);
+        assert_eq!(acronym(&app), "EDT");
+        app.next_hit(true);
+        assert_eq!(acronym(&app), "BDT");
+        assert_eq!(app.message.as_deref(), Some("Search wrapped"));
+        app.next_hit(false);
+        assert_eq!(acronym(&app), "EDT");
+    }
+
+    #[test]
+    fn matches_are_highlighted_in_hex() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        type_search(&mut app, "x:C4D6C3");
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let highlighted: String = buffer
+            .content()
+            .iter()
+            .filter(|c| c.bg == Color::Yellow)
+            .map(|c| c.symbol())
+            .collect();
+        // Three bytes in hex, then their EBCDIC text.
+        assert_eq!(highlighted, "C4D6C3DOC");
+    }
+
+    #[test]
+    fn repeating_a_search_moves_on() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            type_search(&mut app, "DOC00001");
+            seen.push(acronym(&app));
+        }
+        assert_eq!(seen, ["BDT", "EDT", "BDT"]);
+        assert_eq!(app.message.as_deref(), Some("Search wrapped"));
+        // Same with a one-letter search.
+        type_search(&mut app, "a");
+        let first = app.search.as_ref().unwrap().hits[0].range.start;
+        let at = detail(&app).cursor;
+        type_search(&mut app, "a");
+        assert!(detail(&app).cursor > at, "{first:X} {at:X}");
+    }
+
+    #[test]
+    fn search_starts_from_the_selection() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        select(&mut app, "EDT");
+        type_search(&mut app, "sf:BPG");
+        // No BPG after the EDT: wraps to the first one.
+        assert_eq!(acronym(&app), "BPG");
+        assert_eq!(app.search.as_ref().unwrap().current, Some(0));
+    }
+
+    #[test]
+    fn search_errors_are_reported() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        type_search(&mut app, "sf:XYZ");
+        assert_eq!(
+            app.message.as_deref(),
+            Some("Search: unknown structured field XYZ")
+        );
+        type_search(&mut app, "zzzzzz");
+        assert_eq!(app.message.as_deref(), Some("No match for zzzzzz"));
+        assert!(app.search.is_none());
+        app.next_hit(true);
+        assert_eq!(app.message.as_deref(), Some("No search: / to start one"));
+    }
+
+    #[test]
+    fn search_runs_while_indexing() {
+        let file = sample();
+        let data = file.bytes();
+        let mut app = App::new("sample.afp".into(), data, Envelope::Sf);
+        let mut builder = IndexBuilder::new(data, Envelope::Sf);
+        let mut chunk = Index::default();
+        app.progress = builder.advance(1 << 10, &mut chunk);
+        app.index.append(chunk);
+        app.rows.update(&app.index);
+        type_search(&mut app, "page:4");
+        assert!(app.search.as_ref().unwrap().current.is_none());
+        assert!(screen(&mut app).contains("/page:4  searching"));
+        // The rest of the file arrives: the page is found.
+        let mut chunk = Index::default();
+        app.progress = builder.advance(usize::MAX, &mut chunk);
+        app.index.append(chunk);
+        app.rows.update(&app.index);
+        app.advance_search();
+        assert_eq!(acronym(&app), "BPG");
+        assert_eq!(app.tree_view.selected(), Some(app.tree().pages()[3]));
+    }
+
+    #[test]
+    fn anomalies_have_their_own_keys() {
+        let file = damaged();
+        let mut app = app(file.bytes());
+        // Stray bytes before BDT, then the IMM extension, then the NOP padding,
+        // whatever the focus.
+        for focus in Focus::ORDER {
+            app.focus = focus;
+            app.handle_key(KeyCode::Char('g'));
+            app.selected = 0;
+            app.handle_key(KeyCode::Char('a'));
+            assert_eq!(app.rows.get(app.selected), Row::Anomaly(0), "{focus:?}");
+            app.handle_key(KeyCode::Char('a'));
+            assert_eq!(acronym(&app), "IMM");
+            app.handle_key(KeyCode::Char('a'));
+            assert_eq!(acronym(&app), "NOP");
+            app.handle_key(KeyCode::Char('A'));
+            assert_eq!(acronym(&app), "IMM");
+        }
     }
 }

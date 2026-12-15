@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 
 use afpeek_core::{
-    AfpFile, AnomalyKind, CodePage, Decoded, Envelope, Index, Role, SfId, SfLayout, Tree, decode,
-    ebcdic, envelope,
+    AfpFile, AnomalyKind, CodePage, Decoded, Envelope, Hit, Index, IndexBuilder, Query, Role,
+    Searcher, SfId, SfLayout, Tree, decode, ebcdic, envelope,
     registry::{self, SfType},
 };
 
@@ -332,4 +332,72 @@ fn variants_decode_without_panic() {
             AnomalyKind::BadPadding { length: 215 },
         ]
     );
+}
+
+/// Acronyms of the records hit by `input`, searched over the whole index.
+fn search(data: &[u8], index: &Index, input: &str) -> Vec<&'static str> {
+    let query = Query::parse(input, CodePage::Cp500).unwrap();
+    let mut searcher = Searcher::new(data, query, CodePage::Cp500).unwrap();
+    let mut hits = Vec::new();
+    searcher.advance(index, data.len() as u64, usize::MAX, &mut hits);
+    hits.iter()
+        .map(|h| {
+            let rec = &index.records[h.rec.unwrap() as usize];
+            registry::sf(rec.id).unwrap().acronym
+        })
+        .collect()
+}
+
+#[test]
+fn sample_search() {
+    let file = sample("sample.afp");
+    let data = file.bytes();
+    let index = Index::build(data);
+    let s = |input| search(data, &index, input);
+    assert_eq!(s("sf:BPG"), ["BPG"; 4]);
+    assert_eq!(s("x:D3A8AF"), ["BPG"; 4]);
+    assert_eq!(s("name:pgn"), ["BPG"; 4]);
+    assert_eq!(s("name:RES"), ["BRS"; 2]);
+    assert_eq!(s("page:4"), ["BPG"]);
+    // The document name, in EBCDIC, on BDT and EDT.
+    assert_eq!(s("DOC00001"), ["BDT", "EDT"]);
+    // A coded font name, in the FQN triplets of the MCFs.
+    assert!(s("C0H20000").iter().all(|&a| a == "MCF"));
+    // Text in PTOCA, in the font's EBCDIC code page.
+    assert!(!s("e:Lorem").is_empty());
+    assert!(s("e:Lorem").iter().all(|&a| a == "PTX"));
+    // The embedded TrueType font, in ASCII.
+    assert_eq!(s("a:glyf"), ["OCD"]);
+}
+
+#[test]
+fn search_while_indexing() {
+    let file = sample("sample-rdw.afp");
+    let data = file.bytes();
+    let complete = |input: &str| {
+        let index = Index::build(data);
+        let query = Query::parse(input, CodePage::Cp500).unwrap();
+        let mut hits = Vec::new();
+        Searcher::new(data, query, CodePage::Cp500)
+            .unwrap()
+            .advance(&index, data.len() as u64, usize::MAX, &mut hits);
+        hits
+    };
+    for input in ["sf:BPG", "name:PGN", "DOC00001", "page:3"] {
+        let mut builder = IndexBuilder::new(data, Envelope::Rdw);
+        let mut index = Index::default();
+        let query = Query::parse(input, CodePage::Cp500).unwrap();
+        let mut searcher = Searcher::new(data, query, CodePage::Cp500).unwrap();
+        let mut hits: Vec<Hit> = Vec::new();
+        loop {
+            let indexed = builder.advance(50_000, &mut index);
+            if searcher
+                .advance(&index, indexed.done, 30_000, &mut hits)
+                .is_complete()
+            {
+                break;
+            }
+        }
+        assert_eq!(hits, complete(input), "{input}");
+    }
 }

@@ -109,7 +109,7 @@ pub fn ebcdic(name: &str) -> [u8; 8] {
     let cp = crate::ebcdic::CodePage::Cp500;
     let mut out = [0x40; 8];
     for (o, c) in out.iter_mut().zip(name.chars()) {
-        *o = (0..=255).find(|&b| cp.char(b) == c).expect("not in CP500");
+        *o = cp.encode(c).expect("not in CP500");
     }
     out
 }

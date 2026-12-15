@@ -8,6 +8,7 @@ pub mod file;
 pub mod index;
 pub mod introducer;
 pub mod registry;
+pub mod search;
 pub mod tree;
 
 #[cfg(test)]
@@ -20,4 +21,5 @@ pub use envelope::Envelope;
 pub use file::AfpFile;
 pub use index::{Index, IndexBuilder, Progress, Record};
 pub use introducer::{Introducer, SfId, SfLayout};
+pub use search::{Hit, Query, QueryError, Searcher, TextEncoding};
 pub use tree::{Node, NodeId, RecIdx, Tree};

@@ -31,6 +31,11 @@ impl CodePage {
     pub fn char(self, byte: u8) -> char {
         self.table()[usize::from(byte)]
     }
+
+    /// Byte encoding `c`, if the code page has it.
+    pub fn encode(self, c: char) -> Option<u8> {
+        self.table().iter().position(|&t| t == c).map(|b| b as u8)
+    }
 }
 
 pub fn decode(bytes: &[u8], cp: CodePage) -> String {
@@ -136,6 +141,13 @@ mod tests {
         let page = [0xD7, 0xC1, 0xC7, 0xC5, 0xF0, 0xF0, 0xF0, 0xF1];
         assert_eq!(decode(&page, CodePage::default()), "PAGE0001");
         assert_eq!(decode(&[0x81, 0x40, 0x5A], CodePage::Cp500), "a ]");
+    }
+
+    #[test]
+    fn encodes_back() {
+        assert_eq!(CodePage::Cp500.encode('['), Some(0x4A));
+        assert_eq!(CodePage::Cp037.encode('['), Some(0xBA));
+        assert_eq!(CodePage::Cp500.encode('€'), None);
     }
 
     #[test]

@@ -24,7 +24,7 @@ afpeek-core
 ├── index       IndexBuilder, Index, Record
 ├── tree        Tree, Node, NodeId, RecIdx: the hierarchy
 ├── decode      Decoded, Part, PartDef, Role, Value: on-demand decoding
-├── search      Query, Searcher, Hit
+├── search      Query, Searcher, Hit, TextEncoding
 └── anomaly     Anomaly, AnomalyKind
 ```
 
@@ -143,7 +143,7 @@ pub struct Index { pub records: Vec<Record>, pub anomalies: Vec<Anomaly>, pub tr
 impl Index {
     pub fn build(data: &[u8]) -> Self;                       // detect + index in one go
     pub fn append(&mut self, chunk: Index);
-    pub fn at_offset(&self, off: u64) -> Option<RecIdx>;  // later: binary search, for hex view sync
+    pub fn at_offset(&self, off: u64) -> Option<RecIdx>;  // binary search; None between records
 }
 ```
 
@@ -230,20 +230,30 @@ impl Decoded { pub fn flatten(&self); pub fn leaves(&self); }
 
 ```rust
 pub enum Query {
-    SfType(SfId), Name(String), Bytes(Vec<u8>), Page(u32),
-    Text { text: String, encoding: TextEncoding },   // Ebcdic(CodePage) | Ascii
+    SfType(SfId), Name(String), Page(u32), Bytes(Vec<u8>),
+    Text { text: String, encoding: TextEncoding },   // Ebcdic(CodePage) | Ascii | Any(CodePage)
 }
+impl Query { pub fn parse(input: &str, cp: CodePage) -> Result<Query, QueryError>; }
 pub struct Searcher<'a> { … }
-impl Searcher<'_> { pub fn advance(&mut self, budget_bytes: usize) -> Vec<Hit>; }
-pub struct Hit { pub rec: RecIdx, pub range: Range<u64> }
+impl<'a> Searcher<'a> {
+    pub fn new(data: &'a [u8], query: Query, cp: CodePage) -> Result<Self, QueryError>;
+    /// Searches what `index` covers (`indexed` bytes so far), appending to `hits`.
+    pub fn advance(&mut self, index: &Index, indexed: u64, budget: usize, hits: &mut Vec<Hit>) -> Progress;
+}
+pub struct Hit { pub rec: Option<RecIdx>, pub range: Range<u64> }   // None: bytes between records
 ```
 
+- `Query::parse` is shared by every frontend: bare text is searched in EBCDIC and in ASCII, `e:` and `a:` pick one, `x:` takes hex (spaces allowed), `sf:` an acronym or a 3-byte ID, `name:` part of a Begin's token name (case ignored), `page:` a page number. Text that an encoding cannot express is an error, or skips that encoding for bare text.
 - `SfType`, `Name` and `Page` walk the index or the tree: near-instant.
-- `Bytes` and `Text` scan the mmap with `memchr::memmem`. Each hit is mapped to its record through `Index::at_offset`.
+- `Bytes` and `Text` scan the mmap with `memchr::memmem`, one finder per encoding, matches merged in file order. A slice reads a few bytes past its end so that no match is lost at a boundary. Each hit is mapped to its record through `Index::at_offset`.
+- The searcher only looks at what is indexed so far, so a search can start while indexing runs; it completes once the index is complete and everything is searched.
+- Measured from the page cache on `sample.afp` repeated to 400 MB: about 4.5 GB/s for one pattern, 2 GB/s for bare text (two patterns), under 10 ms for `sf:` and `name:`.
+
+The TUI runs the searcher in its event loop, 32 MB at a time, so the screen stays responsive. `/` opens the search, the first match after the hex cursor is shown (as in vim, so repeating a search moves on), `n`/`N` move between matches (wrapping), records holding a match are marked and matched bytes highlighted. It keeps at most 100,000 matches. Anomalies moved to `a`/`A`.
 
 ### anomaly
 
-`Anomaly { offset: u64, kind: AnomalyKind }` is shared by the envelope, index, tree and decoder, and displays as a short English message. The TUI lists index anomalies as red rows at their offset, marks records whose layout is inconsistent and nodes without End, and jumps between them with `n`/`N`. Kinds so far: `Unrecognized`, `BadLength`, `BadExtension`, `BadPadding`, `MissingEnd`, `UnmatchedEnd`, and from decoding `BadTriplet`, `BadGroup`, `ShortField`, listed in the TUI's info sheet for the selected record.
+`Anomaly { offset: u64, kind: AnomalyKind }` is shared by the envelope, index, tree and decoder, and displays as a short English message. The TUI lists index anomalies as red rows at their offset, marks records whose layout is inconsistent and nodes without End, and jumps between them with `a`/`A`. Kinds so far: `Unrecognized`, `BadLength`, `BadExtension`, `BadPadding`, `MissingEnd`, `UnmatchedEnd`, and from decoding `BadTriplet`, `BadGroup`, `ShortField`, listed in the TUI's info sheet for the selected record.
 
 ## Planned, not built yet
 
@@ -266,4 +276,4 @@ pub struct Hit { pub rec: RecIdx, pub range: Range<u64> }
 3. ~~**Envelope and incremental index**: `detect`, the RDW variant, `IndexBuilder::advance`, indexing in a TUI thread with a progress bar.~~ Done.
 4. ~~**Hierarchy**: the Begin/End stack in the indexing pass, EBCDIC names (`ebcdic`), the tree in the TUI and "go to page N".~~ Done.
 5. ~~**Decoding**: `decode` and generic triplets, the full syntax of every field of `sample.afp`. In the TUI, the hex view with labeled boxes under the bytes, the synchronized decoded view and the info sheet.~~ Done.
-6. **Search**: `Searcher` and its input in the TUI.
+6. ~~**Search**: `Searcher` and its input in the TUI.~~ Done.
