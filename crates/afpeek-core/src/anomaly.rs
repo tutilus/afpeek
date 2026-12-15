@@ -1,5 +1,8 @@
 //! Format problems found while reading. They are reported, never fatal.
 
+use crate::introducer::SfId;
+use crate::registry;
+
 /// A problem at a given file offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Anomaly {
@@ -17,6 +20,11 @@ pub enum AnomalyKind {
     BadExtension { length: u8 },
     /// Padding length of 0, or larger than the data area.
     BadPadding { length: u16 },
+    /// Begin `id` at offset `begin` has no End: found where the next record proves it,
+    /// or at the end of file (MO:DCA ch. 4).
+    MissingEnd { id: SfId, begin: u64 },
+    /// End with no open Begin of its category.
+    UnmatchedEnd { id: SfId },
 }
 
 impl Anomaly {
@@ -34,8 +42,16 @@ impl std::fmt::Display for AnomalyKind {
             AnomalyKind::BadLength { length } => write!(f, "invalid length {length}"),
             AnomalyKind::BadExtension { length } => write!(f, "invalid extension length {length}"),
             AnomalyKind::BadPadding { length } => write!(f, "invalid padding length {length}"),
+            AnomalyKind::MissingEnd { id, begin } => {
+                write!(f, "missing End for {} at {begin:X}", acronym(*id))
+            }
+            AnomalyKind::UnmatchedEnd { id } => write!(f, "{} without Begin", acronym(*id)),
         }
     }
+}
+
+fn acronym(id: SfId) -> std::borrow::Cow<'static, str> {
+    registry::sf(id).map_or_else(|| id.to_string().into(), |d| d.acronym.into())
 }
 
 #[cfg(test)]
@@ -46,5 +62,12 @@ mod tests {
     fn display() {
         let kind = AnomalyKind::Unrecognized { skipped: 7 };
         assert_eq!(kind.to_string(), "7 unrecognized bytes skipped");
+        let id = SfId([0xD3, 0xA8, 0xAF]);
+        let kind = AnomalyKind::MissingEnd { id, begin: 0x1F };
+        assert_eq!(kind.to_string(), "missing End for BPG at 1F");
+        let kind = AnomalyKind::UnmatchedEnd {
+            id: SfId([0xD3, 0xA9, 0x01]),
+        };
+        assert_eq!(kind.to_string(), "D3A901 without Begin");
     }
 }

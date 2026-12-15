@@ -94,8 +94,25 @@ impl SfBuilder {
     }
 }
 
+pub const BDT: [u8; 3] = [0xD3, 0xA8, 0xA8];
+pub const EDT: [u8; 3] = [0xD3, 0xA9, 0xA8];
+pub const BNG: [u8; 3] = [0xD3, 0xA8, 0xAD];
+pub const ENG: [u8; 3] = [0xD3, 0xA9, 0xAD];
 pub const BPG: [u8; 3] = [0xD3, 0xA8, 0xAF];
 pub const EPG: [u8; 3] = [0xD3, 0xA9, 0xAF];
+pub const BPT: [u8; 3] = [0xD3, 0xA8, 0x9B];
+pub const NOP: [u8; 3] = [0xD3, 0xEE, 0xEE];
+pub const EPT: [u8; 3] = [0xD3, 0xA9, 0x9B];
+
+/// `name` in EBCDIC (CP500), padded with spaces to a token name.
+pub fn ebcdic(name: &str) -> [u8; 8] {
+    let cp = crate::ebcdic::CodePage::Cp500;
+    let mut out = [0x40; 8];
+    for (o, c) in out.iter_mut().zip(name.chars()) {
+        *o = (0..=255).find(|&b| cp.char(b) == c).expect("not in CP500");
+    }
+    out
+}
 
 /// Wraps `body` in an RDW.
 pub fn rdw(body: &[u8]) -> Vec<u8> {

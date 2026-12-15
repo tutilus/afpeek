@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use afpeek_core::{
-    AfpFile, AnomalyKind, Envelope, Index, SfId, SfLayout, envelope,
+    AfpFile, AnomalyKind, CodePage, Envelope, Index, SfId, SfLayout, Tree, ebcdic, envelope,
     registry::{self, SfType},
 };
 
@@ -31,6 +31,19 @@ fn layout_anomalies(data: &[u8], index: &Index) -> Vec<AnomalyKind> {
 }
 
 const SF_RECORDS: usize = 205;
+const NODES: usize = 30;
+
+fn name(tree: &Tree, id: u32) -> String {
+    ebcdic::decode_printable(&tree.node(id).name.unwrap(), CodePage::Cp500)
+}
+
+fn acronym(tree: &Tree, id: u32) -> &'static str {
+    registry::sf(tree.node(id).id).unwrap().acronym
+}
+
+fn page_names(tree: &Tree) -> Vec<String> {
+    tree.pages().iter().map(|&p| name(tree, p)).collect()
+}
 
 #[test]
 fn sample_is_clean() {
@@ -83,6 +96,55 @@ fn sample_is_clean() {
 }
 
 #[test]
+fn sample_tree() {
+    let file = sample("sample.afp");
+    let index = Index::build(file.bytes());
+    let tree = &index.tree;
+    assert_eq!(tree.len(), NODES);
+    assert!(tree.nodes().iter().all(|n| n.has_end && n.name.is_some()));
+
+    // Resource group first, then the document with 3 page groups.
+    let roots: Vec<_> = (0..NODES as u32)
+        .filter(|&id| tree.node(id).parent.is_none())
+        .collect();
+    assert_eq!(roots, [0, 10]);
+    assert_eq!(
+        (acronym(tree, 0), name(tree, 0)),
+        ("BRG", "RG000001".into())
+    );
+    assert_eq!(
+        (acronym(tree, 10), name(tree, 10)),
+        ("BDT", "DOC00001".into())
+    );
+    let groups: Vec<_> = (0..NODES as u32)
+        .filter(|&id| tree.node(id).parent == Some(10))
+        .collect();
+    assert!(groups.iter().all(|&g| acronym(tree, g) == "BNG"));
+    assert_eq!(groups.len(), 3);
+
+    assert_eq!(
+        page_names(tree),
+        ["PGN00001", "PGN00002", "PGN00003", "PGN00004"]
+    );
+    // The GOCA graphic sits in page 4, inside the third page group.
+    let graphic = (0..NODES as u32)
+        .find(|&id| acronym(tree, id) == "BGR")
+        .unwrap();
+    let path: Vec<_> = tree
+        .ancestors(graphic)
+        .map(|id| acronym(tree, id))
+        .collect();
+    assert_eq!(path, ["BGR", "BPG", "BNG", "BDT"]);
+    let gad = registry::sf_by_acronym("GAD").unwrap().id;
+    let gad = index.records.iter().position(|r| r.id == gad).unwrap() as u32;
+    assert_eq!(tree.node_of(gad), Some(graphic));
+    assert_eq!(
+        tree.page_number(tree.ancestors(graphic).nth(1).unwrap()),
+        Some(4)
+    );
+}
+
+#[test]
 fn rdw_sample_has_line_data() {
     let file = sample("sample-rdw.afp");
     let data = file.bytes();
@@ -102,6 +164,10 @@ fn rdw_sample_has_line_data() {
         .position(|r| r.id == SfId([0xD3, 0xA8, 0xA8]))
         .unwrap();
     assert!(index.records[bdt - 1].is_line_data());
+
+    // Line data does not change the tree.
+    assert_eq!(index.tree.len(), NODES);
+    assert_eq!(page_names(&index.tree).len(), 4);
 }
 
 #[test]
@@ -117,11 +183,35 @@ fn damaged_sample_reports_each_damage() {
         [
             // 4. Stray bytes before BDT.
             AnomalyKind::Unrecognized { skipped: 7 },
-            // 5. Truncated EDT: bad length, then its remaining bytes.
+            // 3. Page 2 lacks its EPG: found at the ENG closing its page group.
+            AnomalyKind::MissingEnd {
+                id: SfId([0xD3, 0xA8, 0xAF]),
+                begin: index.records[150].offset
+            },
+            // 5. Truncated EDT: bad length, then its remaining bytes,
+            // and the document is left open.
             AnomalyKind::BadLength { length: 16 },
             AnomalyKind::Unrecognized { skipped: 9 },
+            AnomalyKind::MissingEnd {
+                id: SfId([0xD3, 0xA8, 0xA8]),
+                begin: index.records[127].offset
+            },
         ]
     );
+    assert!(index.anomalies.is_sorted_by_key(|a| a.offset));
+    assert_eq!(index.anomalies.last().unwrap().offset, data.len() as u64);
+
+    // The tree survives: page 2 ends before the ENG, all 4 pages are found.
+    let tree = &index.tree;
+    assert_eq!(tree.len(), NODES);
+    assert_eq!(page_names(tree).len(), 4);
+    let page2 = tree.node(tree.pages()[1]);
+    assert!(!page2.has_end);
+    assert_eq!(
+        tree.node(page2.parent.unwrap()).last,
+        Some(page2.last.unwrap() + 1)
+    );
+    assert!(!tree.node(10).has_end);
     // 1 and 2: IMM extension and NOP padding, found when laying fields out.
     let layout = layout_anomalies(data, &index);
     assert!(

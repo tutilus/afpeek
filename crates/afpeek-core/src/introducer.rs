@@ -194,7 +194,7 @@ mod tests {
     }
 
     use crate::index::Index;
-    use crate::testutil::{BPG, EPG, Padding, SfBuilder, rdw};
+    use crate::testutil::{NOP, Padding, SfBuilder, rdw};
 
     /// Layout of the last record of `file`.
     fn layout(file: &[u8]) -> (SfLayout, Vec<Anomaly>) {
@@ -209,7 +209,7 @@ mod tests {
 
     #[test]
     fn plain_field() {
-        let file = SfBuilder::new(BPG).data(b"PAGE0001").build();
+        let file = SfBuilder::new(NOP).data(b"PAGE0001").build();
         let (l, anomalies) = layout(&file);
         assert_eq!(l.prefix, 0..1);
         assert_eq!(l.introducer, 1..9);
@@ -221,8 +221,8 @@ mod tests {
 
     #[test]
     fn ranges_are_absolute() {
-        let mut file = SfBuilder::new(BPG).data(b"PAGE0001").build();
-        file.extend(SfBuilder::new(EPG).data(b"AB").build());
+        let mut file = SfBuilder::new(NOP).data(b"PAGE0001").build();
+        file.extend(SfBuilder::new(NOP).data(b"AB").build());
         let (l, _) = layout(&file);
         assert_eq!(l.prefix, 17..18);
         assert_eq!(l.data, 26..28);
@@ -230,8 +230,8 @@ mod tests {
 
     #[test]
     fn rdw_prefix() {
-        let mut file = rdw(&SfBuilder::new(BPG).data(b"AB").build());
-        file.extend(rdw(&SfBuilder::new(EPG).build()));
+        let mut file = rdw(&SfBuilder::new(NOP).data(b"AB").build());
+        file.extend(rdw(&SfBuilder::new(NOP).build()));
         let index = Index::build(&file);
         let (l, anomalies) = SfLayout::compute(&file, &index.records[0]);
         assert_eq!(l.prefix, 0..5);
@@ -242,7 +242,7 @@ mod tests {
 
     #[test]
     fn extension_precedes_data() {
-        let file = SfBuilder::new(BPG).extension(b"EXT").data(b"AB").build();
+        let file = SfBuilder::new(NOP).extension(b"EXT").data(b"AB").build();
         let (l, anomalies) = layout(&file);
         assert_eq!(l.extension, Some(9..13));
         assert_eq!(&file[9..13], b"\x04EXT");
@@ -252,7 +252,7 @@ mod tests {
 
     #[test]
     fn short_padding() {
-        let file = SfBuilder::new(BPG)
+        let file = SfBuilder::new(NOP)
             .data(b"AB")
             .padding(Padding::Short(3))
             .build();
@@ -264,7 +264,7 @@ mod tests {
 
     #[test]
     fn long_padding() {
-        let file = SfBuilder::new(BPG)
+        let file = SfBuilder::new(NOP)
             .data(b"AB")
             .padding(Padding::Long(300))
             .build();
@@ -276,7 +276,7 @@ mod tests {
 
     #[test]
     fn extension_data_and_padding_together() {
-        let file = SfBuilder::new(BPG)
+        let file = SfBuilder::new(NOP)
             .extension(b"X")
             .data(b"AB")
             .padding(Padding::Short(1))
@@ -290,7 +290,7 @@ mod tests {
 
     #[test]
     fn zero_extension_length_covers_its_byte() {
-        let file = SfBuilder::new(BPG)
+        let file = SfBuilder::new(NOP)
             .flags(Introducer::FLAG_EXTENSION)
             .data(b"\x00AB")
             .build();
@@ -302,7 +302,7 @@ mod tests {
 
     #[test]
     fn extension_past_end_is_clamped() {
-        let file = SfBuilder::new(BPG)
+        let file = SfBuilder::new(NOP)
             .flags(Introducer::FLAG_EXTENSION)
             .data(b"\xFFAB")
             .build();
@@ -314,7 +314,7 @@ mod tests {
 
     #[test]
     fn padding_larger_than_data_is_ignored() {
-        let file = SfBuilder::new(BPG)
+        let file = SfBuilder::new(NOP)
             .flags(Introducer::FLAG_PADDING)
             .data(b"AB\x10")
             .build();
@@ -326,7 +326,7 @@ mod tests {
 
     #[test]
     fn long_padding_below_three_is_invalid() {
-        let file = SfBuilder::new(BPG)
+        let file = SfBuilder::new(NOP)
             .flags(Introducer::FLAG_PADDING)
             .data(b"AB\x00\x02\x00")
             .build();
@@ -337,7 +337,7 @@ mod tests {
 
     #[test]
     fn padding_flag_without_data() {
-        let file = SfBuilder::new(BPG).flags(Introducer::FLAG_PADDING).build();
+        let file = SfBuilder::new(NOP).flags(Introducer::FLAG_PADDING).build();
         let (l, anomalies) = layout(&file);
         assert_eq!(l.padding, None);
         assert_eq!(l.data, 9..9);
@@ -346,11 +346,11 @@ mod tests {
 
     #[test]
     fn record_past_end_of_file_is_clamped() {
-        let file = SfBuilder::new(BPG).data(b"AB").build();
+        let file = SfBuilder::new(NOP).data(b"AB").build();
         let rec = Record {
             offset: 0,
             length: 100,
-            id: SfId(BPG),
+            id: SfId(NOP),
             flags: 0,
             prefix: 1,
         };

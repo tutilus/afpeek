@@ -129,8 +129,8 @@ static TYPE_CODES: &[(u8, SfType, &str)] = &[
     (0xA2, SfType::CopyCount, "Copy Count"),
     (0xA6, SfType::Descriptor, "Descriptor"),
     (0xA7, SfType::Control, "Control"),
-    (0xA8, SfType::Begin, "Begin"),
-    (0xA9, SfType::End, "End"),
+    (SfType::BEGIN_CODE, SfType::Begin, "Begin"),
+    (SfType::END_CODE, SfType::End, "End"),
     (0xAB, SfType::Map, "Map"),
     (0xAC, SfType::Position, "Position"),
     (0xAD, SfType::Process, "Process"),
@@ -142,6 +142,10 @@ static TYPE_CODES: &[(u8, SfType, &str)] = &[
 ];
 
 impl SfType {
+    /// Type codes tested on every record by the indexing pass.
+    pub const BEGIN_CODE: u8 = 0xA8;
+    pub const END_CODE: u8 = 0xA9;
+
     pub fn of(id: SfId) -> Self {
         Self::from_code(id.type_code())
     }

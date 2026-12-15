@@ -1,17 +1,21 @@
 //! Reading, indexing and decoding of AFP (MO:DCA) files, independent of any UI.
 
 pub mod anomaly;
+pub mod ebcdic;
 pub mod envelope;
 pub mod file;
 pub mod index;
 pub mod introducer;
 pub mod registry;
+pub mod tree;
 
 #[cfg(test)]
 mod testutil;
 
 pub use anomaly::{Anomaly, AnomalyKind};
+pub use ebcdic::CodePage;
 pub use envelope::Envelope;
 pub use file::AfpFile;
 pub use index::{Index, IndexBuilder, Progress, Record};
 pub use introducer::{Introducer, SfId, SfLayout};
+pub use tree::{Node, NodeId, RecIdx, Tree};

@@ -38,6 +38,28 @@ impl Rows {
         }
     }
 
+    pub fn row_of_record(&self, i: usize) -> usize {
+        // Anomaly k sits after `anomaly_rows[k] - k` records, which never decreases.
+        let (mut lo, mut hi) = (0, self.anomaly_rows.len());
+        while lo < hi {
+            let k = (lo + hi) / 2;
+            if self.anomaly_rows[k] - k <= i {
+                lo = k + 1;
+            } else {
+                hi = k;
+            }
+        }
+        i + lo
+    }
+
+    /// Record shown at `row`, or the one following an anomaly row (if any).
+    pub fn record_at(&self, row: usize) -> usize {
+        match self.get(row) {
+            Row::Record(i) => i,
+            Row::Anomaly(k) => self.anomaly_rows[k] - k,
+        }
+    }
+
     /// Next (or previous) row holding an anomaly, strictly after (before) `from`.
     pub fn find_anomaly(
         &self,
@@ -92,6 +114,7 @@ mod tests {
         let index = Index {
             records: vec![rec(0, 0), rec(9, 0), rec(30, 0)],
             anomalies: vec![anomaly(18), anomaly(30)],
+            ..Default::default()
         };
         let mut rows = Rows::default();
         rows.update(&index);
@@ -115,6 +138,7 @@ mod tests {
         let mut index = Index {
             records: vec![rec(0, 0)],
             anomalies: vec![anomaly(9)],
+            ..Default::default()
         };
         let mut rows = Rows::default();
         rows.update(&index);
@@ -125,6 +149,23 @@ mod tests {
     }
 
     #[test]
+    fn maps_records_to_rows() {
+        let index = Index {
+            records: vec![rec(0, 0), rec(9, 0), rec(30, 0)],
+            anomalies: vec![anomaly(0), anomaly(18), anomaly(30)],
+            ..Default::default()
+        };
+        let mut rows = Rows::default();
+        rows.update(&index);
+        for i in 0..3 {
+            assert_eq!(rows.get(rows.row_of_record(i)), Row::Record(i));
+        }
+        assert_eq!(rows.record_at(0), 0);
+        assert_eq!(rows.record_at(3), 2);
+        assert_eq!(rows.record_at(5), 2);
+    }
+
+    #[test]
     fn finds_index_and_layout_anomalies() {
         // Record 1 (9..19) claims padding, but its only data byte, 0x40, exceeds it.
         let mut data = vec![0u8; 28];
@@ -132,6 +173,7 @@ mod tests {
         let mut index = Index {
             records: vec![rec(0, 0), rec(9, Introducer::FLAG_PADDING), rec(19, 0)],
             anomalies: vec![anomaly(28)],
+            ..Default::default()
         };
         index.records[1].length = 9;
         let mut rows = Rows::default();

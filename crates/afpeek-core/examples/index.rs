@@ -21,6 +21,11 @@ fn main() -> std::io::Result<()> {
     println!("records:   {}", index.records.len());
     println!("anomalies: {}", index.anomalies.len());
     println!(
+        "nodes:     {} ({} pages)",
+        index.tree.len(),
+        index.tree.pages().len()
+    );
+    println!(
         "time:      {elapsed:.2?} ({:.0} MiB/s)",
         mib / elapsed.as_secs_f64()
     );

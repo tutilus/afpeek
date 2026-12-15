@@ -3,6 +3,7 @@
 use crate::anomaly::{Anomaly, AnomalyKind};
 use crate::envelope::{self, Envelope, RDW_LEN, rdw_span};
 use crate::introducer::{CARRIAGE_CONTROL, INTRODUCER_LEN, Introducer, SfId};
+use crate::tree::{RecIdx, Tree, TreeBuilder};
 
 /// One record of the file: a structured field, or a line of data (RDW envelope).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +43,9 @@ impl Record {
 #[derive(Debug, Default)]
 pub struct Index {
     pub records: Vec<Record>,
+    /// Sorted by offset.
     pub anomalies: Vec<Anomaly>,
+    pub tree: Tree,
 }
 
 impl Index {
@@ -61,6 +64,7 @@ impl Index {
     pub fn append(&mut self, chunk: Index) {
         self.records.extend(chunk.records);
         self.anomalies.extend(chunk.anomalies);
+        self.tree.append(chunk.tree);
     }
 }
 
@@ -91,6 +95,9 @@ pub struct IndexBuilder<'a> {
     data: &'a [u8],
     envelope: Envelope,
     pos: usize,
+    /// Records indexed so far.
+    records: RecIdx,
+    tree: TreeBuilder,
 }
 
 impl<'a> IndexBuilder<'a> {
@@ -99,6 +106,8 @@ impl<'a> IndexBuilder<'a> {
             data,
             envelope,
             pos: 0,
+            records: 0,
+            tree: TreeBuilder::default(),
         }
     }
 
@@ -113,14 +122,26 @@ impl<'a> IndexBuilder<'a> {
         }
     }
 
-    /// Indexes at least `budget_bytes` (or up to the end), appending to `out`.
+    /// Indexes at least `budget_bytes` (or up to the end), appending to `out`:
+    /// a fresh chunk, or the index built so far by this builder.
     pub fn advance(&mut self, budget_bytes: usize, out: &mut Index) -> Progress {
+        let base = self.tree.base(out);
         let stop = self.pos.saturating_add(budget_bytes).min(self.data.len());
+        let was_complete = self.progress().is_complete();
         while self.pos < stop {
+            let before = out.records.len();
             match self.envelope {
                 Envelope::Sf => self.next_sf(out),
                 Envelope::Rdw => self.next_rdw(out),
             }
+            if let Some(&rec) = out.records.get(before) {
+                self.tree.record(self.data, &rec, self.records, out, base);
+                self.records += 1;
+            }
+        }
+        if !was_complete && self.progress().is_complete() && self.records > 0 {
+            let end = self.data.len() as u64;
+            self.tree.finish(end, self.records - 1, out, base);
         }
         self.progress()
     }
@@ -235,7 +256,7 @@ fn push(out: &mut Index, pos: usize, kind: AnomalyKind) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{BPG, EPG, Padding, SfBuilder, rdw};
+    use crate::testutil::{BPG, EPG, NOP, Padding, SfBuilder, rdw};
 
     fn unrecognized(offset: u64, skipped: u64) -> Anomaly {
         Anomaly::new(offset, AnomalyKind::Unrecognized { skipped })
@@ -274,7 +295,7 @@ mod tests {
     #[test]
     fn resyncs_after_garbage() {
         let mut file = vec![0x00, 0x01, 0x02];
-        file.extend(SfBuilder::new(BPG).build());
+        file.extend(SfBuilder::new(NOP).build());
         let index = Index::build(&file);
         assert_eq!(index.records.len(), 1);
         assert_eq!(index.anomalies, vec![unrecognized(0, 3)]);
@@ -349,7 +370,7 @@ mod tests {
 
     #[test]
     fn rdw_allows_empty_line() {
-        let mut file = rdw(&SfBuilder::new(BPG).build());
+        let mut file = rdw(&SfBuilder::new(NOP).build());
         file.extend(rdw(b""));
         let index = Index::build_with(&file, Envelope::Rdw);
         assert!(index.anomalies.is_empty());

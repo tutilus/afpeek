@@ -4,7 +4,7 @@ Synthetic but realistic AFP files, produced by Apache FOP from `sample.fo`. They
 
 | File | Content |
 |---|---|
-| `sample.afp` | 0x5A stream, 4 pages, 205 structured fields, no anomaly. |
+| `sample.afp` | 0x5A stream, 4 pages, 205 structured fields, 30 Begin/End nodes, no anomaly. |
 | `sample-rdw.afp` | Same records behind RDWs, plus 2 line data records before the document (mixed document). |
 | `sample-damaged.afp` | `sample.afp` with the damages listed below. |
 
@@ -18,9 +18,9 @@ Synthetic but realistic AFP files, produced by Apache FOP from `sample.fo`. They
 
 1. Extension flag set on the first IMM: the extension length runs past the field (`BadExtension`).
 2. Padding flag set on the first NOP: the padding length exceeds the data (`BadPadding`).
-3. Second EPG removed: page 2 has no End.
+3. Second EPG removed: page 2 has no End (`MissingEnd`, found at the ENG that closes its page group).
 4. Seven stray bytes before BDT (`Unrecognized`).
-5. File truncated inside the final EDT (`BadLength`, then `Unrecognized`).
+5. File truncated inside the final EDT (`BadLength`, then `Unrecognized`, then `MissingEnd` for the document at the end of file).
 
 ## Regenerating
 

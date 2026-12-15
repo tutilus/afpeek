@@ -21,8 +21,8 @@ afpeek-core
 ├── introducer  Introducer, SfId, SfLayout
 ├── registry    SfDef, TripletDef, SfType, SfCategory, Spec: field descriptions
 ├── ebcdic      CodePage, decode()
-├── index       IndexBuilder, Index, Record, RecIdx
-├── tree        Tree, Node, NodeKind, NodeId: the hierarchy
+├── index       IndexBuilder, Index, Record
+├── tree        Tree, Node, NodeId, RecIdx: the hierarchy
 ├── decode      Decoded, Part, Role, Value: on-demand decoding
 ├── search      Query, Searcher, Hit
 └── anomaly     Anomaly, AnomalyKind
@@ -113,7 +113,7 @@ pub enum FieldType {
 
 ### ebcdic
 
-`CodePage` defaults to `Cp500`, with `Cp037` as an option; each is a 256-entry table. Later, triplet X'01' (Coded Graphic Character Set Global ID) will give the actual code page.
+`CodePage` defaults to `Cp500`, with `Cp037` as an option; each is a static 256-entry `char` table. `decode` converts bytes, `decode_printable` also replaces control characters and drops trailing spaces, for display. The AFPC references do not list code page contents: the tables come from the IBM CDRA mappings as shipped in Python's `cp500` and `cp037` codecs. Later, triplet X'01' (Coded Graphic Character Set Global ID) will give the actual code page.
 
 ### index: single incremental pass
 
@@ -132,7 +132,7 @@ impl<'a> IndexBuilder<'a> {
     /// Indexes at least `budget_bytes`, appending to `out`.
     pub fn advance(&mut self, budget_bytes: usize, out: &mut Index) -> Progress;
 }
-pub struct Index { pub records: Vec<Record>, pub anomalies: Vec<Anomaly> }
+pub struct Index { pub records: Vec<Record>, pub anomalies: Vec<Anomaly>, pub tree: Tree }
 impl Index {
     pub fn build(data: &[u8]) -> Self;                       // detect + index in one go
     pub fn append(&mut self, chunk: Index);
@@ -140,37 +140,49 @@ impl Index {
 }
 ```
 
-`advance` writes into a caller-provided `Index`, so the TUI's indexing thread sends each chunk through a channel and the UI appends it: the index is never held twice.
+`advance` writes into a caller-provided `Index`, so the TUI's indexing thread sends each chunk through a channel and the UI appends it: the index is never held twice. That `Index` is either a fresh chunk or the one the builder has filled so far. Record and node numbers are global across chunks, and a chunk carries the closing of nodes sent earlier, applied by `append`. Anomalies stay sorted by offset across chunks.
 
 The indexing pass:
 
 - records each record;
 - resynchronizes after unrecognized bytes and records an anomaly: next `0x5A` in a stream; under RDW, next valid RDW structured field followed by another valid record (to avoid false positives);
-- later (step 4), builds the hierarchy with a Begin/End stack, reading the 8-byte name of Begin fields on the way.
+- builds the hierarchy with a Begin/End stack, reading the 8-byte name of Begin fields on the way (see tree).
 
-**Performance and memory.** Measured on synthetic files (`cargo run --release -p afpeek-core --example index -- file.afp`): about 1.8 GB/s from the page cache, for both envelopes. A record costs 16 bytes: a 4 GB file with 200-byte fields on average holds about 20 million of them, i.e. roughly 320 MB of index. If needed, the ID could be stored on 2 bytes when it starts with `D3`, bringing a record down to 12 bytes.
+**Performance and memory.** Measured with `cargo run --release -p afpeek-core --example index -- file.afp`, from the page cache: about 4.7 GB/s on `sample.afp` repeated to 620 MB, and 400 MB/s on a worst case of 17-byte fields where 6 records in 7 are a Begin or an End (17 million records, 7 million nodes; 930 MB/s without the tree). A record costs 16 bytes: a 4 GB file with 200-byte fields on average holds about 20 million of them, i.e. roughly 320 MB of index. A node costs 36 bytes. If needed, the ID could be stored on 2 bytes when it starts with `D3`, bringing a record down to 12 bytes.
 
 ### tree: the hierarchy
 
 ```rust
+pub type RecIdx = u32;   // position in Index::records
+pub type NodeId = u32;   // position in Tree::nodes
+
 pub struct Node {
-    pub kind: NodeKind,
+    pub id: SfId,                    // the Begin's ID; its category gives the kind
     pub name: Option<[u8; 8]>,       // raw EBCDIC, decoded for display only
-    pub begin: RecIdx,
-    pub end: Option<RecIdx>,         // None if the End is missing (with an anomaly)
     pub parent: Option<NodeId>,
-}
-pub enum NodeKind {
-    PrintFile, ResourceGroup, Resource, Document, PageGroup, Page,
-    ActiveEnvironmentGroup, Overlay, PageSegment, Object(ObjectKind), Other(SfId),
+    pub begin: RecIdx,
+    pub last: Option<RecIdx>,        // last record inside, End included; None while open
+    pub has_end: bool,               // false if the End is missing
 }
 impl Tree {
     pub fn pages(&self) -> &[NodeId];                     // "go to page N"
+    pub fn page_number(&self, id: NodeId) -> Option<usize>;
     pub fn node_of(&self, rec: RecIdx) -> Option<NodeId>; // breadcrumb for the current position
+    pub fn ancestors(&self, id: NodeId) -> impl Iterator<Item = NodeId>;
+    pub fn subtree_end(&self, id: NodeId) -> NodeId;      // first node after the descendants
 }
 ```
 
-Nodes live in a flat `Vec`, each pointing to its parent. An End without a matching Begin, or a Begin never closed, yields an anomaly, but the tree is still built.
+Nodes live in a flat `Vec` in document order (preorder), each pointing to its parent, so a node's descendants are contiguous and found by binary search on `begin`. No kind enum: the Begin's category (`SfCategory`) and the registry say what a node is.
+
+Every Begin and End field, in MO:DCA, FOCA and Line Data alike, carries its token name in bytes 0–7 (MO:DCA ch. 5, FOCA p. 125, Line Data p. 69). An End normally names its Begin, or gives X'FFFF' to match any (MO:DCA p. 34). Names are not compared yet: an FQN triplet can replace them, so this waits for triplet decoding.
+
+Damaged nesting is reported, never fatal, and anomalies are placed where the indexing pass detects them, so they stay sorted by offset:
+
+- an End closes the innermost open Begin of its category; Begins opened since then are closed just before it with `MissingEnd`;
+- an End with no open Begin of its category yields `UnmatchedEnd` and is ignored;
+- a Begin of the same category as the innermost open node closes it with `MissingEnd` (a page inside a page means its EPG is missing), except for page groups, which may nest (MO:DCA BNG, p. 151);
+- Begins still open at the end of the file are closed there with `MissingEnd`.
 
 ### decode: on-demand decoding
 
@@ -217,7 +229,7 @@ pub struct Hit { pub rec: RecIdx, pub range: Range<u64> }
 
 ### anomaly
 
-`Anomaly { offset: u64, kind: AnomalyKind }` is shared by the envelope, index, tree and decoder, and displays as a short English message. The TUI lists index anomalies as red rows at their offset, marks records whose layout is inconsistent, and jumps between them with `n`/`N`. Example kinds: `Unrecognized`, `BadLength`, `UnmatchedEnd`, `MissingEnd`, `BadExtension`, `BadPadding`, `BadTriplet`.
+`Anomaly { offset: u64, kind: AnomalyKind }` is shared by the envelope, index, tree and decoder, and displays as a short English message. The TUI lists index anomalies as red rows at their offset, marks records whose layout is inconsistent and nodes without End, and jumps between them with `n`/`N`. Kinds so far: `Unrecognized`, `BadLength`, `BadExtension`, `BadPadding`, `MissingEnd`, `UnmatchedEnd`; later `BadTriplet`.
 
 ## Planned, not built yet
 
@@ -238,7 +250,7 @@ pub struct Hit { pub rec: RecIdx, pub range: Range<u64> }
 1. ~~**Registry, first version**: names of all SFs and triplets, `SfType`, `SfCategory`; acronym and name in the TUI.~~ Done.
 2. ~~**`SfLayout` and the test builder**: extension and padding, with their anomalies; the index moves to `Record` and the shared `Anomaly` type.~~ Done.
 3. ~~**Envelope and incremental index**: `detect`, the RDW variant, `IndexBuilder::advance`, indexing in a TUI thread with a progress bar.~~ Done.
-4. **Hierarchy**: the Begin/End stack in the indexing pass, EBCDIC names (`ebcdic`), the tree in the TUI and "go to page N".
+4. ~~**Hierarchy**: the Begin/End stack in the indexing pass, EBCDIC names (`ebcdic`), the tree in the TUI and "go to page N".~~ Done.
 5. **Decoding**: `decode` and generic triplets, then the full syntax of a first set of fields (BDT, BPG, BRS, IPS, MCF, MPS, IOB, BNG…). In the TUI, the hex view with boxes, the synchronized decoded view and the info sheet.
    The hex view can label each part under its bytes, for instance for an RDW record:
    ```
