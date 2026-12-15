@@ -109,7 +109,8 @@ enum Focus {
 }
 
 impl Focus {
-    const ORDER: [Focus; 4] = [Focus::Tree, Focus::Records, Focus::Hex, Focus::Parts];
+    /// Z order on screen: tree, records, then decoded parts, hex.
+    const ORDER: [Focus; 4] = [Focus::Tree, Focus::Records, Focus::Parts, Focus::Hex];
 
     fn cycle(self, forward: bool) -> Focus {
         let i = Self::ORDER.iter().position(|&f| f == self).unwrap_or(0);
@@ -1008,20 +1009,21 @@ mod tests {
         let mut app = app(file.bytes());
         let mut seen = vec![app.focus];
         for _ in 0..4 {
-            app.focus = app.focus.cycle(true);
+            app.handle_key(KeyCode::Tab);
             seen.push(app.focus);
         }
+        // Z order: tree, records on the first row, decoded parts, hex on the second.
         assert_eq!(
             seen,
             [
                 Focus::Records,
-                Focus::Hex,
                 Focus::Parts,
+                Focus::Hex,
                 Focus::Tree,
                 Focus::Records
             ]
         );
-        assert_eq!(Focus::Tree.cycle(false), Focus::Parts);
+        assert_eq!(Focus::Tree.cycle(false), Focus::Hex);
         app.records_key(KeyCode::Enter);
         assert_eq!(app.focus, Focus::Parts);
     }
