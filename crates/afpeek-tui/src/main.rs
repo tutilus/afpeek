@@ -62,6 +62,10 @@ fn main() -> Result<()> {
         println!("{}", config::USAGE);
         return Ok(());
     }
+    if args.version {
+        println!("afpeek {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if args.print_config {
         print!("{}", config::EXAMPLE);
         return Ok(());

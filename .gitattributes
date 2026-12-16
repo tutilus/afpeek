@@ -1,0 +1,4 @@
+# Keep samples byte-exact on every platform (no line ending conversion).
+*.afp binary
+*.psg binary
+*.png binary

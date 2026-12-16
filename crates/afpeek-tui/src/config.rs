@@ -3,7 +3,10 @@
 //! A bad file never stops afpeek: each wrong setting is reported and keeps its
 //! default, the others still apply.
 
-use std::path::{Path, PathBuf};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 
 use afpeek_core::{Case, CodePage};
 
@@ -61,12 +64,9 @@ impl Config {
         }
     }
 
-    /// `$XDG_CONFIG_HOME/afpeek/config.toml`, or under `~/.config`.
+    /// `afpeek/config.toml` under the directory given by [`config_dir`].
     pub fn default_path() -> Option<PathBuf> {
-        let dir = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|d| !d.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+        let dir = config_dir(|name| std::env::var_os(name), cfg!(windows))?;
         Some(dir.join("afpeek").join("config.toml"))
     }
 
@@ -148,11 +148,20 @@ fn parse_text_column(name: &str) -> Option<bool> {
     }
 }
 
+/// `$XDG_CONFIG_HOME`, then `%APPDATA%` on Windows, then `~/.config`; empty variables are ignored.
+fn config_dir(var: impl Fn(&str) -> Option<OsString>, windows: bool) -> Option<PathBuf> {
+    let var = |name| var(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    var("XDG_CONFIG_HOME")
+        .or_else(|| windows.then(|| var("APPDATA")).flatten())
+        .or_else(|| var("HOME").map(|h| h.join(".config")))
+}
+
 pub const USAGE: &str = "\
 usage: afpeek [options] <file.afp>
 
 options:
-  --config <path>        configuration file (default: ~/.config/afpeek/config.toml)
+  --config <path>        configuration file (default: ~/.config/afpeek/config.toml,
+                         %APPDATA%\\afpeek\\config.toml on Windows)
   --no-config            ignore the configuration file
   --print-config         print an example configuration and exit
   --case <mode>          smart, sensitive or insensitive
@@ -160,6 +169,7 @@ options:
   --text <encoding>      hex view text column: ebcdic or ascii
   --view <name>          view at startup: overview, navigate or inspect
   --max-matches <n>      matches kept per search
+  -V, --version          print the version and exit
   -h, --help             this help";
 
 /// What the command line asks for.
@@ -169,6 +179,7 @@ pub struct Args {
     /// `Some(None)`: `--no-config`.
     pub config: Option<Option<PathBuf>>,
     pub help: bool,
+    pub version: bool,
     pub print_config: bool,
     /// Settings given as options, applied over the file's.
     overrides: Vec<(String, String)>,
@@ -192,6 +203,7 @@ impl Args {
             };
             match name.as_str() {
                 "-h" | "--help" => out.help = true,
+                "-V" | "--version" => out.version = true,
                 "--print-config" => out.print_config = true,
                 "--no-config" => out.config = Some(None),
                 "--config" => out.config = Some(Some(PathBuf::from(value()?))),
@@ -334,6 +346,26 @@ mod tests {
     }
 
     #[test]
+    fn config_dir_by_platform() {
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                vars.iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, v)| OsString::from(v))
+            }
+        };
+        let all = env(&[("XDG_CONFIG_HOME", "x"), ("APPDATA", "a"), ("HOME", "h")]);
+        assert_eq!(config_dir(all, true), Some(PathBuf::from("x")));
+        let no_xdg = env(&[("XDG_CONFIG_HOME", ""), ("APPDATA", "a"), ("HOME", "h")]);
+        assert_eq!(config_dir(no_xdg, true), Some(PathBuf::from("a")));
+        assert_eq!(
+            config_dir(no_xdg, false),
+            Some(Path::new("h").join(".config"))
+        );
+        assert_eq!(config_dir(env(&[]), true), None);
+    }
+
+    #[test]
     fn command_line() {
         let parsed = args(&[
             "--text",
@@ -365,5 +397,6 @@ mod tests {
             Err("invalid --code-page cp1047".into())
         );
         assert!(args(&["-h"]).unwrap().help);
+        assert!(args(&["--version"]).unwrap().version);
     }
 }
