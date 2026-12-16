@@ -93,7 +93,7 @@ Settings are read from `~/.config/afpeek/config.toml` (or `$XDG_CONFIG_HOME/afpe
 
 ## Roadmap
 
-After 1.0, in order: a compact hex view without the boxes, the syntax of the remaining structured fields and triplets, a CLI, then editing AFP files and extracting parts (pages, resources). Also planned: a Resources tab linking each reference to its resource, rendering pages and resources, and an MCP server for AI-driven AFP handling.
+After 1.0, in order: a compact hex view without the boxes, the syntax of the remaining structured fields and triplets, a CLI, editing AFP files within the constraints of each field (lengths recomputed when data is added) and extracting parts (pages, resources), then visualizing blocks (images, graphics, bar codes, font characters). Also planned: a Resources tab linking each reference to its resource, rendering whole pages, and an MCP server for AI-driven AFP handling.
 
 ## Development
 

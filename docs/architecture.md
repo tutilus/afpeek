@@ -345,9 +345,9 @@ view = "overview"       # overview, navigate, inspect: view at startup
 - **Segmented fields** (flag bit 2, MO:DCA ch. 3 p. 24): one parameter spread over consecutive structured fields. The index flags them; reassembly comes with the OCA decoders that need it.
 - **More OCA decoders** (after PTOCA, IOCA, GOCA and BCOCA; FOCA fonts are structured fields): submodules of `decode`, selected by `SfSyntax::content`. They also produce `Part`s, so they show up as boxes with no extra UI code. The descriptors (PTD, IDD, GDD) carry OCA data too.
 - **Text encoding from fonts**: PTOCA code points follow the active coded font (SCFL local ID, mapped by the MCF to a code page, possibly double-byte or Unicode). Resolving it needs the page's environment, so it waits until the decoder can see beyond the record.
-- **Editing**: the mmap is never modified. Changes will be a list of replacements overlaid on the file, and a writer will recompute lengths.
+- **Editing** (step 14): the mmap is never modified. Changes will be a list of replacements overlaid on the file, checked against each field's constraints, and a writer will recompute the lengths that enclose them.
 - **Extraction**: writing a `Node`'s byte ranges (a page, a resource) through the same writer.
-- **Rendering**: a separate crate, `afpeek-render`, because of its heavy dependencies.
+- **Rendering**: a separate crate, `afpeek-render`, because of its heavy dependencies: blocks first (step 15), whole pages later.
 
 ## Tests
 
@@ -390,8 +390,9 @@ Versions follow [Semantic Versioning](https://semver.org) and are driven by [rel
 11. **Compact hex view**: a key toggles the labeled boxes under the bytes, so that without them each row of bytes takes one line and more of the record fits on screen; bytes keep their color by role, and the cursor, the selected part and match highlights work the same. Its initial state is a `config.toml` setting with a matching command-line option.
 12. **Registry beyond the sample**: the syntax of the remaining MO:DCA structured fields and triplets, then Line Data ones (and FNG, FNN details), checked on real files from `tests/data/private/`.
 13. **CLI** (`afpeek-cli`): index, tree, decode and search from the command line, with the shared query syntax and configuration.
-14. **Editing and extraction**: replacements overlaid on the file, a writer recomputing lengths, extraction of a page or a resource through it.
+14. **Editing and extraction**: edits go through the decoded structure, never as blind bytes. Each field is edited according to its definition and the constraints the references give it: type, length, range of values, documented codes and bits, reserved fields kept at zero, mandatory fields kept; triplets and repeating groups according to their syntax. A value breaking a constraint is refused, or kept as an anomaly when the user forces it. Adding or removing data (a triplet, a group, text) changes the sizes that hold it: the writer recomputes the record's length in its introducer, and the lengths and counts that enclose the change (triplet length, repeating group length, control sequence and self-defining field lengths, RDW), within the maximum the references set. Edits are replacements overlaid on the file, which is never modified: the result is written to a new file. Extraction writes a page or a resource through the same writer. Prerequisite: the registry carries each field's range (the Range column of the syntax tables, not transcribed yet) and which field holds the length or count of which part.
+15. **Visualizing blocks**: some blocks shown as what they draw, rather than as bytes: images (IOCA), graphics (GOCA), bar codes (BCOCA), font characters (FOCA), in a panel or exported to a file. In `afpeek-render`, because of its dependencies.
 
 After v1: a **Resources** tab in the List (name, type, inline or external, uses), which needs each reference (MCF, IPS, IPO, IOB) linked to its resource and prepares extraction.
 
-v1 is released after step 10, with Linux and Windows binaries attached to GitHub releases, versions and changelog by release-please, CI on both platforms, the configuration file under `%APPDATA%` on Windows and `--version` (see Releases). The MCP server and rendering remain unordered.
+v1 is released after step 10, with Linux and Windows binaries attached to GitHub releases, versions and changelog by release-please, CI on both platforms, the configuration file under `%APPDATA%` on Windows and `--version` (see Releases). The MCP server and the rendering of whole pages remain unordered.
