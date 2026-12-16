@@ -279,6 +279,7 @@ impl<'a> App<'a> {
             KeyCode::BackTab => self.focus = self.view.cycle(self.focus, false),
             KeyCode::Char('p') => self.prompt = Some((PromptKind::Page, String::new())),
             KeyCode::Char('/') => self.prompt = Some((PromptKind::Search, String::new())),
+            KeyCode::Char('*') => self.search_type(),
             KeyCode::Char('n') => self.next_hit(true),
             KeyCode::Char('N') => self.next_hit(false),
             KeyCode::Char('a') => self.next_anomaly(true),
@@ -416,6 +417,15 @@ impl<'a> App<'a> {
                 self.sync_tree();
             }
             None => self.message = Some("No more anomalies".into()),
+        }
+    }
+
+    /// `*`: searches the type of the selected record, as vim's `*` searches the
+    /// word under the cursor; the match shown is the next record of that type.
+    fn search_type(&mut self) {
+        match self.current_record() {
+            Some(r) => self.start_search(type_query(self.index.records[r as usize].id)),
+            None => self.message = Some("No record selected".into()),
         }
     }
 
@@ -1036,12 +1046,13 @@ impl<'a> App<'a> {
 
 /// Keys of the `?` popup: those valid anywhere, then those of the view's panels.
 fn help_lines(view: View) -> Vec<Line<'static>> {
-    const GLOBAL: [(&str, &str); 11] = [
+    const GLOBAL: [(&str, &str); 12] = [
         ("1 2 3", "views: Overview, Navigate, Inspect"),
         ("Enter Esc", "down, up a level"),
         ("Tab S-Tab", "next, previous panel"),
         ("z", "zoom the panel (Esc to leave)"),
         ("/", "search"),
+        ("*", "search the selected record's type"),
         ("n N", "next, previous match"),
         ("a A", "next, previous anomaly"),
         ("p", "go to page"),
@@ -1070,6 +1081,18 @@ fn help_lines(view: View) -> Vec<Line<'static>> {
         lines.extend(keys.iter().map(|&(k, w)| key(k, w)));
     }
     lines
+}
+
+/// `sf:` query for records of type `id`: its acronym when it names `id` back,
+/// else its hex ID (unregistered types, line data).
+fn type_query(id: SfId) -> String {
+    let acronym = registry::sf(id)
+        .map(|d| d.acronym)
+        .filter(|a| registry::sf_by_acronym(a).is_some_and(|d| d.id == id));
+    match acronym {
+        Some(a) => format!("sf:{a}"),
+        None => format!("sf:{id}"),
+    }
 }
 
 fn summary_row(name: &str, value: String) -> Line<'static> {
@@ -2142,5 +2165,53 @@ mod tests {
         assert_eq!((app.view, app.focus), (View::Inspect, Panel::Fields));
         let rec = app.current_record().unwrap() as usize;
         assert_eq!(rec, app.rows.record_at(app.rows.row_of_anomaly(1)));
+    }
+
+    #[test]
+    fn star_searches_the_type_of_the_selected_record() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        app.set_view(View::Navigate);
+        app.focus = Panel::List;
+        let nop = registry::sf_by_acronym("NOP").unwrap().id;
+        let nops: Vec<u32> = (0..app.index.records.len() as u32)
+            .filter(|&r| app.index.records[r as usize].id == nop)
+            .collect();
+        assert!(nops.len() > 1);
+        select(&mut app, "NOP");
+        app.handle_key(KeyCode::Char('*'));
+        let search = app.search.as_ref().unwrap();
+        assert_eq!(search.input, "sf:NOP");
+        assert_eq!(search.hits.len(), nops.len());
+        // As vim's `*`: on to the next one.
+        assert_eq!(app.current_record(), Some(nops[1]));
+
+        assert_eq!(type_query(SfId([0xD3, 0xA8, 0xAF])), "sf:BPG");
+        assert_eq!(type_query(SfId([0xD3, 0xB1, 0x8A])), "sf:MCF-1");
+        assert_eq!(type_query(SfId([0xD3, 0x01, 0x02])), "sf:D30102");
+        assert_eq!(type_query(SfId::LINE_DATA), "sf:000000");
+    }
+
+    #[test]
+    fn star_finds_line_data() {
+        let file = sample_named("sample-rdw.afp");
+        let mut app = app(file.bytes());
+        let lines = app
+            .index
+            .records
+            .iter()
+            .filter(|r| r.is_line_data())
+            .count();
+        let line = app
+            .index
+            .records
+            .iter()
+            .position(|r| r.is_line_data())
+            .unwrap();
+        app.selected = app.rows.row_of_record(line);
+        app.handle_key(KeyCode::Char('*'));
+        let search = app.search.as_ref().unwrap();
+        assert_eq!(search.input, "sf:000000");
+        assert_eq!(search.hits.len(), lines);
     }
 }
