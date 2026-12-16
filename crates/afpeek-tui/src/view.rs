@@ -13,7 +13,7 @@ use ratatui::{
 pub enum Panel {
     Summary,
     Tree,
-    Records,
+    List,
     Fields,
     Info,
     Hex,
@@ -24,7 +24,7 @@ impl Panel {
         match self {
             Panel::Summary => "Summary",
             Panel::Tree => "Tree",
-            Panel::Records => "Records",
+            Panel::List => "List",
             Panel::Fields => "Fields",
             Panel::Info => "Info",
             Panel::Hex => "Hex",
@@ -84,7 +84,7 @@ impl View {
     pub fn home(self) -> Panel {
         match self {
             View::Overview => Panel::Tree,
-            View::Navigate => Panel::Records,
+            View::Navigate => Panel::List,
             View::Inspect => Panel::Fields,
         }
     }
@@ -93,8 +93,8 @@ impl View {
     pub fn panels(self) -> &'static [Panel] {
         match self {
             View::Overview => &[Panel::Summary, Panel::Tree],
-            View::Navigate => &[Panel::Tree, Panel::Records],
-            View::Inspect => &[Panel::Records, Panel::Fields, Panel::Info, Panel::Hex],
+            View::Navigate => &[Panel::Tree, Panel::List],
+            View::Inspect => &[Panel::List, Panel::Fields, Panel::Info, Panel::Hex],
         }
     }
 
@@ -136,7 +136,7 @@ impl View {
                 let [tree, records] =
                     Layout::horizontal([Constraint::Percentage(30), Constraint::Min(1)])
                         .areas(area);
-                vec![(Panel::Tree, tree), (Panel::Records, records)]
+                vec![(Panel::Tree, tree), (Panel::List, records)]
             }
             View::Inspect => {
                 // The hex view takes the width: its rows hold a multiple of 8 bytes.
@@ -150,7 +150,7 @@ impl View {
                 ])
                 .areas(left);
                 vec![
-                    (Panel::Records, records),
+                    (Panel::List, records),
                     (Panel::Fields, fields),
                     (Panel::Info, info),
                     (Panel::Hex, hex),
@@ -263,7 +263,7 @@ mod tests {
         assert_eq!(View::Inspect.up(), Some(View::Navigate));
         assert_eq!(View::Navigate.up(), Some(View::Overview));
         assert_eq!(View::Overview.up(), None);
-        assert_eq!(View::Overview.showing(Panel::Records), View::Navigate);
+        assert_eq!(View::Overview.showing(Panel::List), View::Navigate);
         assert_eq!(View::Navigate.showing(Panel::Fields), View::Inspect);
         assert_eq!(View::Inspect.showing(Panel::Tree), View::Navigate);
         assert_eq!(View::Inspect.showing(Panel::Hex), View::Inspect);
@@ -276,11 +276,11 @@ mod tests {
     #[test]
     fn tab_goes_round_the_view() {
         let v = View::Inspect;
-        assert_eq!(v.cycle(Panel::Records, true), Panel::Fields);
+        assert_eq!(v.cycle(Panel::List, true), Panel::Fields);
         assert_eq!(v.cycle(Panel::Fields, true), Panel::Info);
         assert_eq!(v.cycle(Panel::Info, true), Panel::Hex);
-        assert_eq!(v.cycle(Panel::Hex, true), Panel::Records);
-        assert_eq!(v.cycle(Panel::Records, false), Panel::Hex);
+        assert_eq!(v.cycle(Panel::Hex, true), Panel::List);
+        assert_eq!(v.cycle(Panel::List, false), Panel::Hex);
         assert_eq!(View::Overview.cycle(Panel::Tree, true), Panel::Summary);
         // A panel the view does not show: back to its home.
         assert_eq!(View::Overview.cycle(Panel::Hex, true), Panel::Tree);

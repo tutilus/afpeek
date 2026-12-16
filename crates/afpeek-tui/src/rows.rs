@@ -52,6 +52,17 @@ impl Rows {
         i + lo
     }
 
+    pub fn row_of_anomaly(&self, k: usize) -> usize {
+        self.anomaly_rows[k]
+    }
+
+    /// Last index anomaly at `row` or above it.
+    pub fn anomaly_up_to(&self, row: usize) -> Option<usize> {
+        self.anomaly_rows
+            .partition_point(|&r| r <= row)
+            .checked_sub(1)
+    }
+
     /// Record shown at `row`, or the one following an anomaly row (if any).
     pub fn record_at(&self, row: usize) -> usize {
         match self.get(row) {
@@ -131,6 +142,10 @@ mod tests {
                 Row::Record(2)
             ]
         );
+        assert_eq!(rows.row_of_anomaly(1), 3);
+        assert_eq!(rows.anomaly_up_to(1), None);
+        assert_eq!(rows.anomaly_up_to(2), Some(0));
+        assert_eq!(rows.anomaly_up_to(4), Some(1));
     }
 
     #[test]

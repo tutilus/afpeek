@@ -5,6 +5,7 @@
 
 mod config;
 mod detail;
+mod list;
 mod rows;
 mod tree_view;
 mod view;
@@ -26,6 +27,7 @@ use anyhow::{Context, Result};
 use config::{Args, Config};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use detail::{Detail, TextColumn};
+use list::ListTab;
 use ratatui::{
     DefaultTerminal, Frame,
     layout::{Constraint, Flex, Layout, Rect},
@@ -35,7 +37,7 @@ use ratatui::{
 };
 use rows::{Row, Rows, layout_anomalies};
 use tree_view::TreeView;
-use view::{Panel, TextScroll, View, scroll_arrows, scroll_indicator};
+use view::{Panel, TextScroll, View, scroll_arrows};
 
 /// Shown in the status bar when no record is selected.
 const HINT: &str = "?: keys  1 2 3: views  /: search  p: page  q: quit";
@@ -156,10 +158,15 @@ struct App<'a> {
     zoom: bool,
     /// Keys popup (`?`), closed by any key.
     help: bool,
-    /// Selected row of the record list.
+    /// Selected row of the Records tab: the selected record.
     selected: usize,
-    /// First row shown in the record list.
+    /// First row shown in the Records tab.
     top: usize,
+    list_tab: ListTab,
+    /// First row shown in the Matches and Anomalies tabs; their selection is
+    /// the current match and the anomaly at or above the selected row.
+    matches_top: usize,
+    anomalies_top: usize,
     tree_view: TreeView,
     /// The selected record, decoded when it changes.
     detail: Option<Detail>,
@@ -194,6 +201,9 @@ impl<'a> App<'a> {
             help: false,
             selected: 0,
             top: 0,
+            list_tab: ListTab::default(),
+            matches_top: 0,
+            anomalies_top: 0,
             tree_view: TreeView::default(),
             detail: None,
             prompt: None,
@@ -281,7 +291,7 @@ impl<'a> App<'a> {
 
     fn key(&mut self, code: KeyCode) {
         match self.focus {
-            Panel::Records => self.records_key(code),
+            Panel::List => self.list_key(code),
             Panel::Tree => self.tree_key(code),
             Panel::Fields | Panel::Hex | Panel::Info => {
                 self.sync_detail();
@@ -338,23 +348,54 @@ impl<'a> App<'a> {
         }
     }
 
-    fn records_key(&mut self, code: KeyCode) {
-        let last = self.rows.len(&self.index).saturating_sub(1);
-        let sel = self.selected;
-        self.selected = match code {
-            KeyCode::Down | KeyCode::Char('j') => sel + 1,
-            KeyCode::Up | KeyCode::Char('k') => sel.saturating_sub(1),
-            KeyCode::PageDown => sel + 20,
-            KeyCode::PageUp => sel.saturating_sub(20),
-            KeyCode::Home | KeyCode::Char('g') => 0,
-            KeyCode::End | KeyCode::Char('G') => last,
+    /// `[` `]` switch tabs, Enter shows the record of the selected row.
+    fn list_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Char('[') => self.list_tab = self.list_tab.next(false),
+            KeyCode::Char(']') => self.list_tab = self.list_tab.next(true),
             KeyCode::Enter => {
+                // The tab's row, even if the record selection moved since.
+                match self.list_tab {
+                    ListTab::Records => {}
+                    ListTab::Matches => {
+                        if let Some(i) = self.search.as_ref().and_then(|s| s.current) {
+                            self.go_to_hit(i);
+                        }
+                    }
+                    ListTab::Anomalies => {
+                        if let Some(k) = self.rows.anomaly_up_to(self.selected) {
+                            self.select_anomaly(k);
+                        }
+                    }
+                }
                 self.show(Panel::Fields);
-                sel
             }
-            _ => sel,
+            _ => match self.list_tab {
+                ListTab::Records => {
+                    let len = self.rows.len(&self.index);
+                    if let Some(row) = list::step(code, Some(self.selected), len) {
+                        self.selected = row;
+                        self.sync_tree();
+                    }
+                }
+                ListTab::Matches => {
+                    let Some(search) = &self.search else { return };
+                    if let Some(i) = list::step(code, search.current, search.hits.len()) {
+                        self.go_to_hit(i);
+                    }
+                }
+                ListTab::Anomalies => {
+                    let current = self.rows.anomaly_up_to(self.selected);
+                    if let Some(k) = list::step(code, current, self.index.anomalies.len()) {
+                        self.select_anomaly(k);
+                    }
+                }
+            },
         }
-        .min(last);
+    }
+
+    fn select_anomaly(&mut self, k: usize) {
+        self.selected = self.rows.row_of_anomaly(k);
         self.sync_tree();
     }
 
@@ -541,7 +582,7 @@ impl<'a> App<'a> {
                     view.select(tree, parent);
                 }
             }
-            KeyCode::Enter => self.show(Panel::Records),
+            KeyCode::Enter => self.show(Panel::List),
             _ => {}
         }
         if let Some(node) = self.tree_view.selected() {
@@ -643,14 +684,40 @@ impl<'a> App<'a> {
         line
     }
 
+    fn anomaly_line(&self, k: usize, compact: bool) -> Line<'static> {
+        let a = &self.index.anomalies[k];
+        let width = if compact { 9 } else { 11 };
+        Line::from(format!(" {:>width$X}  !! {}", a.offset, a.kind)).fg(Color::Red)
+    }
+
+    /// Where match `i` starts, and the record holding it.
+    fn match_line(&self, i: usize, compact: bool) -> Line<'static> {
+        let Some(hit) = self.search.as_ref().and_then(|s| s.hits.get(i)) else {
+            return Line::default();
+        };
+        let width = if compact { 9 } else { 11 };
+        let what = match hit.rec {
+            Some(r) => {
+                let rec = &self.index.records[r as usize];
+                let acronym = if rec.is_line_data() {
+                    "LIN"
+                } else {
+                    registry::sf(rec.id).map_or("?", |d| d.acronym)
+                };
+                format!("{acronym:<4} {}", registry::display_name(rec.id))
+            }
+            None => "between records".to_owned(),
+        };
+        Line::from(vec![
+            Span::from("●").fg(Color::Yellow),
+            Span::from(format!("{:>width$X}  {what}", hit.range.start)),
+        ])
+    }
+
     /// `compact`: offset, acronym and name only, for a narrow list.
     fn record_line(&self, row: usize, compact: bool) -> Line<'static> {
         match self.rows.get(row) {
-            Row::Anomaly(k) => {
-                let a = &self.index.anomalies[k];
-                let width = if compact { 9 } else { 11 };
-                Line::from(format!(" {:>width$X}  !! {}", a.offset, a.kind)).fg(Color::Red)
-            }
+            Row::Anomaly(k) => self.anomaly_line(k, compact),
             Row::Record(i) => {
                 let rec = &self.index.records[i];
                 let found = self
@@ -721,7 +788,7 @@ impl<'a> App<'a> {
         Line::from(text)
     }
 
-    fn block(&self, title: String, panel: Panel) -> Block<'static> {
+    fn block(&self, title: impl Into<Line<'static>>, panel: Panel) -> Block<'static> {
         let block = Block::bordered().title(title);
         if self.focus == panel {
             block.border_style(Style::new().fg(Color::Cyan))
@@ -752,7 +819,7 @@ impl<'a> App<'a> {
             match panel {
                 Panel::Summary => self.draw_summary(frame, area),
                 Panel::Tree => self.draw_tree(frame, area),
-                Panel::Records => self.draw_records(frame, area),
+                Panel::List => self.draw_list(frame, area),
                 Panel::Fields | Panel::Info | Panel::Hex => {}
             }
         }
@@ -905,33 +972,65 @@ impl<'a> App<'a> {
         );
     }
 
-    fn draw_records(&mut self, frame: &mut Frame, area: Rect) {
-        // Build visible rows only: the index may hold millions of entries.
-        let height = (area.height.saturating_sub(2) as usize).max(1);
-        let len = self.rows.len(&self.index);
-        // Scroll just enough to show the selection, without leaving empty rows at the end.
-        self.top = self
-            .top
-            .clamp(self.selected.saturating_sub(height - 1), self.selected)
-            .min(len.saturating_sub(height));
-        let start = self.top;
-        let end = (start + height).min(len);
+    /// The List: the current tab's rows, the visible ones only (the index may
+    /// hold millions of entries).
+    fn draw_list(&mut self, frame: &mut Frame, area: Rect) {
         // Below this, the full line would show little more than the offset.
         let compact = area.width < 80;
-        let items: Vec<Line> = (start..end)
-            .map(|row| self.record_line(row, compact))
-            .collect();
-        let title = format!(
-            " Records — {} records, {} anomalies ",
-            self.index.records.len(),
-            self.index.anomalies.len()
-        );
-        let block = scroll_indicator(self.block(title, Panel::Records), start, height, len);
-        let list = List::new(items)
-            .block(block)
-            .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
-        let mut view = ListState::default().with_selected(Some(self.selected - start));
-        frame.render_stateful_widget(list, area, &mut view);
+        let matches = self.search.as_ref().map_or(0, |s| s.hits.len());
+        let counts = [
+            self.index.records.len().to_string(),
+            matches.to_string(),
+            self.index.anomalies.len().to_string(),
+        ];
+        let title = list::title(self.list_tab, counts, area.width);
+        let block = self.block(title, Panel::List);
+        match self.list_tab {
+            ListTab::Records => {
+                let rows = list::Rows {
+                    len: self.rows.len(&self.index),
+                    selected: Some(self.selected),
+                    line: |row| self.record_line(row, compact),
+                    header: None,
+                    empty: " No records yet",
+                };
+                self.top = list::draw(frame, area, block, self.top, rows);
+            }
+            ListTab::Matches => {
+                let search = self.search.as_ref();
+                let empty = match search {
+                    None => " No search: / to start one",
+                    Some(s) if s.is_complete() => " No match",
+                    Some(_) => " Searching…",
+                };
+                let rows = list::Rows {
+                    len: matches,
+                    selected: search.and_then(|s| s.current),
+                    line: |i| self.match_line(i, compact),
+                    header: None,
+                    empty,
+                };
+                self.matches_top = list::draw(frame, area, block, self.matches_top, rows);
+            }
+            ListTab::Anomalies => {
+                let kinds: Vec<String> = self
+                    .index
+                    .summary
+                    .anomalies
+                    .iter()
+                    .map(|(kind, n)| format!("{n} {kind}"))
+                    .collect();
+                let rows = list::Rows {
+                    len: self.index.anomalies.len(),
+                    selected: self.rows.anomaly_up_to(self.selected),
+                    line: |k| self.anomaly_line(k, compact),
+                    header: (!kinds.is_empty())
+                        .then(|| Line::from(format!(" {}", kinds.join(", ")))),
+                    empty: " No anomalies in the index",
+                };
+                self.anomalies_top = list::draw(frame, area, block, self.anomalies_top, rows);
+            }
+        }
     }
 }
 
@@ -961,6 +1060,10 @@ fn help_lines(view: View) -> Vec<Line<'static>> {
                 ("Space", "fold, unfold"),
             ],
             Panel::Hex => &[("←→↑↓ hjkl", "cursor; PgUp PgDn, g G")],
+            Panel::List => &[
+                ("↑↓ j k", "move; PgUp PgDn, g G"),
+                ("[ ]", "tabs: Records, Matches, Anomalies"),
+            ],
             Panel::Info | Panel::Summary => &[("↑↓ j k", "scroll; PgUp PgDn, g G")],
             _ => &[("↑↓ j k", "move; PgUp PgDn, g G")],
         };
@@ -1201,8 +1304,8 @@ mod tests {
         assert_eq!(app.tree().node(bag).parent, Some(page4));
         assert_eq!(app.current_record(), Some(app.tree().node(bag).begin));
         // Records drive the tree back.
-        app.focus = Panel::Records;
-        app.records_key(KeyCode::Char('g'));
+        app.focus = Panel::List;
+        app.list_key(KeyCode::Char('g'));
         assert_eq!(app.tree_view.selected(), Some(0));
     }
 
@@ -1305,17 +1408,14 @@ mod tests {
     fn tab_cycles_through_the_panels_of_the_view() {
         let file = sample();
         let mut app = app(file.bytes());
-        app.focus = Panel::Records;
+        app.focus = Panel::List;
         let mut seen = vec![app.focus];
         for _ in 0..3 {
             app.handle_key(KeyCode::Tab);
             seen.push(app.focus);
         }
         // Down the left column, then the hex view on the right.
-        assert_eq!(
-            seen,
-            [Panel::Records, Panel::Fields, Panel::Info, Panel::Hex]
-        );
+        assert_eq!(seen, [Panel::List, Panel::Fields, Panel::Info, Panel::Hex]);
         app.handle_key(KeyCode::BackTab);
         assert_eq!(app.focus, Panel::Info);
     }
@@ -1328,11 +1428,11 @@ mod tests {
         assert_eq!(app.focus, Panel::Tree);
         // Tree → records → fields, each in the view below.
         app.handle_key(KeyCode::Enter);
-        assert_eq!((app.view, app.focus), (View::Navigate, Panel::Records));
+        assert_eq!((app.view, app.focus), (View::Navigate, Panel::List));
         app.handle_key(KeyCode::Enter);
         assert_eq!((app.view, app.focus), (View::Inspect, Panel::Fields));
         app.handle_key(KeyCode::Esc);
-        assert_eq!((app.view, app.focus), (View::Navigate, Panel::Records));
+        assert_eq!((app.view, app.focus), (View::Navigate, Panel::List));
         app.handle_key(KeyCode::Esc);
         assert_eq!((app.view, app.focus), (View::Overview, Panel::Tree));
         // Esc at the top does not quit.
@@ -1834,7 +1934,7 @@ mod tests {
         let file = sample();
         let mut app = app(file.bytes());
         app.set_view(View::Navigate);
-        app.focus = Panel::Records;
+        app.focus = Panel::List;
         let len = app.rows.len(&app.index);
         // Navigate: the tree's border ends before the records'.
         let borders = |app: &mut App| {
@@ -1933,5 +2033,114 @@ mod tests {
         assert_eq!(duration_text(75.0), "1 min 15 s");
         assert_eq!(duration_text(3700.0), "1 h 1 min");
         assert_eq!(duration_text(12.4), "12 s");
+    }
+
+    /// Title of the List panel, from its top border.
+    fn list_title(app: &mut App, width: u16, height: u16) -> String {
+        let screen = screen_sized(app, width, height);
+        let top = screen.lines().nth(1).unwrap();
+        let panel = top
+            .split('┐')
+            .map(|p| p.trim_start_matches(|c| c != '┌'))
+            .find(|p| {
+                ListTab::ALL
+                    .iter()
+                    .any(|t| p.starts_with(&format!("┌ {}", t.name())))
+            })
+            .unwrap();
+        panel.trim_end_matches('─').to_owned()
+    }
+
+    #[test]
+    fn list_tabs_switch_with_brackets() {
+        let file = damaged();
+        let mut app = app_with(file.bytes());
+        app.set_view(View::Navigate);
+        app.focus = Panel::List;
+        assert_eq!(
+            list_title(&mut app, 120, 20),
+            "┌ Records 203 │ Matches 0 │ Anomalies 5 "
+        );
+        app.handle_key(KeyCode::Char(']'));
+        assert_eq!(app.list_tab, ListTab::Matches);
+        assert!(screen_sized(&mut app, 120, 20).contains("│ No search: / to start one"));
+        app.handle_key(KeyCode::Char(']'));
+        assert_eq!(app.list_tab, ListTab::Anomalies);
+        app.handle_key(KeyCode::Char(']'));
+        assert_eq!(app.list_tab, ListTab::Records);
+        app.handle_key(KeyCode::Char('['));
+        assert_eq!(app.list_tab, ListTab::Anomalies);
+        // Narrow: the current tab only.
+        app.set_view(View::Inspect);
+        assert_eq!(list_title(&mut app, 80, 24), "┌ Anomalies 5 3/3 ");
+        app.handle_key(KeyCode::Char('?'));
+        assert!(screen(&mut app).contains("tabs: Records, Matches, Anomalies"));
+    }
+
+    #[test]
+    fn matches_tab_goes_through_the_matches() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        app.set_view(View::Navigate);
+        app.focus = Panel::List;
+        type_search(&mut app, "sf:PTX");
+        app.handle_key(KeyCode::Char(']'));
+        let hits = app.search.as_ref().unwrap().hits.clone();
+        let screen = screen_sized(&mut app, 120, 20);
+        assert!(
+            screen.contains("┌ Records 205 │ Matches 6 │ Anomalies 0 "),
+            "{screen}"
+        );
+        assert!(
+            screen.contains(&format!(
+                "│●{:>11X}  PTX  Presentation Text Data",
+                hits[1].range.start
+            )),
+            "{screen}"
+        );
+        // Moving selects the match, its record and the hex cursor on it.
+        app.handle_key(KeyCode::Char('j'));
+        assert_eq!(app.search.as_ref().unwrap().current, Some(1));
+        assert_eq!(app.current_record(), hits[1].rec);
+        app.handle_key(KeyCode::Char('G'));
+        assert_eq!(app.search.as_ref().unwrap().current, Some(5));
+        // Enter shows the match's record, even after the records moved.
+        app.list_tab = ListTab::Records;
+        app.handle_key(KeyCode::Char('g'));
+        app.list_tab = ListTab::Matches;
+        app.handle_key(KeyCode::Enter);
+        assert_eq!((app.view, app.focus), (View::Inspect, Panel::Fields));
+        assert_eq!(app.current_record(), hits[5].rec);
+        assert_eq!(detail(&app).cursor, hits[5].range.start);
+    }
+
+    #[test]
+    fn anomalies_tab_lists_index_anomalies() {
+        let file = damaged();
+        let mut app = app_with(file.bytes());
+        app.set_view(View::Navigate);
+        app.focus = Panel::List;
+        app.list_tab = ListTab::Anomalies;
+        let screen = screen_sized(&mut app, 120, 20);
+        assert!(
+            screen.contains("│ 1 invalid length, 2 missing End, 2 unrecognized bytes"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("!! 7 unrecognized bytes skipped"),
+            "{screen}"
+        );
+        // Before the first anomaly, none is selected; moving selects its row.
+        assert_eq!(app.rows.anomaly_up_to(app.selected), None);
+        app.handle_key(KeyCode::Char('j'));
+        assert_eq!(app.selected, app.rows.row_of_anomaly(0));
+        app.handle_key(KeyCode::Char('j'));
+        assert_eq!(app.selected, app.rows.row_of_anomaly(1));
+        assert_eq!(app.rows.anomaly_up_to(app.selected), Some(1));
+        // Enter shows the record after it, in Inspect.
+        app.handle_key(KeyCode::Enter);
+        assert_eq!((app.view, app.focus), (View::Inspect, Panel::Fields));
+        let rec = app.current_record().unwrap() as usize;
+        assert_eq!(rec, app.rows.record_at(app.rows.row_of_anomaly(1)));
     }
 }
