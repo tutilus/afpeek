@@ -1030,7 +1030,6 @@ fn summary_lines(summary: &Summary) -> Vec<Line<'static>> {
     };
     let sections = [
         ("Resources", "inline", by_id(&summary.resources)),
-        ("Objects", "", by_id(&summary.objects())),
         ("References", "Map, Include", by_id(&summary.references())),
         (
             "Anomalies",
@@ -1875,14 +1874,14 @@ mod tests {
             "│ Records     229",
             "│ Resources   6  inline",
             "│      1  BFN  Font",
-            "│ Objects     10",
-            "│      6  BPT  Presentation Text Object",
             "│ References  12  Map, Include",
             "│      4  MCF  Map Coded Font",
             "│ Anomalies   0",
         ] {
             assert!(screen.contains(expected), "{expected}\n{screen}");
         }
+        // Data objects are left to the CLI and the Matches tab.
+        assert!(!screen.contains("Objects"), "{screen}");
         let file = damaged();
         let mut damaged = app_with(file.bytes());
         damaged.set_view(View::Overview);
