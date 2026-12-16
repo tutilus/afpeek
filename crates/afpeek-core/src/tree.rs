@@ -178,6 +178,7 @@ impl TreeBuilder {
                     self.stack.pop();
                     missing_end(top, idx - 1, rec.offset, out, base);
                 }
+                out.summary.begin(rec.id, self.stack.last().map(|o| o.id));
                 let node = Node {
                     id: rec.id,
                     name: token_name(data, rec),

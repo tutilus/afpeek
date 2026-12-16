@@ -3,6 +3,7 @@
 use crate::anomaly::{Anomaly, AnomalyKind};
 use crate::envelope::{self, Envelope, RDW_LEN, rdw_span};
 use crate::introducer::{CARRIAGE_CONTROL, INTRODUCER_LEN, Introducer, SfId};
+use crate::summary::{RecordCounts, Summary};
 use crate::tree::{RecIdx, Tree, TreeBuilder};
 
 /// One record of the file: a structured field, or a line of data (RDW envelope).
@@ -46,6 +47,7 @@ pub struct Index {
     /// Sorted by offset.
     pub anomalies: Vec<Anomaly>,
     pub tree: Tree,
+    pub summary: Summary,
 }
 
 impl Index {
@@ -74,6 +76,7 @@ impl Index {
         self.records.extend(chunk.records);
         self.anomalies.extend(chunk.anomalies);
         self.tree.append(chunk.tree);
+        self.summary.merge(&chunk.summary);
     }
 }
 
@@ -107,6 +110,7 @@ pub struct IndexBuilder<'a> {
     /// Records indexed so far.
     records: RecIdx,
     tree: TreeBuilder,
+    counts: RecordCounts,
 }
 
 impl<'a> IndexBuilder<'a> {
@@ -117,6 +121,7 @@ impl<'a> IndexBuilder<'a> {
             pos: 0,
             records: 0,
             tree: TreeBuilder::default(),
+            counts: RecordCounts::default(),
         }
     }
 
@@ -137,6 +142,7 @@ impl<'a> IndexBuilder<'a> {
         let base = self.tree.base(out);
         let stop = self.pos.saturating_add(budget_bytes).min(self.data.len());
         let was_complete = self.progress().is_complete();
+        let anomalies = out.anomalies.len();
         while self.pos < stop {
             let before = out.records.len();
             match self.envelope {
@@ -144,6 +150,7 @@ impl<'a> IndexBuilder<'a> {
                 Envelope::Rdw => self.next_rdw(out),
             }
             if let Some(&rec) = out.records.get(before) {
+                self.counts.add(rec.id);
                 self.tree.record(self.data, &rec, self.records, out, base);
                 self.records += 1;
             }
@@ -152,6 +159,13 @@ impl<'a> IndexBuilder<'a> {
             let end = self.data.len() as u64;
             self.tree.finish(end, self.records - 1, out, base);
         }
+        let Index {
+            anomalies: all,
+            summary,
+            ..
+        } = out;
+        summary.anomalies(&all[anomalies..]);
+        self.counts.flush(summary);
         self.progress()
     }
 

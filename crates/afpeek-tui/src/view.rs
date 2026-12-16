@@ -1,10 +1,12 @@
 //! The three views and where their panels go: one view at a time, so that the
 //! screen fits a small terminal and opens on the file rather than raw bytes.
 
+use crossterm::event::KeyCode;
 use ratatui::{
+    Frame,
     layout::{Constraint, Layout, Rect},
     text::Line,
-    widgets::Block,
+    widgets::{Block, Paragraph},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,11 +29,6 @@ impl Panel {
             Panel::Info => "Info",
             Panel::Hex => "Hex",
         }
-    }
-
-    /// The Summary only shows text, until step 9.3.
-    pub fn focusable(self) -> bool {
-        self != Panel::Summary
     }
 }
 
@@ -116,14 +113,9 @@ impl View {
             .unwrap_or(self)
     }
 
-    /// Next focusable panel of the view, column by column, or the previous one.
+    /// Next panel of the view, column by column, or the previous one.
     pub fn cycle(self, from: Panel, forward: bool) -> Panel {
-        let panels: Vec<Panel> = self
-            .panels()
-            .iter()
-            .copied()
-            .filter(|p| p.focusable())
-            .collect();
+        let panels = self.panels();
         let Some(i) = panels.iter().position(|&p| p == from) else {
             return self.home();
         };
@@ -165,6 +157,42 @@ impl View {
                 ]
             }
         }
+    }
+}
+
+/// Vertical scroll of a text panel (Summary, Info), clamped when drawn.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TextScroll {
+    /// First line shown, counted after wrapping.
+    top: u16,
+    /// Lines shown at the last draw.
+    height: u16,
+}
+
+impl TextScroll {
+    pub fn key(&mut self, code: KeyCode) {
+        let page = self.height.saturating_sub(1).max(1);
+        let top = self.top;
+        self.top = match code {
+            KeyCode::Down | KeyCode::Char('j') => top.saturating_add(1),
+            KeyCode::Up | KeyCode::Char('k') => top.saturating_sub(1),
+            KeyCode::PageDown => top.saturating_add(page),
+            KeyCode::PageUp => top.saturating_sub(page),
+            KeyCode::Home | KeyCode::Char('g') => 0,
+            KeyCode::End | KeyCode::Char('G') => u16::MAX,
+            _ => return,
+        };
+    }
+
+    /// Draws `text` from the first line shown, no further than its last screenful,
+    /// with [`scroll_indicator`].
+    pub fn render(&mut self, frame: &mut Frame, area: Rect, block: Block, text: Paragraph) {
+        let inner = block.inner(area);
+        let total = u16::try_from(text.line_count(inner.width)).unwrap_or(u16::MAX);
+        self.height = inner.height;
+        self.top = self.top.min(total.saturating_sub(inner.height));
+        let block = scroll_indicator(block, self.top.into(), inner.height.into(), total.into());
+        frame.render_widget(text.scroll((self.top, 0)).block(block), area);
     }
 }
 
@@ -246,14 +274,14 @@ mod tests {
     }
 
     #[test]
-    fn tab_skips_the_summary() {
+    fn tab_goes_round_the_view() {
         let v = View::Inspect;
         assert_eq!(v.cycle(Panel::Records, true), Panel::Fields);
         assert_eq!(v.cycle(Panel::Fields, true), Panel::Info);
         assert_eq!(v.cycle(Panel::Info, true), Panel::Hex);
         assert_eq!(v.cycle(Panel::Hex, true), Panel::Records);
         assert_eq!(v.cycle(Panel::Records, false), Panel::Hex);
-        assert_eq!(View::Overview.cycle(Panel::Tree, true), Panel::Tree);
+        assert_eq!(View::Overview.cycle(Panel::Tree, true), Panel::Summary);
         // A panel the view does not show: back to its home.
         assert_eq!(View::Overview.cycle(Panel::Hex, true), Panel::Tree);
     }

@@ -30,6 +30,7 @@ afpeek-core
 │   ├── goca    GOCA segments and drawing orders, across GADs; GDD parameters
 │   └── bcoca   BCOCA symbol descriptor and symbol data, with special functions
 ├── search      Query, Searcher, Hit, TextEncoding
+├── summary     Summary, Counts: what the file holds, counted while indexing
 └── anomaly     Anomaly, AnomalyKind
 ```
 
@@ -176,7 +177,7 @@ impl<'a> IndexBuilder<'a> {
     /// Indexes at least `budget_bytes`, appending to `out`.
     pub fn advance(&mut self, budget_bytes: usize, out: &mut Index) -> Progress;
 }
-pub struct Index { pub records: Vec<Record>, pub anomalies: Vec<Anomaly>, pub tree: Tree }
+pub struct Index { pub records: Vec<Record>, pub anomalies: Vec<Anomaly>, pub tree: Tree, pub summary: Summary }
 impl Index {
     pub fn build(data: &[u8]) -> Self;                       // detect + index in one go
     pub fn append(&mut self, chunk: Index);
@@ -190,9 +191,12 @@ The indexing pass:
 
 - records each record;
 - resynchronizes after unrecognized bytes and records an anomaly: next `0x5A` in a stream; under RDW, next valid RDW structured field followed by another valid record (to avoid false positives);
-- builds the hierarchy with a Begin/End stack, reading the 8-byte name of Begin fields on the way (see tree).
+- builds the hierarchy with a Begin/End stack, reading the 8-byte name of Begin fields on the way (see tree);
+- fills the `Summary` (below).
 
-**Performance and memory.** Measured with `cargo run --release -p afpeek-core --example index -- file.afp`, from the page cache: about 4.7 GB/s on `sample.afp` repeated to 620 MB, and 400 MB/s on a worst case of 17-byte fields where 6 records in 7 are a Begin or an End (17 million records, 7 million nodes; 930 MB/s without the tree). A record costs 16 bytes: a 4 GB file with 200-byte fields on average holds about 20 million of them, i.e. roughly 320 MB of index. A node costs 36 bytes. If needed, the ID could be stored on 2 bytes when it starts with `D3`, bringing a record down to 12 bytes.
+**Summary.** `Summary` counts records by ID (line data included), inline resources by the ID of their Begin, and index anomalies by `AnomalyKind::name`, each as `Counts<K>` (keys sorted, so chunks merge in `append`). Documents, page groups and pages are the counts of BDT, BNG and BPG; `objects()` keeps the Begins of data objects (MO:DCA p. 105: BBC, BGR, BIM, BOC, BPT, and BII), `references()` the Map and Include fields (MCF, MDR, MPG, MPO, MPS, MMO, IPS, IPG, IOB, IPO). A resource is inline when its Begin is directly inside a BRS, or inside a BRG without one (MO:DCA p. 94–95, figures 31 and 32). Whether a reference is satisfied inline or from an external library needs names matched against BRS names: that comes with the Resources tab, after v1. Records are counted in a dense table of the builder (one increment per record, class D3 IDs by type and category), moved into the chunk's `Summary` at the end of each `advance`: a binary search per record cost 10% of the throughput. The CLI and MCP will print the same `Summary`; the envelope and size come from the builder.
+
+**Performance and memory.** Measured with `cargo run --release -p afpeek-core --example index -- file.afp`, from the page cache: about 4.7 GB/s on `sample.afp` repeated to 620 MB, and 400 MB/s on a worst case of 17-byte fields where 6 records in 7 are a Begin or an End (17 million records, 7 million nodes; 930 MB/s without the tree). With the `Summary` (December 2026, another machine): 4.9 GB/s before and after on `sample.afp` repeated to 775 MB; on the worst case, 265 MB/s before and about 230 MB/s after, of which some 8% remains with the counting disabled (code layout, not measured further). A record costs 16 bytes: a 4 GB file with 200-byte fields on average holds about 20 million of them, i.e. roughly 320 MB of index. A node costs 36 bytes. If needed, the ID could be stored on 2 bytes when it starts with `D3`, bringing a record down to 12 bytes.
 
 ### tree: the hierarchy
 
@@ -358,7 +362,7 @@ view = "overview"       # overview, navigate, inspect: view at startup
 9. **Views and panels**: the TUI shows one of three views instead of every panel at once, so that it fits an 80×24 terminal and opens on what the file is rather than on raw bytes.
    1. ~~**Views**: `1` Overview (Summary, Tree), `2` Navigate (Tree, List), `3` Inspect (List, Fields, Info, Hex), named in a bar at the top; Enter goes down a level (tree → records → detail), Esc back up. `z` zooms the focused panel to the whole screen, `?` shows the keys of the current view. The view at startup is a `config.toml` setting (Overview by default) with a matching command-line option. The Parts panel becomes Fields.~~ Done. In a narrow list, a record shows its offset, acronym and name only.
    2. ~~**Info navigation**: Info takes the focus like the other panels (in the Tab order of its view) and scrolls (`j`/`k`, PageUp/PageDown, `g`/`G`), with an indicator when it holds more than it shows; the scroll resets when the selected part changes.~~ Done. Every panel that scrolls shows the indicator in its bottom border (`▲▼ 2–8/14`, `view::scroll_indicator`): Info counts wrapped lines, through ratatui's `unstable-rendered-line-info` feature; Records rows, Fields parts, Hex rows of bytes. The folded tree shows the arrows only, since counting its visible rows would walk it. Tab goes column by column, each from the top: in Inspect, down the left column (Records, Fields, Info), then Hex.
-   3. **Summary and loading progress**: a `Summary` built by the core during `advance` (envelope, size, documents, page groups, pages, inline and external resources by type, objects by type, anomalies by kind), shared with the CLI and MCP. While a large file is indexed, the Summary shows the bytes done out of the total, throughput and time left, and fills in as chunks arrive; every panel stays usable meanwhile.
+   3. ~~**Summary and loading progress**: a `Summary` built by the core during `advance` (envelope, size, documents, page groups, pages, inline and external resources by type, objects by type, anomalies by kind), shared with the CLI and MCP. While a large file is indexed, the Summary shows the bytes done out of the total, throughput and time left, and fills in as chunks arrive; every panel stays usable meanwhile.~~ Done. External resources are counted as references (Map and Include fields) until names are matched (Resources tab). The Summary panel takes the focus and scrolls like Info (`view::TextScroll`); once indexed, it shows how long indexing took.
    4. **List tabs**: the Records panel becomes the List, with tabs (Records, Matches, Anomalies) sharing one renderer that builds visible lines only, Enter going to the record. Anomalies lists the index anomalies with counts by kind; layout and decoding anomalies are only known for visible rows, and listing them all would take a background pass through `advance`.
 10. **Search, second round** (TUI on top of the core):
    1. **By record type from the list**: a key on the selected record searches its type (`sf:` with its ID, as vim's `*`), so finding every NOP needs no typing; `sf:` stays available in `/`.

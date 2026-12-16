@@ -15,12 +15,12 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use afpeek_core::{
     AfpFile, CodePage, Envelope, Hit, Index, IndexBuilder, NodeId, Progress, Query, Record,
-    SearchOptions, Searcher, Tree, ebcdic, envelope, registry, search::QUERY_SYNTAX,
+    SearchOptions, Searcher, SfId, Summary, Tree, ebcdic, envelope, registry, search::QUERY_SYNTAX,
 };
 use anyhow::{Context, Result};
 use config::{Args, Config};
@@ -31,11 +31,11 @@ use ratatui::{
     layout::{Constraint, Flex, Layout, Rect},
     style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, Clear, Gauge, List, ListState, Paragraph},
+    widgets::{Block, Clear, Gauge, List, ListState, Paragraph, Wrap},
 };
 use rows::{Row, Rows, layout_anomalies};
 use tree_view::TreeView;
-use view::{Panel, View, scroll_arrows, scroll_indicator};
+use view::{Panel, TextScroll, View, scroll_arrows, scroll_indicator};
 
 /// Shown in the status bar when no record is selected.
 const HINT: &str = "?: keys  1 2 3: views  /: search  p: page  q: quit";
@@ -144,6 +144,11 @@ struct App<'a> {
     index: Index,
     rows: Rows,
     progress: Progress,
+    /// When indexing started, for its throughput.
+    started: Instant,
+    /// How long indexing took, once complete.
+    indexed_in: Option<Duration>,
+    summary_scroll: TextScroll,
     view: View,
     /// Always a panel of `view`.
     focus: Panel,
@@ -180,6 +185,9 @@ impl<'a> App<'a> {
                 done: 0,
                 total: data.len() as u64,
             },
+            started: Instant::now(),
+            indexed_in: None,
+            summary_scroll: TextScroll::default(),
             view,
             focus: view.home(),
             zoom: false,
@@ -209,6 +217,9 @@ impl<'a> App<'a> {
                 self.index.append(chunk.index);
                 self.rows.update(&self.index);
                 self.progress = chunk.progress;
+                if self.progress.is_complete() {
+                    self.indexed_in.get_or_insert(self.started.elapsed());
+                }
             }
             self.advance_search();
             terminal.draw(|frame| self.draw(frame))?;
@@ -277,12 +288,12 @@ impl<'a> App<'a> {
                 if let Some(detail) = &mut self.detail {
                     match self.focus {
                         Panel::Hex => detail.hex_key(code),
-                        Panel::Info => detail.info_key(code),
+                        Panel::Info => detail.info_scroll.key(code),
                         _ => detail.parts_key(code),
                     }
                 }
             }
-            Panel::Summary => {}
+            Panel::Summary => self.summary_scroll.key(code),
         }
     }
 
@@ -788,28 +799,18 @@ impl<'a> App<'a> {
     }
 
     /// What the file holds, as far as it is indexed.
-    fn draw_summary(&self, frame: &mut Frame, area: Rect) {
-        let tree = self.tree();
-        let row = |name: &str, value: String| {
-            Line::from(vec![
-                Span::from(format!(" {name:<10}")).bold(),
-                Span::from(value),
-            ])
-        };
+    fn draw_summary(&mut self, frame: &mut Frame, area: Rect) {
+        let elapsed = self.indexed_in.unwrap_or_else(|| self.started.elapsed());
         let mut lines = vec![
-            row("File", self.path.clone()),
-            row("Size", size_text(self.data.len() as u64)),
-            row("Envelope", self.envelope.name().to_owned()),
-            row("Records", self.index.records.len().to_string()),
-            row("Pages", tree.pages().len().to_string()),
-            row("Anomalies", self.index.anomalies.len().to_string()),
+            summary_row("File", self.path.clone()),
+            summary_row("Size", size_text(self.data.len() as u64)),
+            summary_row("Envelope", self.envelope.name().to_owned()),
         ];
-        if !self.progress.is_complete() {
-            let percent = self.progress.ratio() * 100.0;
-            lines.push(row("Indexed", format!("{percent:.0}%")));
-        }
+        lines.extend(loading_lines(self.progress, elapsed));
+        lines.extend(summary_lines(&self.index.summary));
         let block = self.block(" Summary ".to_owned(), Panel::Summary);
-        frame.render_widget(Paragraph::new(lines).block(block), area);
+        let text = Paragraph::new(lines).wrap(Wrap { trim: false });
+        self.summary_scroll.render(frame, area, block, text);
     }
 
     fn draw_help(&self, frame: &mut Frame, area: Rect) {
@@ -951,7 +952,7 @@ fn help_lines(view: View) -> Vec<Line<'static>> {
     ];
     let key = |k: &str, what: &str| Line::from(format!("  {k:<11}{what}"));
     let mut lines: Vec<Line> = GLOBAL.iter().map(|&(k, w)| key(k, w)).collect();
-    for &panel in view.panels().iter().filter(|p| p.focusable()) {
+    for &panel in view.panels() {
         lines.push(Line::from(format!(" {}", panel.name())).bold());
         let keys: &[(&str, &str)] = match panel {
             Panel::Tree => &[
@@ -960,12 +961,116 @@ fn help_lines(view: View) -> Vec<Line<'static>> {
                 ("Space", "fold, unfold"),
             ],
             Panel::Hex => &[("←→↑↓ hjkl", "cursor; PgUp PgDn, g G")],
-            Panel::Info => &[("↑↓ j k", "scroll; PgUp PgDn, g G")],
+            Panel::Info | Panel::Summary => &[("↑↓ j k", "scroll; PgUp PgDn, g G")],
             _ => &[("↑↓ j k", "move; PgUp PgDn, g G")],
         };
         lines.extend(keys.iter().map(|&(k, w)| key(k, w)));
     }
     lines
+}
+
+fn summary_row(name: &str, value: String) -> Line<'static> {
+    Line::from(vec![
+        Span::from(format!(" {name:<12}")).bold(),
+        Span::from(value),
+    ])
+}
+
+/// Indexing state: done, throughput and time left, or how long it took.
+fn loading_lines(progress: Progress, elapsed: Duration) -> Vec<Line<'static>> {
+    let secs = elapsed.as_secs_f64();
+    let rate = (secs > 0.0).then(|| progress.done as f64 / secs);
+    let rate_text = rate.map_or("…".to_owned(), |r| format!("{}/s", size_text(r as u64)));
+    if progress.is_complete() {
+        let took = format!("{}, {rate_text}", duration_text(secs));
+        return vec![summary_row("Indexed", took)];
+    }
+    let done = format!(
+        "{:.0}% of {}",
+        progress.ratio() * 100.0,
+        size_text(progress.total)
+    );
+    let left = rate.filter(|&r| r > 0.0).map_or("…".to_owned(), |r| {
+        duration_text((progress.total - progress.done) as f64 / r)
+    });
+    // Indented less than the values, to fit a narrow panel.
+    [
+        summary_row("Indexing", done),
+        Line::from(format!("   {rate_text}, {left} left")),
+    ]
+    .into_iter()
+    .map(|l| l.fg(Color::Yellow))
+    .collect()
+}
+
+/// Counts of the summary: structure, then sections listing their types.
+fn summary_lines(summary: &Summary) -> Vec<Line<'static>> {
+    let count = |name: &str, n: u64| summary_row(name, n.to_string());
+    let mut lines = vec![
+        Line::default(),
+        count("Documents", summary.documents()),
+        count("Page groups", summary.page_groups()),
+        count("Pages", summary.pages()),
+        count("Records", summary.records.total()),
+    ];
+    let line_data = summary.records.get(SfId::LINE_DATA);
+    if line_data > 0 {
+        lines.push(count("Line data", line_data));
+    }
+    let by_id = |counts: &afpeek_core::Counts<SfId>| -> Vec<(String, u64)> {
+        counts
+            .iter()
+            .map(|(id, n)| {
+                let acronym = registry::sf(id).map_or("?", |d| d.acronym);
+                let name = registry::display_name(id);
+                let name = name.strip_prefix("Begin ").unwrap_or(&name);
+                (format!("{acronym:<4} {name}"), n)
+            })
+            .collect()
+    };
+    let sections = [
+        ("Resources", "inline", by_id(&summary.resources)),
+        ("Objects", "", by_id(&summary.objects())),
+        ("References", "Map, Include", by_id(&summary.references())),
+        (
+            "Anomalies",
+            "",
+            summary
+                .anomalies
+                .iter()
+                .map(|(kind, n)| (kind.to_owned(), n))
+                .collect(),
+        ),
+    ];
+    for (title, note, rows) in sections {
+        lines.push(Line::default());
+        let total: u64 = rows.iter().map(|(_, n)| n).sum();
+        let mut head = summary_row(title, total.to_string());
+        if !note.is_empty() {
+            head.push_span(Span::from(format!("  {note}")).fg(Color::DarkGray));
+        }
+        if title == "Anomalies" && total > 0 {
+            head = head.fg(Color::Red);
+        }
+        lines.push(head);
+        for (name, n) in rows {
+            lines.push(Line::from(format!(" {n:>6}  {name}")));
+        }
+    }
+    lines
+}
+
+/// `0.4 s`, `12 s`, `3 min 20 s`, `1 h 5 min`.
+fn duration_text(secs: f64) -> String {
+    if secs < 10.0 {
+        return format!("{secs:.1} s");
+    }
+    let s = secs.round() as u64;
+    match (s / 3600, s / 60 % 60, s % 60) {
+        (0, 0, s) => format!("{s} s"),
+        (0, m, s) => format!("{m} min {s} s"),
+        (h, m, _) => format!("{h} h {m} min"),
+    }
 }
 
 fn size_text(bytes: u64) -> String {
@@ -1024,6 +1129,10 @@ mod tests {
     }
 
     fn app(data: &[u8]) -> App<'_> {
+        app_with(data)
+    }
+
+    fn app_with(data: &[u8]) -> App<'_> {
         let envelope = envelope::detect(data);
         let mut app = App::new("sample.afp".into(), data, envelope, Config::default());
         app.index = Index::build_with(data, envelope);
@@ -1265,15 +1374,9 @@ mod tests {
     }
 
     #[test]
-    fn overview_summarizes_the_file() {
+    fn sizes_and_narrow_records() {
         let file = sample();
         let mut app = app(file.bytes());
-        app.set_view(View::Overview);
-        let screen = screen(&mut app);
-        assert!(screen.contains("│ Envelope  0x5A stream"), "{screen}");
-        assert!(screen.contains("│ Records   205"), "{screen}");
-        assert!(screen.contains("│ Pages     4"), "{screen}");
-        assert!(screen.contains("│ Anomalies 0"), "{screen}");
         assert_eq!(size_text(512), "512 bytes");
         assert_eq!(size_text(3 << 30), "3.0 GiB");
         // The records list in Inspect is narrow: acronym and name stay visible.
@@ -1461,7 +1564,7 @@ mod tests {
         let panels = View::ALL
             .into_iter()
             .flat_map(|v| v.panels().iter().map(move |&p| (v, p)));
-        for (view, focus) in panels.filter(|(_, p)| p.focusable()) {
+        for (view, focus) in panels {
             app.set_view(view);
             app.focus = focus;
             app.handle_key(KeyCode::Char('g'));
@@ -1755,5 +1858,81 @@ mod tests {
         app.handle_key(KeyCode::Char('G'));
         let (tree, _, screen) = borders(&mut app);
         assert!(tree.contains(" ▲ ") && !tree.contains('▼'), "{screen}");
+    }
+
+    #[test]
+    fn summary_counts_what_the_file_holds() {
+        let file = sample_named("sample-font.afp");
+        let mut app = app(file.bytes());
+        app.set_view(View::Overview);
+        app.indexed_in = Some(Duration::from_millis(200));
+        let screen = screen(&mut app);
+        for expected in [
+            "│ Envelope    0x5A stream",
+            "│ Indexed     0.2 s, 3.9 MiB/s",
+            "│ Page groups 3",
+            "│ Pages       4",
+            "│ Records     229",
+            "│ Resources   6  inline",
+            "│      1  BFN  Font",
+            "│ Objects     10",
+            "│      6  BPT  Presentation Text Object",
+            "│ References  12  Map, Include",
+            "│      4  MCF  Map Coded Font",
+            "│ Anomalies   0",
+        ] {
+            assert!(screen.contains(expected), "{expected}\n{screen}");
+        }
+        let file = damaged();
+        let mut damaged = app_with(file.bytes());
+        damaged.set_view(View::Overview);
+        let shown = screen_sized(&mut damaged, 140, 60);
+        assert!(shown.contains("│ Anomalies   5"), "{shown}");
+        assert!(shown.contains("│      2  missing End"), "{shown}");
+    }
+
+    #[test]
+    fn summary_scrolls_on_a_small_screen() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        app.set_view(View::Overview);
+        app.handle_key(KeyCode::Tab);
+        assert_eq!(app.focus, Panel::Summary);
+        let bottom = |app: &mut App| {
+            let screen = screen_sized(app, 80, 24);
+            let line = screen.lines().rev().find(|l| l.starts_with('└')).unwrap();
+            line.split('┘').next().unwrap().to_owned()
+        };
+        assert!(bottom(&mut app).contains(" ▼ 1–"));
+        app.handle_key(KeyCode::Char('G'));
+        assert!(bottom(&mut app).contains(" ▲  "));
+        app.handle_key(KeyCode::Char('g'));
+        assert!(bottom(&mut app).contains(" ▼ 1–"));
+    }
+
+    #[test]
+    fn loading_shows_throughput_and_time_left() {
+        let text = |done, total, ms| {
+            loading_lines(Progress { done, total }, Duration::from_millis(ms))
+                .iter()
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+        };
+        // A quarter of 4 GiB in 2 s: 512 MiB/s, 6 s left.
+        assert_eq!(
+            text(1 << 30, 4 << 30, 2000),
+            [" Indexing    25% of 4.0 GiB", "   512.0 MiB/s, 6.0 s left"]
+        );
+        assert_eq!(
+            text(0, 100, 0),
+            [" Indexing    0% of 100 bytes", "   …, … left"]
+        );
+        assert_eq!(
+            text(4 << 20, 4 << 20, 500),
+            [" Indexed     0.5 s, 8.0 MiB/s"]
+        );
+        assert_eq!(duration_text(75.0), "1 min 15 s");
+        assert_eq!(duration_text(3700.0), "1 h 1 min");
+        assert_eq!(duration_text(12.4), "12 s");
     }
 }

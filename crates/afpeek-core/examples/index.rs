@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use afpeek_core::{AfpFile, Index, envelope};
+use afpeek_core::{AfpFile, Counts, Index, SfId, envelope, registry};
 
 fn main() -> std::io::Result<()> {
     let path = std::env::args().nth(1).expect("usage: index <file.afp>");
@@ -25,9 +25,22 @@ fn main() -> std::io::Result<()> {
         index.tree.len(),
         index.tree.pages().len()
     );
+    let summary = &index.summary;
+    println!("resources: {}", list(&summary.resources));
+    println!("objects:   {}", list(&summary.objects()));
+    println!("references: {}", list(&summary.references()));
     println!(
         "time:      {elapsed:.2?} ({:.0} MiB/s)",
         mib / elapsed.as_secs_f64()
     );
     Ok(())
+}
+
+/// `BPS 1, BOC 1`: acronyms and counts.
+fn list(counts: &Counts<SfId>) -> String {
+    counts
+        .iter()
+        .map(|(id, n)| format!("{} {n}", registry::sf(id).map_or("?", |d| d.acronym)))
+        .collect::<Vec<_>>()
+        .join(", ")
 }

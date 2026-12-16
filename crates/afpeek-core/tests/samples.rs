@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 
 use afpeek_core::{
-    AfpFile, AnomalyKind, CodePage, Decoded, Envelope, Hit, Index, IndexBuilder, Query, Role,
-    Searcher, SfId, SfLayout, Tree, decode_in, ebcdic, envelope,
+    AfpFile, AnomalyKind, CodePage, Counts, Decoded, Envelope, Hit, Index, IndexBuilder, Query,
+    Role, Searcher, SfId, SfLayout, Tree, decode_in, ebcdic, envelope,
     registry::{self, SfType},
     search::SearchOptions,
 };
@@ -232,6 +232,71 @@ fn damaged_sample_reports_each_damage() {
 }
 
 /// Decodes every record, checking that its leaves cover it exactly.
+/// Acronyms and counts, in ID order.
+fn counted(counts: &Counts<SfId>) -> Vec<(&'static str, u64)> {
+    counts
+        .iter()
+        .map(|(id, n)| (registry::sf(id).unwrap().acronym, n))
+        .collect()
+}
+
+#[test]
+fn sample_summary() {
+    let file = sample("sample.afp");
+    let summary = Index::build(file.bytes()).summary;
+    assert_eq!(summary.records.total(), SF_RECORDS as u64);
+    assert_eq!(
+        (summary.documents(), summary.page_groups(), summary.pages()),
+        (1, 3, 4)
+    );
+    // The page segment, image and object container of the resource group.
+    assert_eq!(
+        counted(&summary.resources),
+        [("BPS", 1), ("BOC", 1), ("BIM", 1)]
+    );
+    assert_eq!(
+        counted(&summary.objects()),
+        [("BOC", 1), ("BPT", 6), ("BGR", 1), ("BIM", 2)]
+    );
+    assert_eq!(
+        counted(&summary.references()),
+        [
+            ("MCF", 4),
+            ("MDR", 1),
+            ("MPO", 2),
+            ("IPS", 1),
+            ("IOB", 1),
+            ("IPO", 2),
+            ("MPS", 1)
+        ]
+    );
+    assert!(summary.anomalies.is_empty());
+
+    // Font resources, line data, and anomalies by kind.
+    let file = sample("sample-font.afp");
+    let summary = Index::build(file.bytes()).summary;
+    let fonts: Vec<_> = counted(&summary.resources)
+        .into_iter()
+        .filter(|(a, _)| ["BCP", "BFN", "BCF"].contains(a))
+        .collect();
+    assert_eq!(fonts, [("BCP", 1), ("BFN", 1), ("BCF", 1)]);
+    let file = sample("sample-rdw.afp");
+    let index = Index::build(file.bytes());
+    let lines = index.records.iter().filter(|r| r.is_line_data()).count();
+    assert_eq!(index.summary.records.get(SfId::LINE_DATA), lines as u64);
+    let file = sample("sample-damaged.afp");
+    let summary = Index::build(file.bytes()).summary;
+    let kinds: Vec<_> = summary.anomalies.iter().collect();
+    assert_eq!(
+        kinds,
+        [
+            ("invalid length", 1),
+            ("missing End", 2),
+            ("unrecognized bytes", 2)
+        ]
+    );
+}
+
 fn decode_all(data: &[u8], index: &Index) -> Vec<Decoded> {
     index
         .records
