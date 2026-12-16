@@ -1,12 +1,13 @@
-//! `afpeek <file.afp>`: the tree, the records with their anomalies, and the
-//! selected record in hex and decoded, while the file is indexed in the
-//! background; searches run in the UI loop, a slice at a time. Keys are listed
-//! in [`HELP`].
+//! `afpeek <file.afp>`: the file in three views (overview, navigation in the
+//! tree and records, inspection of a record in hex and decoded), while it is
+//! indexed in the background; searches run in the UI loop, a slice at a time.
+//! Keys are listed by `?` ([`help_lines`]).
 
 mod config;
 mod detail;
 mod rows;
 mod tree_view;
+mod view;
 
 use std::{
     sync::{
@@ -27,16 +28,17 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use detail::{Detail, TextColumn};
 use ratatui::{
     DefaultTerminal, Frame,
-    layout::{Constraint, Layout, Rect},
+    layout::{Constraint, Flex, Layout, Rect},
     style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, Gauge, List, ListState},
+    widgets::{Block, Clear, Gauge, List, ListState, Paragraph},
 };
 use rows::{Row, Rows, layout_anomalies};
 use tree_view::TreeView;
+use view::{Panel, View};
 
-const HELP: &str = "Tab: next panel  ←→ Space: fold  /: search  n/N: match  a/A: anomaly  \
-                    t: text EBCDIC/ASCII  p: page  q: quit";
+/// Shown in the status bar when no record is selected.
+const HINT: &str = "?: keys  1 2 3: views  /: search  p: page  q: quit";
 
 /// Bytes indexed between two updates sent to the UI.
 const CHUNK_BYTES: usize = 16 << 20;
@@ -101,25 +103,6 @@ fn index_in_background(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Focus {
-    Tree,
-    Records,
-    Hex,
-    Parts,
-}
-
-impl Focus {
-    /// Z order on screen: tree, records, then decoded parts, hex.
-    const ORDER: [Focus; 4] = [Focus::Tree, Focus::Records, Focus::Parts, Focus::Hex];
-
-    fn cycle(self, forward: bool) -> Focus {
-        let i = Self::ORDER.iter().position(|&f| f == self).unwrap_or(0);
-        let step = if forward { 1 } else { Self::ORDER.len() - 1 };
-        Self::ORDER[(i + step) % Self::ORDER.len()]
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PromptKind {
     Page,
     Search,
@@ -161,7 +144,13 @@ struct App<'a> {
     index: Index,
     rows: Rows,
     progress: Progress,
-    focus: Focus,
+    view: View,
+    /// Always a panel of `view`.
+    focus: Panel,
+    /// The focused panel takes the whole screen (`z`).
+    zoom: bool,
+    /// Keys popup (`?`), closed by any key.
+    help: bool,
     /// Selected row of the record list.
     selected: usize,
     /// First row shown in the record list.
@@ -177,6 +166,7 @@ struct App<'a> {
 
 impl<'a> App<'a> {
     fn new(path: String, data: &'a [u8], envelope: Envelope, config: Config) -> Self {
+        let view = config.view;
         Self {
             path,
             data,
@@ -190,7 +180,10 @@ impl<'a> App<'a> {
                 done: 0,
                 total: data.len() as u64,
             },
-            focus: Focus::Records,
+            view,
+            focus: view.home(),
+            zoom: false,
+            help: false,
             selected: 0,
             top: 0,
             tree_view: TreeView::default(),
@@ -245,14 +238,24 @@ impl<'a> App<'a> {
     /// Returns `false` to quit.
     fn handle_key(&mut self, code: KeyCode) -> bool {
         self.message = None;
+        if self.help {
+            self.help = false;
+            return true;
+        }
         if self.prompt.is_some() {
             self.prompt_key(code);
             return true;
         }
         match code {
-            KeyCode::Char('q') | KeyCode::Esc => return false,
-            KeyCode::Tab => self.focus = self.focus.cycle(true),
-            KeyCode::BackTab => self.focus = self.focus.cycle(false),
+            KeyCode::Char('q') => return false,
+            KeyCode::Esc => self.back(),
+            KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('z') => self.zoom = !self.zoom,
+            KeyCode::Char(c) if View::from_digit(c).is_some() => {
+                self.set_view(View::from_digit(c).unwrap_or_default())
+            }
+            KeyCode::Tab => self.focus = self.view.cycle(self.focus, true),
+            KeyCode::BackTab => self.focus = self.view.cycle(self.focus, false),
             KeyCode::Char('p') => self.prompt = Some((PromptKind::Page, String::new())),
             KeyCode::Char('/') => self.prompt = Some((PromptKind::Search, String::new())),
             KeyCode::Char('n') => self.next_hit(true),
@@ -266,18 +269,46 @@ impl<'a> App<'a> {
     }
 
     fn key(&mut self, code: KeyCode) {
-        match (self.focus, code) {
-            (Focus::Records, _) => self.records_key(code),
-            (Focus::Tree, _) => self.tree_key(code),
-            (focus, code) => {
+        match self.focus {
+            Panel::Records => self.records_key(code),
+            Panel::Tree => self.tree_key(code),
+            Panel::Fields | Panel::Hex => {
                 self.sync_detail();
                 if let Some(detail) = &mut self.detail {
-                    match focus {
-                        Focus::Hex => detail.hex_key(code),
+                    match self.focus {
+                        Panel::Hex => detail.hex_key(code),
                         _ => detail.parts_key(code),
                     }
                 }
             }
+            Panel::Summary | Panel::Info => {}
+        }
+    }
+
+    /// Keeps the focus if the view shows it, else focuses the view's home panel.
+    fn set_view(&mut self, view: View) {
+        self.view = view;
+        self.zoom = false;
+        if !view.has(self.focus) {
+            self.focus = view.home();
+        }
+    }
+
+    /// Focuses `panel`, in the nearest view showing it (Enter).
+    fn show(&mut self, panel: Panel) {
+        let view = self.view.showing(panel);
+        if view != self.view {
+            self.set_view(view);
+        }
+        self.focus = panel;
+    }
+
+    /// Leaves the zoom, else goes up a view (Esc).
+    fn back(&mut self) {
+        if self.zoom {
+            self.zoom = false;
+        } else if let Some(up) = self.view.up() {
+            self.set_view(up);
         }
     }
 
@@ -306,7 +337,7 @@ impl<'a> App<'a> {
             KeyCode::Home | KeyCode::Char('g') => 0,
             KeyCode::End | KeyCode::Char('G') => last,
             KeyCode::Enter => {
-                self.focus = Focus::Parts;
+                self.show(Panel::Fields);
                 sel
             }
             _ => sel,
@@ -498,7 +529,7 @@ impl<'a> App<'a> {
                     view.select(tree, parent);
                 }
             }
-            KeyCode::Enter => self.focus = Focus::Records,
+            KeyCode::Enter => self.show(Panel::Records),
             _ => {}
         }
         if let Some(node) = self.tree_view.selected() {
@@ -600,11 +631,13 @@ impl<'a> App<'a> {
         line
     }
 
-    fn record_line(&self, row: usize) -> Line<'static> {
+    /// `compact`: offset, acronym and name only, for a narrow list.
+    fn record_line(&self, row: usize, compact: bool) -> Line<'static> {
         match self.rows.get(row) {
             Row::Anomaly(k) => {
                 let a = &self.index.anomalies[k];
-                Line::from(format!(" {:>11X}  !! {}", a.offset, a.kind)).fg(Color::Red)
+                let width = if compact { 9 } else { 11 };
+                Line::from(format!(" {:>width$X}  !! {}", a.offset, a.kind)).fg(Color::Red)
             }
             Row::Record(i) => {
                 let rec = &self.index.records[i];
@@ -617,7 +650,7 @@ impl<'a> App<'a> {
                 } else {
                     Span::from(" ")
                 };
-                let mut line = Line::from(vec![marker, Span::from(record_text(rec))]);
+                let mut line = Line::from(vec![marker, Span::from(record_text(rec, compact))]);
                 // Layout anomalies are computed for visible rows only.
                 for a in layout_anomalies(self.data, &self.index, i) {
                     line.push_span(Span::from(format!("  ! {}", a.kind)).fg(Color::Red));
@@ -661,7 +694,7 @@ impl<'a> App<'a> {
     fn breadcrumb(&self) -> Line<'static> {
         let tree = self.tree();
         let Some(node) = self.current_record().and_then(|r| tree.node_of(r)) else {
-            return Line::from(HELP).fg(Color::DarkGray);
+            return Line::from(HINT).fg(Color::DarkGray);
         };
         let mut path: Vec<_> = tree.ancestors(node).collect();
         path.reverse();
@@ -676,9 +709,9 @@ impl<'a> App<'a> {
         Line::from(text)
     }
 
-    fn block(&self, title: String, focus: Focus) -> Block<'static> {
+    fn block(&self, title: String, panel: Panel) -> Block<'static> {
         let block = Block::bordered().title(title);
-        if self.focus == focus {
+        if self.focus == panel {
             block.border_style(Style::new().fg(Color::Cyan))
         } else {
             block
@@ -688,27 +721,37 @@ impl<'a> App<'a> {
     fn draw(&mut self, frame: &mut Frame) {
         self.sync_detail();
         let indexing = !self.progress.is_complete();
-        let [main, status_area, gauge_area] = Layout::vertical([
+        let [bar_area, main, status_area, gauge_area] = Layout::vertical([
+            Constraint::Length(1),
             Constraint::Min(1),
             Constraint::Length(1),
             Constraint::Length(u16::from(indexing)),
         ])
         .areas(frame.area());
-        // Left: tree, decoded parts, info. Right: records, hex, as wide as the records.
-        let [left, right] =
-            Layout::horizontal([Constraint::Percentage(30), Constraint::Min(1)]).areas(main);
-        let [tree_area, parts_area, info_area] = Layout::vertical([
-            Constraint::Percentage(45),
-            Constraint::Min(3),
-            Constraint::Length(9),
-        ])
-        .areas(left);
-        let [list_area, hex_area] =
-            Layout::vertical([Constraint::Percentage(45), Constraint::Min(1)]).areas(right);
+        self.draw_bar(frame, bar_area);
 
-        self.draw_tree(frame, tree_area);
-        self.draw_records(frame, list_area);
-        self.draw_detail(frame, hex_area, parts_area, info_area);
+        let layout = if self.zoom {
+            vec![(self.focus, main)]
+        } else {
+            self.view.layout(main)
+        };
+        let area_of = |panel| layout.iter().find(|&&(p, _)| p == panel).map(|&(_, r)| r);
+        for &(panel, area) in &layout {
+            match panel {
+                Panel::Summary => self.draw_summary(frame, area),
+                Panel::Tree => self.draw_tree(frame, area),
+                Panel::Records => self.draw_records(frame, area),
+                Panel::Fields | Panel::Info | Panel::Hex => {}
+            }
+        }
+        let (hex, fields, info) = (
+            area_of(Panel::Hex),
+            area_of(Panel::Fields),
+            area_of(Panel::Info),
+        );
+        if hex.is_some() || fields.is_some() || info.is_some() {
+            self.draw_detail(frame, hex, fields, info);
+        }
         frame.render_widget(self.status(), status_area);
 
         if indexing {
@@ -718,30 +761,102 @@ impl<'a> App<'a> {
                 .label(format!("Indexing {:.0}%", ratio * 100.0));
             frame.render_widget(gauge, gauge_area);
         }
+        if self.help {
+            self.draw_help(frame, main);
+        }
+    }
+
+    /// The views, the current one highlighted, and the file.
+    fn draw_bar(&self, frame: &mut Frame, area: Rect) {
+        let mut views = Line::default();
+        for view in View::ALL {
+            let label = Span::from(format!(" {} {} ", view.number(), view.title()));
+            views.push_span(if view == self.view {
+                label.fg(Color::Black).bg(Color::Cyan).bold()
+            } else {
+                label.fg(Color::DarkGray)
+            });
+        }
+        let zoom = if self.zoom { "zoom (Esc)  " } else { "" };
+        let file = Line::from(format!("{zoom}{}  ?: keys ", self.path)).right_aligned();
+        let width = u16::try_from(file.width()).unwrap_or(u16::MAX);
+        let [left, right] =
+            Layout::horizontal([Constraint::Min(0), Constraint::Length(width)]).areas(area);
+        frame.render_widget(views, left);
+        frame.render_widget(file.fg(Color::DarkGray), right);
+    }
+
+    /// What the file holds, as far as it is indexed.
+    fn draw_summary(&self, frame: &mut Frame, area: Rect) {
+        let tree = self.tree();
+        let row = |name: &str, value: String| {
+            Line::from(vec![
+                Span::from(format!(" {name:<10}")).bold(),
+                Span::from(value),
+            ])
+        };
+        let mut lines = vec![
+            row("File", self.path.clone()),
+            row("Size", size_text(self.data.len() as u64)),
+            row("Envelope", self.envelope.name().to_owned()),
+            row("Records", self.index.records.len().to_string()),
+            row("Pages", tree.pages().len().to_string()),
+            row("Anomalies", self.index.anomalies.len().to_string()),
+        ];
+        if !self.progress.is_complete() {
+            let percent = self.progress.ratio() * 100.0;
+            lines.push(row("Indexed", format!("{percent:.0}%")));
+        }
+        let block = self.block(" Summary ".to_owned(), Panel::Summary);
+        frame.render_widget(Paragraph::new(lines).block(block), area);
+    }
+
+    fn draw_help(&self, frame: &mut Frame, area: Rect) {
+        let lines = help_lines(self.view);
+        let width = lines.iter().map(Line::width).max().unwrap_or(0) as u16 + 4;
+        let height = lines.len() as u16 + 2;
+        let [popup] = Layout::horizontal([Constraint::Length(width)])
+            .flex(Flex::Center)
+            .areas(area);
+        let [popup] = Layout::vertical([Constraint::Length(height)])
+            .flex(Flex::Center)
+            .areas(popup);
+        let block = Block::bordered()
+            .title(format!(" Keys — {} ", self.view.title()))
+            .title_bottom(" any key to close ")
+            .border_style(Style::new().fg(Color::Cyan));
+        frame.render_widget(Clear, popup);
+        frame.render_widget(Paragraph::new(lines).block(block), popup);
     }
 
     fn draw_detail(
         &mut self,
         frame: &mut Frame,
-        hex_area: Rect,
-        parts_area: Rect,
-        info_area: Rect,
+        hex_area: Option<Rect>,
+        fields_area: Option<Rect>,
+        info_area: Option<Rect>,
     ) {
-        let hex_block = self.block(format!(" Hex — {} ", self.text_column.name()), Focus::Hex);
-        let parts_title = match self.detail.as_ref().map(|d| self.index.records[d.rec]) {
-            Some(r) if r.is_line_data() => " Line data ".to_owned(),
-            Some(r) => format!(" {} ", registry::display_name(r.id)),
-            None => " Decoded ".to_owned(),
+        let hex_block = self.block(format!(" Hex — {} ", self.text_column.name()), Panel::Hex);
+        let fields_title = match self.detail.as_ref().map(|d| self.index.records[d.rec]) {
+            Some(r) if r.is_line_data() => " Fields — Line data ".to_owned(),
+            Some(r) => format!(" Fields — {} ", registry::display_name(r.id)),
+            None => " Fields ".to_owned(),
         };
-        let parts_block = self.block(parts_title, Focus::Parts);
-        let info_block = Block::bordered().title(" Info ");
+        let fields_block = self.block(fields_title, Panel::Fields);
+        let info_block = self.block(" Info ".to_owned(), Panel::Info);
         let Some(detail) = &mut self.detail else {
-            frame.render_widget(hex_block, hex_area);
-            frame.render_widget(parts_block, parts_area);
-            frame.render_widget(info_block, info_area);
+            for (area, block) in [
+                (hex_area, hex_block),
+                (fields_area, fields_block),
+                (info_area, info_block),
+            ] {
+                if let Some(area) = area {
+                    frame.render_widget(block, area);
+                }
+            }
             return;
         };
-        let focused = self.focus == Focus::Hex;
+        let focused = self.focus == Panel::Hex;
         detail.hits = self.search.as_ref().map_or_else(Vec::new, |s| {
             let rec = &self.index.records[detail.rec];
             s.within(rec.offset..rec.end())
@@ -749,16 +864,15 @@ impl<'a> App<'a> {
                 .map(|h| h.range.clone())
                 .collect()
         });
-        detail.draw_hex(
-            frame,
-            hex_area,
-            hex_block,
-            self.data,
-            self.text_column,
-            focused,
-        );
-        detail.draw_parts(frame, parts_area, parts_block);
-        detail.draw_info(frame, info_area, info_block);
+        if let Some(area) = hex_area {
+            detail.draw_hex(frame, area, hex_block, self.data, self.text_column, focused);
+        }
+        if let Some(area) = fields_area {
+            detail.draw_parts(frame, area, fields_block);
+        }
+        if let Some(area) = info_area {
+            detail.draw_info(frame, area, info_block);
+        }
     }
 
     fn draw_tree(&mut self, frame: &mut Frame, area: Rect) {
@@ -769,9 +883,9 @@ impl<'a> App<'a> {
             .selected()
             .and_then(|s| nodes.iter().position(|&n| n == s));
         let items: Vec<Line> = nodes.iter().map(|&n| self.tree_line(n)).collect();
-        let title = format!(" {} pages ", self.tree().pages().len());
+        let title = format!(" Tree — {} pages ", self.tree().pages().len());
         let list = List::new(items)
-            .block(self.block(title, Focus::Tree))
+            .block(self.block(title, Panel::Tree))
             .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
         frame.render_stateful_widget(
             list,
@@ -791,31 +905,88 @@ impl<'a> App<'a> {
             .min(len.saturating_sub(height));
         let start = self.top;
         let end = (start + height).min(len);
-        let items: Vec<Line> = (start..end).map(|row| self.record_line(row)).collect();
+        // Below this, the full line would show little more than the offset.
+        let compact = area.width < 80;
+        let items: Vec<Line> = (start..end)
+            .map(|row| self.record_line(row, compact))
+            .collect();
         let title = format!(
-            " {} — {} — {} records, {} anomalies ",
-            self.path,
-            self.envelope.name(),
+            " Records — {} records, {} anomalies ",
             self.index.records.len(),
             self.index.anomalies.len()
         );
         let list = List::new(items)
-            .block(
-                self.block(title, Focus::Records)
-                    .title_bottom(format!(" {HELP} ")),
-            )
+            .block(self.block(title, Panel::Records))
             .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
         let mut view = ListState::default().with_selected(Some(self.selected - start));
         frame.render_stateful_widget(list, area, &mut view);
     }
 }
 
-fn record_text(r: &Record) -> String {
+/// Keys of the `?` popup: those valid anywhere, then those of the view's panels.
+fn help_lines(view: View) -> Vec<Line<'static>> {
+    const GLOBAL: [(&str, &str); 11] = [
+        ("1 2 3", "views: Overview, Navigate, Inspect"),
+        ("Enter Esc", "down, up a level"),
+        ("Tab S-Tab", "next, previous panel"),
+        ("z", "zoom the panel (Esc to leave)"),
+        ("/", "search"),
+        ("n N", "next, previous match"),
+        ("a A", "next, previous anomaly"),
+        ("p", "go to page"),
+        ("t", "hex text: EBCDIC, ASCII"),
+        ("?", "these keys"),
+        ("q", "quit"),
+    ];
+    let key = |k: &str, what: &str| Line::from(format!("  {k:<11}{what}"));
+    let mut lines: Vec<Line> = GLOBAL.iter().map(|&(k, w)| key(k, w)).collect();
+    for &panel in view.panels().iter().filter(|p| p.focusable()) {
+        lines.push(Line::from(format!(" {}", panel.name())).bold());
+        let keys: &[(&str, &str)] = match panel {
+            Panel::Tree => &[
+                ("↑↓ j k", "move; g G: first, last"),
+                ("→ l ← h", "unfold, fold or go to parent"),
+                ("Space", "fold, unfold"),
+            ],
+            Panel::Hex => &[("←→↑↓ hjkl", "cursor; PgUp PgDn, g G")],
+            _ => &[("↑↓ j k", "move; PgUp PgDn, g G")],
+        };
+        lines.extend(keys.iter().map(|&(k, w)| key(k, w)));
+    }
+    lines
+}
+
+fn size_text(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    let mut size = bytes as f64;
+    let mut unit = "bytes";
+    for u in UNITS {
+        if size < 1024.0 {
+            break;
+        }
+        size /= 1024.0;
+        unit = u;
+    }
+    if unit == "bytes" {
+        format!("{bytes} bytes")
+    } else {
+        format!("{size:.1} {unit}")
+    }
+}
+
+fn record_text(r: &Record, compact: bool) -> String {
     let acronym = if r.is_line_data() {
         "LIN"
     } else {
         registry::sf(r.id).map_or("?", |d| d.acronym)
     };
+    if compact {
+        return format!(
+            "{:>9X}  {acronym:<4} {}",
+            r.offset,
+            registry::display_name(r.id)
+        );
+    }
     format!(
         "{:>11X}  {}  {acronym:<6} {:<40}  len={:>5}  flags={:02X}",
         r.offset,
@@ -846,6 +1017,8 @@ mod tests {
         app.index = Index::build_with(data, envelope);
         app.rows.update(&app.index);
         app.progress.done = app.progress.total;
+        // Most tests look at a decoded record.
+        app.set_view(View::Inspect);
         app
     }
 
@@ -871,6 +1044,7 @@ mod tests {
     fn go_to_page_selects_its_begin_and_shows_the_path() {
         let file = sample();
         let mut app = app(file.bytes());
+        app.set_view(View::Navigate);
         app.prompt = Some((PromptKind::Page, String::new()));
         for c in [KeyCode::Char('4'), KeyCode::Enter] {
             app.prompt_key(c);
@@ -895,7 +1069,8 @@ mod tests {
     fn tree_moves_the_record_list() {
         let file = sample();
         let mut app = app(file.bytes());
-        app.focus = Focus::Tree;
+        app.set_view(View::Navigate);
+        app.focus = Panel::Tree;
         app.tree_key(KeyCode::Char('G'));
         // Last visible node: the folded page 4.
         let page4 = app.tree().pages()[3];
@@ -906,7 +1081,7 @@ mod tests {
         assert_eq!(app.tree().node(bag).parent, Some(page4));
         assert_eq!(app.current_record(), Some(app.tree().node(bag).begin));
         // Records drive the tree back.
-        app.focus = Focus::Records;
+        app.focus = Panel::Records;
         app.records_key(KeyCode::Char('g'));
         assert_eq!(app.tree_view.selected(), Some(0));
     }
@@ -937,7 +1112,7 @@ mod tests {
         let mut app = app(file.bytes());
         select(&mut app, "BDT");
         let screen = screen_sized(&mut app, 140, 45);
-        assert!(screen.contains("┌ Begin Document ─"));
+        assert!(screen.contains("┌ Fields — Begin Document ─"));
         assert!(screen.contains("C2FE1  5A 00 18 D3 A8 A8 00 00 00 C4 D6 C3 F0 F0 F0 F0"));
         assert!(screen.contains("└┘ └SFL┘ └SFType┘ └┘ └Res┘ └DocName─"));
         assert!(screen.contains("│DocName  \"DOC00001\""));
@@ -952,7 +1127,7 @@ mod tests {
         let file = sample();
         let mut app = app(file.bytes());
         select(&mut app, "MCF");
-        app.focus = Focus::Parts;
+        app.focus = Panel::Fields;
         assert_eq!(
             detail(&app).selected_part().unwrap().label,
             "Repeating group 1"
@@ -965,7 +1140,7 @@ mod tests {
         assert_eq!(fqn.label, "X'02' Fully Qualified Name");
         assert_eq!(detail(&app).cursor, fqn.range.start);
         // In hex, moving the cursor selects the innermost part under it.
-        app.focus = Focus::Hex;
+        app.focus = Panel::Hex;
         for _ in 0..4 {
             app.key(KeyCode::Right);
         }
@@ -982,7 +1157,7 @@ mod tests {
         let file = sample();
         let mut app = app(file.bytes());
         select(&mut app, "OCD");
-        app.focus = Focus::Hex;
+        app.focus = Panel::Hex;
         app.key(KeyCode::End);
         let rec = app.index.records[detail(&app).rec];
         assert_eq!(detail(&app).cursor, rec.end() - 1);
@@ -1001,34 +1176,136 @@ mod tests {
         let start = app.index.records[detail(&app).rec].offset;
         assert!(screen.contains(&format!("{:>10X}  ", start + 24)));
         // Down moves one row, from the first group after the introducer.
-        app.focus = Focus::Hex;
+        app.focus = Panel::Hex;
         app.key(KeyCode::Down);
         assert_eq!(detail(&app).cursor, start + 9 + 24);
     }
 
     #[test]
-    fn tab_cycles_through_panels() {
+    fn tab_cycles_through_the_panels_of_the_view() {
         let file = sample();
         let mut app = app(file.bytes());
+        app.focus = Panel::Records;
         let mut seen = vec![app.focus];
-        for _ in 0..4 {
+        for _ in 0..3 {
             app.handle_key(KeyCode::Tab);
             seen.push(app.focus);
         }
-        // Z order: tree, records on the first row, decoded parts, hex on the second.
+        // Z order: records, hex on the first row, then fields; Info only shows text.
         assert_eq!(
             seen,
-            [
-                Focus::Records,
-                Focus::Parts,
-                Focus::Hex,
-                Focus::Tree,
-                Focus::Records
-            ]
+            [Panel::Records, Panel::Hex, Panel::Fields, Panel::Records]
         );
-        assert_eq!(Focus::Tree.cycle(false), Focus::Hex);
-        app.records_key(KeyCode::Enter);
-        assert_eq!(app.focus, Focus::Parts);
+        app.handle_key(KeyCode::BackTab);
+        assert_eq!(app.focus, Panel::Fields);
+    }
+
+    #[test]
+    fn enter_and_esc_move_between_views() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        app.set_view(View::Overview);
+        assert_eq!(app.focus, Panel::Tree);
+        // Tree → records → fields, each in the view below.
+        app.handle_key(KeyCode::Enter);
+        assert_eq!((app.view, app.focus), (View::Navigate, Panel::Records));
+        app.handle_key(KeyCode::Enter);
+        assert_eq!((app.view, app.focus), (View::Inspect, Panel::Fields));
+        app.handle_key(KeyCode::Esc);
+        assert_eq!((app.view, app.focus), (View::Navigate, Panel::Records));
+        app.handle_key(KeyCode::Esc);
+        assert_eq!((app.view, app.focus), (View::Overview, Panel::Tree));
+        // Esc at the top does not quit.
+        assert!(app.handle_key(KeyCode::Esc));
+        assert!(!app.handle_key(KeyCode::Char('q')));
+        // Digits keep the focus when the view shows it.
+        app.handle_key(KeyCode::Char('2'));
+        assert_eq!((app.view, app.focus), (View::Navigate, Panel::Tree));
+        app.handle_key(KeyCode::Char('3'));
+        assert_eq!((app.view, app.focus), (View::Inspect, Panel::Fields));
+    }
+
+    #[test]
+    fn views_show_their_panels() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        let titles = |app: &mut App| {
+            let screen = screen(app);
+            ["Summary", "Tree", "Records", "Fields", "Info", "Hex"]
+                .into_iter()
+                .filter(|t| screen.contains(&format!("┌ {t}")))
+                .collect::<Vec<_>>()
+        };
+        app.handle_key(KeyCode::Char('1'));
+        assert_eq!(titles(&mut app), ["Summary", "Tree"]);
+        app.handle_key(KeyCode::Char('2'));
+        assert_eq!(titles(&mut app), ["Tree", "Records"]);
+        app.handle_key(KeyCode::Char('3'));
+        assert_eq!(titles(&mut app), ["Records", "Fields", "Info", "Hex"]);
+        // The bar names the views and the file.
+        let screen = screen(&mut app);
+        let bar = screen.lines().next().unwrap();
+        assert!(
+            bar.starts_with(" 1 Overview  2 Navigate  3 Inspect"),
+            "{bar}"
+        );
+        assert!(bar.ends_with("sample.afp  ?: keys"), "{bar}");
+    }
+
+    #[test]
+    fn overview_summarizes_the_file() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        app.set_view(View::Overview);
+        let screen = screen(&mut app);
+        assert!(screen.contains("│ Envelope  0x5A stream"), "{screen}");
+        assert!(screen.contains("│ Records   205"), "{screen}");
+        assert!(screen.contains("│ Pages     4"), "{screen}");
+        assert!(screen.contains("│ Anomalies 0"), "{screen}");
+        assert_eq!(size_text(512), "512 bytes");
+        assert_eq!(size_text(3 << 30), "3.0 GiB");
+        // The records list in Inspect is narrow: acronym and name stay visible.
+        app.set_view(View::Inspect);
+        assert!(screen_sized(&mut app, 80, 24).contains("│         0  BRG  Begin"));
+    }
+
+    #[test]
+    fn zoom_shows_the_focused_panel_alone() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        select(&mut app, "MCF");
+        app.focus = Panel::Hex;
+        app.handle_key(KeyCode::Char('z'));
+        let screen = screen_sized(&mut app, 200, 45);
+        assert!(screen.contains("zoom (Esc)"));
+        assert!(!screen.contains("┌ Records"));
+        // The whole width: 40 bytes per row instead of 24.
+        let start = app.index.records[detail(&app).rec].offset;
+        assert!(
+            screen.contains(&format!("{:>10X}  ", start + 40)),
+            "{screen}"
+        );
+        app.handle_key(KeyCode::Esc);
+        assert!(!app.zoom);
+        assert_eq!(app.view, View::Inspect);
+    }
+
+    #[test]
+    fn help_lists_the_keys_of_the_view() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        app.handle_key(KeyCode::Char('?'));
+        let shown = screen(&mut app);
+        assert!(shown.contains("Keys — Inspect"), "{shown}");
+        assert!(shown.contains("  z          zoom the panel"));
+        assert!(shown.contains(" Hex"));
+        assert!(!shown.contains("Space      fold"));
+        // Any key closes it, and does nothing else.
+        app.handle_key(KeyCode::Char('q'));
+        assert!(!app.help);
+        app.set_view(View::Navigate);
+        app.handle_key(KeyCode::Char('?'));
+        assert!(screen(&mut app).contains("Space      fold"));
     }
 
     #[test]
@@ -1066,7 +1343,7 @@ mod tests {
         assert_eq!(detail(&app).selected_part().unwrap().label, "DocName");
         let screen = screen(&mut app);
         assert!(screen.contains("/DOC00001  match 1/2"));
-        assert!(screen.contains("│●      C2FE1  D3A8A8  BDT"));
+        assert!(screen.contains("│●    C2FE1  BDT  Begin Document"));
         app.next_hit(true);
         assert_eq!(acronym(&app), "EDT");
         app.next_hit(true);
@@ -1169,7 +1446,11 @@ mod tests {
         let mut app = app(file.bytes());
         // Stray bytes before BDT, then the IMM extension, then the NOP padding,
         // whatever the focus.
-        for focus in Focus::ORDER {
+        let panels = View::ALL
+            .into_iter()
+            .flat_map(|v| v.panels().iter().map(move |&p| (v, p)));
+        for (view, focus) in panels.filter(|(_, p)| p.focusable()) {
+            app.set_view(view);
             app.focus = focus;
             app.handle_key(KeyCode::Char('g'));
             app.selected = 0;
@@ -1211,6 +1492,7 @@ mod tests {
             max_matches: 3,
             code_page: CodePage::Cp037,
             ascii: true,
+            view: View::Inspect,
         };
         let mut app = App::new("sample.afp".into(), data, Envelope::Sf, config);
         app.index = Index::build(data);
@@ -1248,7 +1530,7 @@ mod tests {
         type_search(&mut app, "Lorem");
         // The match is in the text of a Transparent Data sequence.
         assert_eq!(detail(&app).selected_part().unwrap().label, "TRNDATA");
-        app.focus = Focus::Parts;
+        app.focus = Panel::Fields;
         app.handle_key(KeyCode::Up);
         let screen = screen_sized(&mut app, 160, 50);
         assert!(screen.contains("│  TRN Transparent Data  \"Lorem"));
@@ -1268,7 +1550,7 @@ mod tests {
         // A middle IPD of the second image: only Image Data, begun and ended elsewhere.
         app.selected = app.rows.row_of_record(ipds[3]);
         app.sync_detail();
-        app.focus = Focus::Parts;
+        app.focus = Panel::Fields;
         app.handle_key(KeyCode::Down);
         assert_eq!(
             detail(&app).selected_part().unwrap().label,
@@ -1293,7 +1575,7 @@ mod tests {
             .unwrap();
         app.selected = app.rows.row_of_record(gad);
         app.sync_detail();
-        app.focus = Focus::Parts;
+        app.focus = Panel::Fields;
         while !detail(&app)
             .selected_part()
             .unwrap()
@@ -1320,7 +1602,7 @@ mod tests {
             .unwrap();
         app.selected = app.rows.row_of_record(qr);
         app.sync_detail();
-        app.focus = Focus::Parts;
+        app.focus = Panel::Fields;
         while !detail(&app)
             .selected_part()
             .unwrap()
@@ -1348,7 +1630,7 @@ mod tests {
             .unwrap();
         app.selected = app.rows.row_of_record(cpi);
         app.sync_detail();
-        app.focus = Focus::Parts;
+        app.focus = Panel::Fields;
         while detail(&app).selected_part().unwrap().label != "CodePoint" {
             app.handle_key(KeyCode::Down);
         }

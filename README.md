@@ -2,7 +2,7 @@
 
 **afpeek** (AFP + peek) is an explorer for AFP (MO:DCA) print files. It starts as a terminal UI that covers what AFP Lookup, AFP Explorer and AFP Dump do.
 
-> Work in progress. The TUI shows a file's Begin/End tree next to its structured fields, with the anomalies found (`a`/`A`), each field in hex with labeled boxes and decoded with its info sheet, jumps to a page (`p`) and searches (`/`, then `n`/`N`): text in EBCDIC and ASCII (`e:`, `a:`; any case when typed in lowercase; `t` switches the hex view's text between them), hex (`x:5A0010`), structured field type (`sf:BPG`), Begin name (`name:`) or page (`page:3`).
+> Work in progress. The TUI has three views (`1` Overview: a summary of the file and its Begin/End tree; `2` Navigate: the tree and the structured fields; `3` Inspect: a field in hex and decoded; Enter and Esc go down and up, `z` zooms a panel, `?` lists the keys). It finds anomalies (`a`/`A`), shows each field in hex with labeled boxes and decoded with its info sheet, jumps to a page (`p`) and searches (`/`, then `n`/`N`): text in EBCDIC and ASCII (`e:`, `a:`; any case when typed in lowercase; `t` switches the hex view's text between them), hex (`x:5A0010`), structured field type (`sf:BPG`), Begin name (`name:`) or page (`page:3`).
 
 ## Goals
 
@@ -32,7 +32,7 @@ cargo test -p afpeek-core index::    # one module; append a test name to run a s
 cargo clippy --workspace --all-targets
 cargo fmt --all
 cargo run -p afpeek-tui -- file.afp
-cargo run -p afpeek-tui -- --help    # options: --case, --code-page, --text, --max-matches, --config
+cargo run -p afpeek-tui -- --help    # options: --case, --code-page, --text, --max-matches, --view, --config
 nix build                            # reproducible package → ./result/bin/afpeek
 nix run . -- file.afp
 ```
@@ -57,7 +57,7 @@ cargo run --release -p afpeek-tui -- tests/data/samples/sample.afp
 
 ## Configuration
 
-Settings are read from `~/.config/afpeek/config.toml` (or `$XDG_CONFIG_HOME/afpeek/config.toml`); command-line options override them. `afpeek --print-config` writes a commented example: search case (`smart` by default, as vim's `smartcase`), maximum matches, EBCDIC code page (`cp500`, `cp037`), and the hex view's text column at startup. A bad file never prevents afpeek from starting: the problem is shown in the status bar and defaults apply. See `docs/architecture.md`, "Configuration".
+Settings are read from `~/.config/afpeek/config.toml` (or `$XDG_CONFIG_HOME/afpeek/config.toml`); command-line options override them. `afpeek --print-config` writes a commented example: search case (`smart` by default, as vim's `smartcase`), maximum matches, EBCDIC code page (`cp500`, `cp037`), the hex view's text column and the view at startup. A bad file never prevents afpeek from starting: the problem is shown in the status bar and defaults apply. See `docs/architecture.md`, "Configuration".
 
 ## Documentation
 

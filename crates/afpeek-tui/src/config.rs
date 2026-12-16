@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use afpeek_core::{Case, CodePage};
 
-use crate::detail::TextColumn;
+use crate::{detail::TextColumn, view::View};
 
 /// Settings, with their defaults.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +17,8 @@ pub struct Config {
     pub code_page: CodePage,
     /// Hex view text column at startup.
     pub ascii: bool,
+    /// View at startup.
+    pub view: View,
 }
 
 impl Default for Config {
@@ -26,6 +28,7 @@ impl Default for Config {
             max_matches: 100_000,
             code_page: CodePage::Cp500,
             ascii: false,
+            view: View::Overview,
         }
     }
 }
@@ -45,6 +48,8 @@ max_matches = 100000
 code_page = "cp500"
 # Text column of the hex view at startup: ebcdic, ascii.
 text_column = "ebcdic"
+# View at startup: overview, navigate, inspect.
+view = "overview"
 "#;
 
 impl Config {
@@ -109,6 +114,7 @@ impl Config {
                     ("display", "text_column") => text
                         .and_then(parse_text_column)
                         .map(|ascii| self.ascii = ascii),
+                    ("display", "view") => text.and_then(View::from_name).map(|v| self.view = v),
                     _ => {
                         warnings.push(format!("unknown setting {name}"));
                         continue;
@@ -152,6 +158,7 @@ options:
   --case <mode>          smart, sensitive or insensitive
   --code-page <name>     cp500 or cp037
   --text <encoding>      hex view text column: ebcdic or ascii
+  --view <name>          view at startup: overview, navigate or inspect
   --max-matches <n>      matches kept per search
   -h, --help             this help";
 
@@ -188,7 +195,7 @@ impl Args {
                 "--print-config" => out.print_config = true,
                 "--no-config" => out.config = Some(None),
                 "--config" => out.config = Some(Some(PathBuf::from(value()?))),
-                "--case" | "--code-page" | "--text" | "--max-matches" => {
+                "--case" | "--code-page" | "--text" | "--max-matches" | "--view" => {
                     out.overrides.push((name.clone(), value()?))
                 }
                 s if s.starts_with('-') && s.len() > 1 => {
@@ -209,6 +216,7 @@ impl Args {
                 "--case" => config.case = Case::from_name(value).ok_or_else(bad)?,
                 "--code-page" => config.code_page = CodePage::from_name(value).ok_or_else(bad)?,
                 "--text" => config.ascii = parse_text_column(value).ok_or_else(bad)?,
+                "--view" => config.view = View::from_name(value).ok_or_else(bad)?,
                 "--max-matches" => {
                     config.max_matches = value.parse().ok().filter(|&n| n > 0).ok_or_else(bad)?
                 }
@@ -252,7 +260,7 @@ mod tests {
         let mut config = Config::default();
         let warnings = config.apply(
             "[search]\ncase = \"Sensitive\"\nmax_matches = 50\n\
-             [display]\ncode_page = \"cp037\"\ntext_column = \"ascii\"\n",
+             [display]\ncode_page = \"cp037\"\ntext_column = \"ascii\"\nview = \"inspect\"\n",
         );
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(
@@ -262,6 +270,7 @@ mod tests {
                 max_matches: 50,
                 code_page: CodePage::Cp037,
                 ascii: true,
+                view: View::Inspect,
             }
         );
         assert_eq!(config.text_column(), TextColumn::Ascii);
@@ -326,12 +335,20 @@ mod tests {
 
     #[test]
     fn command_line() {
-        let parsed = args(&["--text", "ascii", "--max-matches=10", "f.afp"]).unwrap();
+        let parsed = args(&[
+            "--text",
+            "ascii",
+            "--max-matches=10",
+            "--view=navigate",
+            "f.afp",
+        ])
+        .unwrap();
         assert_eq!(parsed.file.as_deref(), Some("f.afp"));
         let mut config = Config::default();
         parsed.apply(&mut config).unwrap();
         assert!(config.ascii);
         assert_eq!(config.max_matches, 10);
+        assert_eq!(config.view, View::Navigate);
 
         assert_eq!(args(&["--case"]), Err("--case needs a value".into()));
         assert_eq!(

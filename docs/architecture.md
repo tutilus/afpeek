@@ -309,7 +309,7 @@ The core never reads a file: it takes options (`SearchOptions`, the `CodePage` g
 
 1. defaults;
 2. `$XDG_CONFIG_HOME/afpeek/config.toml`, or `~/.config/afpeek/config.toml` (`--config <path>` to pick another, `--no-config` to skip it);
-3. command-line options: `--case`, `--code-page`, `--text`, `--max-matches`;
+3. command-line options: `--case`, `--code-page`, `--text`, `--max-matches`, `--view`;
 4. in a search, `\c` or `\C`.
 
 ```toml
@@ -320,6 +320,7 @@ max_matches = 100000
 [display]
 code_page = "cp500"     # cp500, cp037
 text_column = "ebcdic"  # ebcdic, ascii: hex view text column at startup
+view = "overview"       # overview, navigate, inspect: view at startup
 ```
 
 `afpeek --print-config` writes this example. The file is read as a plain TOML table (`toml`, no derive), setting by setting: a missing file is silent, an unreadable file, invalid TOML, an unknown setting or a bad value is reported in the status bar at startup, and that setting keeps its default while the others apply. A bad command-line option, typed on purpose, is an error.
@@ -354,12 +355,19 @@ text_column = "ebcdic"  # ebcdic, ascii: hex view text column at startup
    3. ~~**GOCA**: drawing orders of GAD (and GDD), across GADs and appended segments.~~ Done.
    4. ~~**BCOCA**: bar code data of BDA (and BDD), with the special functions of 2D bar codes; `sample-barcode.afp`.~~ Done.
    5. ~~**FOCA**: font objects (FNC, FNO, FNI, CPC…), with repeating groups set by their control fields and the FOCA triplets; `sample-font.afp`.~~ Done.
-9. **Search, second round** (TUI on top of the core):
+9. **Views and panels**: the TUI shows one of three views instead of every panel at once, so that it fits an 80×24 terminal and opens on what the file is rather than on raw bytes.
+   1. ~~**Views**: `1` Overview (Summary, Tree), `2` Navigate (Tree, List), `3` Inspect (List, Fields, Info, Hex), named in a bar at the top; Enter goes down a level (tree → records → detail), Esc back up. `z` zooms the focused panel to the whole screen, `?` shows the keys of the current view. The view at startup is a `config.toml` setting (Overview by default) with a matching command-line option. The Parts panel becomes Fields.~~ Done. In a narrow list, a record shows its offset, acronym and name only.
+   2. **Info navigation**: Info takes the focus like the other panels (in the Tab order of its view) and scrolls (`j`/`k`, PageUp/PageDown, `g`/`G`), with an indicator when it holds more than it shows; the scroll resets when the selected part changes.
+   3. **Summary and loading progress**: a `Summary` built by the core during `advance` (envelope, size, documents, page groups, pages, inline and external resources by type, objects by type, anomalies by kind), shared with the CLI and MCP. While a large file is indexed, the Summary shows the bytes done out of the total, throughput and time left, and fills in as chunks arrive; every panel stays usable meanwhile.
+   4. **List tabs**: the Records panel becomes the List, with tabs (Records, Matches, Anomalies) sharing one renderer that builds visible lines only, Enter going to the record. Anomalies lists the index anomalies with counts by kind; layout and decoding anomalies are only known for visible rows, and listing them all would take a background pass through `advance`.
+10. **Search, second round** (TUI on top of the core):
    1. **By record type from the list**: a key on the selected record searches its type (`sf:` with its ID, as vim's `*`), so finding every NOP needs no typing; `sf:` stays available in `/`.
-   2. **Match list popup**: the matches of the current search in a scrollable popup, the number of matches in its title (marked as partial while the search runs, or truncated at `max_matches`), one line per match (offset, record type, page, context) and a summary of the counts per record type; Enter goes to the match. The counts come from the core so the CLI and MCP can reuse them; only visible lines are built.
-10. **Compact hex view**: a key toggles the labeled boxes under the bytes, so that without them each row of bytes takes one line and more of the record fits on screen; bytes keep their color by role, and the cursor, the selected part and match highlights work the same. Its initial state is a `config.toml` setting with a matching command-line option.
-11. **Registry beyond the sample**: the syntax of the remaining MO:DCA structured fields and triplets, then Line Data ones (and FNG, FNN details), checked on real files from `tests/data/private/`.
-12. **CLI** (`afpeek-cli`): index, tree, decode and search from the command line, with the shared query syntax and configuration.
-13. **Editing and extraction**: replacements overlaid on the file, a writer recomputing lengths, extraction of a page or a resource through it.
+   2. **Matches tab**: the matches of the current search in the List's Matches tab (step 9), the number of matches in its title (marked as partial while the search runs, or truncated at `max_matches`), one line per match (offset, record type, page, context) and a summary of the counts per record type. The counts come from the core so the CLI and MCP can reuse them.
+11. **Compact hex view**: a key toggles the labeled boxes under the bytes, so that without them each row of bytes takes one line and more of the record fits on screen; bytes keep their color by role, and the cursor, the selected part and match highlights work the same. Its initial state is a `config.toml` setting with a matching command-line option.
+12. **Registry beyond the sample**: the syntax of the remaining MO:DCA structured fields and triplets, then Line Data ones (and FNG, FNN details), checked on real files from `tests/data/private/`.
+13. **CLI** (`afpeek-cli`): index, tree, decode and search from the command line, with the shared query syntax and configuration.
+14. **Editing and extraction**: replacements overlaid on the file, a writer recomputing lengths, extraction of a page or a resource through it.
 
-The MCP server and rendering remain unordered.
+After v1: a **Resources** tab in the List (name, type, inline or external, uses), which needs each reference (MCF, IPS, IPO, IOB) linked to its resource and prepares extraction.
+
+v1 is released after step 10. The MCP server and rendering remain unordered.
