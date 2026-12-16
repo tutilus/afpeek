@@ -96,18 +96,6 @@ Settings are read from `~/.config/afpeek/config.toml` (or `$XDG_CONFIG_HOME/afpe
 After 1.0, in order: a compact hex view without the boxes, the syntax of the remaining structured fields and triplets, a CLI, then editing AFP files and extracting parts (pages, resources). Also planned: a Resources tab linking each reference to its resource, rendering pages and resources, and an MCP server for AI-driven AFP handling.
 
 ## Development
-## Install
-
-Download the archive for your platform from the [releases](https://github.com/tutilus/afpeek/releases), extract it and put `afpeek` (`afpeek.exe` on Windows) on your `PATH`:
-
-- Linux x86_64: `afpeek-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz`, a static binary for any distribution;
-- Windows x86_64: `afpeek-vX.Y.Z-x86_64-pc-windows-msvc.zip`, to run in Windows Terminal or PowerShell.
-
-Each archive comes with its `.sha256`. With Nix: `nix run github:tutilus/afpeek -- file.afp`. From source: `cargo install --git https://github.com/tutilus/afpeek afpeek-tui`.
-
-Versions and `CHANGELOG.md` are produced by release-please from [Conventional Commits](https://www.conventionalcommits.org) (`feat:`, `fix:`, `feat!:`…): see `docs/architecture.md`, "Releases".
-
-## Getting started
 
 Rust (edition 2024), Cargo workspace, reproducible environment through `flake.nix`. The Rust version is pinned by `rust-toolchain.toml` and resolved by `rust-overlay`, itself locked in `flake.lock`. To change it: `nix flake update rust-overlay`.
 
@@ -119,7 +107,6 @@ cargo test -p afpeek-core index::    # one module; append a test name to run a s
 cargo clippy --workspace --all-targets
 cargo fmt --all
 cargo run -p afpeek-tui -- file.afp
-cargo run -p afpeek-tui -- --help    # options: --case, --code-page, --text, --max-matches, --config, --version
 nix build                            # reproducible package → ./result/bin/afpeek
 nix run . -- file.afp
 ```
@@ -143,7 +130,6 @@ One repository, several crates:
 - `crates/afpeek-tui`: the `afpeek` binary (ratatui + crossterm).
 
 Future frontends (`afpeek-cli`, `afpeek-mcp`) and rendering (`afpeek-render`) will join the workspace the same way. The library will only move to its own repository if an external project needs an independent release cycle, using `git subtree split` or `git filter-repo --subdirectory-filter crates/afpeek-core` to keep its history.
-Settings are read from `~/.config/afpeek/config.toml` (or `$XDG_CONFIG_HOME/afpeek/config.toml`; on Windows `%APPDATA%\afpeek\config.toml`); command-line options override them. `afpeek --print-config` writes a commented example: search case (`smart` by default, as vim's `smartcase`), maximum matches, EBCDIC code page (`cp500`, `cp037`), and the hex view's text column at startup. A bad file never prevents afpeek from starting: the problem is shown in the status bar and defaults apply. See `docs/architecture.md`, "Configuration".
 
 ## Documentation
 
