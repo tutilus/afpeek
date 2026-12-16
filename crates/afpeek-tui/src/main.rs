@@ -35,7 +35,7 @@ use ratatui::{
 };
 use rows::{Row, Rows, layout_anomalies};
 use tree_view::TreeView;
-use view::{Panel, View};
+use view::{Panel, View, scroll_arrows, scroll_indicator};
 
 /// Shown in the status bar when no record is selected.
 const HINT: &str = "?: keys  1 2 3: views  /: search  p: page  q: quit";
@@ -272,16 +272,17 @@ impl<'a> App<'a> {
         match self.focus {
             Panel::Records => self.records_key(code),
             Panel::Tree => self.tree_key(code),
-            Panel::Fields | Panel::Hex => {
+            Panel::Fields | Panel::Hex | Panel::Info => {
                 self.sync_detail();
                 if let Some(detail) = &mut self.detail {
                     match self.focus {
                         Panel::Hex => detail.hex_key(code),
+                        Panel::Info => detail.info_key(code),
                         _ => detail.parts_key(code),
                     }
                 }
             }
-            Panel::Summary | Panel::Info => {}
+            Panel::Summary => {}
         }
     }
 
@@ -884,8 +885,17 @@ impl<'a> App<'a> {
             .and_then(|s| nodes.iter().position(|&n| n == s));
         let items: Vec<Line> = nodes.iter().map(|&n| self.tree_line(n)).collect();
         let title = format!(" Tree — {} pages ", self.tree().pages().len());
+        // Counting visible rows would walk the tree: arrows only.
+        let tree = self.tree();
+        let up = nodes
+            .first()
+            .is_some_and(|&n| self.tree_view.prev(tree, n).is_some());
+        let down = nodes
+            .last()
+            .is_some_and(|&n| self.tree_view.next(tree, n).is_some());
+        let block = scroll_arrows(self.block(title, Panel::Tree), up, down);
         let list = List::new(items)
-            .block(self.block(title, Panel::Tree))
+            .block(block)
             .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
         frame.render_stateful_widget(
             list,
@@ -915,8 +925,9 @@ impl<'a> App<'a> {
             self.index.records.len(),
             self.index.anomalies.len()
         );
+        let block = scroll_indicator(self.block(title, Panel::Records), start, height, len);
         let list = List::new(items)
-            .block(self.block(title, Panel::Records))
+            .block(block)
             .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
         let mut view = ListState::default().with_selected(Some(self.selected - start));
         frame.render_stateful_widget(list, area, &mut view);
@@ -949,6 +960,7 @@ fn help_lines(view: View) -> Vec<Line<'static>> {
                 ("Space", "fold, unfold"),
             ],
             Panel::Hex => &[("←→↑↓ hjkl", "cursor; PgUp PgDn, g G")],
+            Panel::Info => &[("↑↓ j k", "scroll; PgUp PgDn, g G")],
             _ => &[("↑↓ j k", "move; PgUp PgDn, g G")],
         };
         lines.extend(keys.iter().map(|&(k, w)| key(k, w)));
@@ -1191,13 +1203,13 @@ mod tests {
             app.handle_key(KeyCode::Tab);
             seen.push(app.focus);
         }
-        // Z order: records, hex on the first row, then fields; Info only shows text.
+        // Down the left column, then the hex view on the right.
         assert_eq!(
             seen,
-            [Panel::Records, Panel::Hex, Panel::Fields, Panel::Records]
+            [Panel::Records, Panel::Fields, Panel::Info, Panel::Hex]
         );
         app.handle_key(KeyCode::BackTab);
-        assert_eq!(app.focus, Panel::Fields);
+        assert_eq!(app.focus, Panel::Info);
     }
 
     #[test]
@@ -1638,5 +1650,110 @@ mod tests {
         assert!(screen.contains("│Repeating group 1"), "{screen}");
         assert!(screen.contains("│  CodePoint  193"), "{screen}");
         assert!(screen.contains("│FOCA Reference, p. 140"), "{screen}");
+    }
+
+    /// Bottom border of the panel in the bottom-left corner (Info in Inspect).
+    fn info_bottom(screen: &str) -> &str {
+        let line = screen
+            .lines()
+            .rev()
+            .find(|l| l.starts_with('└'))
+            .unwrap_or_default();
+        line.find('┘').map_or(line, |end| &line[..end])
+    }
+
+    #[test]
+    fn info_scrolls_when_it_does_not_fit() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        // A part whose sheet is longer than the panel of an 80×24 terminal.
+        let (row, part) = (0..app.rows.len(&app.index))
+            .find_map(|row| {
+                app.selected = row;
+                app.sync_detail();
+                let detail = app.detail.as_mut()?;
+                (0..detail.decoded.flatten().len()).find_map(|i| {
+                    detail.select(i);
+                    (detail.info().len() > 7).then_some((row, i))
+                })
+            })
+            .expect("a part with a long info sheet");
+        app.selected = row;
+        app.sync_detail();
+        app.detail.as_mut().unwrap().select(part);
+        app.focus = Panel::Info;
+        let screen = screen_sized(&mut app, 80, 24);
+        let bottom = info_bottom(&screen);
+        assert!(bottom.contains(" ▼ 1–7/"), "{screen}");
+
+        app.handle_key(KeyCode::Char('j'));
+        let screen = screen_sized(&mut app, 80, 24);
+        assert!(info_bottom(&screen).contains("▲▼ 2–8/"), "{screen}");
+
+        // G stops on the last screenful.
+        app.handle_key(KeyCode::Char('G'));
+        let screen = screen_sized(&mut app, 80, 24);
+        let bottom = info_bottom(&screen);
+        let (shown, total) = bottom
+            .split_once('–')
+            .and_then(|(_, rest)| rest.split_once('/'))
+            .unwrap();
+        let total = total.trim_end_matches(|c: char| !c.is_ascii_digit());
+        assert_eq!(shown, total, "{screen}");
+        assert!(bottom.contains(" ▲  "), "{screen}");
+        app.handle_key(KeyCode::Char('k'));
+        let screen = screen_sized(&mut app, 80, 24);
+        assert!(info_bottom(&screen).contains("▲▼"), "{screen}");
+
+        // Another part: back to the top.
+        app.focus = Panel::Fields;
+        app.handle_key(KeyCode::Char('j'));
+        let screen = screen_sized(&mut app, 80, 24);
+        let bottom = info_bottom(&screen);
+        assert!(!bottom.contains('▲'), "{screen}");
+    }
+
+    #[test]
+    fn info_without_overflow_has_no_indicator() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        app.focus = Panel::Info;
+        app.handle_key(KeyCode::Char('j'));
+        let shown = screen(&mut app);
+        assert!(!info_bottom(&shown).contains('/'), "{shown}");
+        // The help lists the keys of Info.
+        app.handle_key(KeyCode::Char('?'));
+        let help = screen(&mut app);
+        assert!(help.contains("scroll; PgUp PgDn, g G"), "{help}");
+    }
+
+    #[test]
+    fn lists_show_what_they_hide() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        app.set_view(View::Navigate);
+        app.focus = Panel::Records;
+        let len = app.rows.len(&app.index);
+        // Navigate: the tree's border ends before the records'.
+        let borders = |app: &mut App| {
+            let screen = screen_sized(app, 100, 10);
+            let line = screen.lines().rev().find(|l| l.starts_with('└')).unwrap();
+            let (tree, records) = line.split_once('┘').unwrap();
+            (tree.to_owned(), records.to_owned(), screen)
+        };
+        let (tree, records, screen) = borders(&mut app);
+        assert!(records.contains(&format!(" ▼ 1–6/{len} ")), "{screen}");
+        assert!(tree.contains(" ▼ ") && !tree.contains('▲'), "{screen}");
+
+        app.handle_key(KeyCode::Char('G'));
+        let (_, records, screen) = borders(&mut app);
+        assert!(
+            records.contains(&format!(" ▲  {}–{len}/{len} ", len - 5)),
+            "{screen}"
+        );
+        app.focus = Panel::Tree;
+        app.handle_key(KeyCode::Char('G'));
+        let (tree, _, screen) = borders(&mut app);
+        assert!(tree.contains(" ▲ ") && !tree.contains('▼'), "{screen}");
     }
 }

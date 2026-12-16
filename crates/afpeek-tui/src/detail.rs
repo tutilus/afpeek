@@ -3,6 +3,7 @@
 
 use std::{borrow::Cow, ops::Range};
 
+use crate::view::scroll_indicator;
 use afpeek_core::{
     CodePage, Decoded, Part, PartDef, Record, Role, Value, decode_in,
     registry::{
@@ -84,6 +85,10 @@ pub struct Detail {
     /// Bytes per hex row, set from the width at each draw.
     row_len: usize,
     parts_top: usize,
+    /// First line of the info sheet shown; back to 0 when the part changes.
+    info_top: u16,
+    /// Lines the info panel shows, set at each draw.
+    info_height: u16,
 }
 
 impl Detail {
@@ -113,6 +118,8 @@ impl Detail {
             hits: Vec::new(),
             row_len: 16,
             parts_top: 0,
+            info_top: 0,
+            info_height: 1,
         };
         detail.select(selected);
         detail
@@ -129,7 +136,14 @@ impl Detail {
             return;
         };
         self.cursor = part.range.start;
-        self.selected = i.min(flat.len() - 1);
+        self.set_selected(i.min(flat.len() - 1));
+    }
+
+    fn set_selected(&mut self, i: usize) {
+        if i != self.selected {
+            self.selected = i;
+            self.info_top = 0;
+        }
     }
 
     /// Moves the cursor and selects the innermost part under it.
@@ -143,7 +157,7 @@ impl Detail {
             .iter()
             .rposition(|(_, p)| p.range.contains(&self.cursor))
         {
-            self.selected = i;
+            self.set_selected(i);
         }
     }
 
@@ -177,6 +191,21 @@ impl Detail {
         };
         let target = (self.cursor as i64).saturating_add(delta).max(0) as u64;
         self.set_cursor(target);
+    }
+
+    /// Scrolls the info sheet; the draw clamps it to the last screenful.
+    pub fn info_key(&mut self, code: KeyCode) {
+        let page = self.info_height.saturating_sub(1).max(1);
+        let top = self.info_top;
+        self.info_top = match code {
+            KeyCode::Down | KeyCode::Char('j') => top.saturating_add(1),
+            KeyCode::Up | KeyCode::Char('k') => top.saturating_sub(1),
+            KeyCode::PageDown => top.saturating_add(page),
+            KeyCode::PageUp => top.saturating_sub(page),
+            KeyCode::Home | KeyCode::Char('g') => 0,
+            KeyCode::End | KeyCode::Char('G') => u16::MAX,
+            _ => return,
+        };
     }
 
     pub fn selected_part(&self) -> Option<&Part> {
@@ -214,6 +243,7 @@ impl Detail {
             lines.push(self.byte_line(data, text, start..end, &selected, focused));
             lines.push(self.box_line(start..end));
         }
+        let block = scroll_indicator(block, self.hex_top, visible, rows);
         frame.render_widget(Paragraph::new(lines).block(block), area);
     }
 
@@ -321,6 +351,7 @@ impl Detail {
                 line
             })
             .collect();
+        let block = scroll_indicator(block, self.parts_top, height, flat.len());
         let list = List::new(items)
             .block(block)
             .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
@@ -458,11 +489,20 @@ impl Detail {
         self.decoded.def.map(|d| d.spec)
     }
 
-    pub fn draw_info(&self, frame: &mut Frame, area: Rect, block: Block) {
-        let info = Paragraph::new(self.info())
-            .block(block)
-            .wrap(Wrap { trim: false });
-        frame.render_widget(info, area);
+    /// The info sheet from `info_top`, with the lines shown when it does not fit.
+    pub fn draw_info(&mut self, frame: &mut Frame, area: Rect, block: Block) {
+        let info = Paragraph::new(self.info()).wrap(Wrap { trim: false });
+        let inner = block.inner(area);
+        let total = u16::try_from(info.line_count(inner.width)).unwrap_or(u16::MAX);
+        self.info_height = inner.height;
+        self.info_top = self.info_top.min(total.saturating_sub(inner.height));
+        let block = scroll_indicator(
+            block,
+            self.info_top.into(),
+            inner.height.into(),
+            total.into(),
+        );
+        frame.render_widget(info.scroll((self.info_top, 0)).block(block), area);
     }
 }
 
