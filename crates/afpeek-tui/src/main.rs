@@ -280,6 +280,10 @@ impl<'a> App<'a> {
             KeyCode::Char('p') => self.prompt = Some((PromptKind::Page, String::new())),
             KeyCode::Char('/') => self.prompt = Some((PromptKind::Search, String::new())),
             KeyCode::Char('*') => self.search_type(),
+            KeyCode::Char('m') => {
+                self.show(Panel::List);
+                self.list_tab = ListTab::Matches;
+            }
             KeyCode::Char('n') => self.next_hit(true),
             KeyCode::Char('N') => self.next_hit(false),
             KeyCode::Char('a') => self.next_anomaly(true),
@@ -1046,7 +1050,7 @@ impl<'a> App<'a> {
 
 /// Keys of the `?` popup: those valid anywhere, then those of the view's panels.
 fn help_lines(view: View) -> Vec<Line<'static>> {
-    const GLOBAL: [(&str, &str); 12] = [
+    const GLOBAL: [(&str, &str); 13] = [
         ("1 2 3", "views: Overview, Navigate, Inspect"),
         ("Enter Esc", "down, up a level"),
         ("Tab S-Tab", "next, previous panel"),
@@ -1054,6 +1058,7 @@ fn help_lines(view: View) -> Vec<Line<'static>> {
         ("/", "search"),
         ("*", "search the selected record's type"),
         ("n N", "next, previous match"),
+        ("m", "list the matches"),
         ("a A", "next, previous anomaly"),
         ("p", "go to page"),
         ("t", "hex text: EBCDIC, ASCII"),
@@ -2213,5 +2218,24 @@ mod tests {
         let search = app.search.as_ref().unwrap();
         assert_eq!(search.input, "sf:000000");
         assert_eq!(search.hits.len(), lines);
+    }
+
+    #[test]
+    fn m_lists_the_matches() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        type_search(&mut app, "sf:PTX");
+        // From Overview: down to Navigate, whose List shows the matches.
+        app.set_view(View::Overview);
+        app.handle_key(KeyCode::Char('m'));
+        assert_eq!((app.view, app.focus), (View::Navigate, Panel::List));
+        assert_eq!(app.list_tab, ListTab::Matches);
+        // From Inspect: its own List, focused.
+        app.list_tab = ListTab::Records;
+        app.set_view(View::Inspect);
+        app.focus = Panel::Hex;
+        app.handle_key(KeyCode::Char('m'));
+        assert_eq!((app.view, app.focus), (View::Inspect, Panel::List));
+        assert_eq!(app.list_tab, ListTab::Matches);
     }
 }
