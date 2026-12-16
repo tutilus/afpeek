@@ -93,6 +93,12 @@ impl Tree {
             .find(|&id| self.node(id).contains(rec))
     }
 
+    /// 1-based number of the page holding `rec`.
+    pub fn page_of(&self, rec: RecIdx) -> Option<usize> {
+        let node = self.node_of(rec)?;
+        self.ancestors(node).find_map(|id| self.page_number(id))
+    }
+
     /// `id`, then its parent, up to the root.
     pub fn ancestors(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
         std::iter::successors(Some(id), |&id| self.node(id).parent)

@@ -20,8 +20,9 @@ use std::{
 };
 
 use afpeek_core::{
-    AfpFile, CodePage, Envelope, Hit, Index, IndexBuilder, NodeId, Progress, Query, Record,
-    SearchOptions, Searcher, SfId, Summary, Tree, ebcdic, envelope, registry, search::QUERY_SYNTAX,
+    AfpFile, CodePage, Envelope, Hit, Index, IndexBuilder, MatchCounts, NodeId, Progress, Query,
+    Record, SearchOptions, Searcher, SfId, Summary, Tree, ebcdic, envelope, registry,
+    search::QUERY_SYNTAX,
 };
 use anyhow::{Context, Result};
 use config::{Args, Config};
@@ -44,6 +45,8 @@ const HINT: &str = "?: keys  1 2 3: views  /: search  p: page  q: quit";
 
 /// Bytes indexed between two updates sent to the UI.
 const CHUNK_BYTES: usize = 16 << 20;
+/// Bytes shown on each side of a match in the Matches tab.
+const MATCH_CONTEXT: usize = 16;
 /// Bytes searched per UI loop iteration: a few milliseconds.
 const SEARCH_BYTES: usize = 32 << 20;
 
@@ -120,6 +123,7 @@ struct Search<'a> {
     progress: Progress,
     /// Matches kept; the search stops beyond.
     max: usize,
+    counts: MatchCounts,
 }
 
 impl Search<'_> {
@@ -280,10 +284,7 @@ impl<'a> App<'a> {
             KeyCode::Char('p') => self.prompt = Some((PromptKind::Page, String::new())),
             KeyCode::Char('/') => self.prompt = Some((PromptKind::Search, String::new())),
             KeyCode::Char('*') => self.search_type(),
-            KeyCode::Char('m') => {
-                self.show(Panel::List);
-                self.list_tab = ListTab::Matches;
-            }
+            KeyCode::Char('m') => self.toggle_matches(),
             KeyCode::Char('n') => self.next_hit(true),
             KeyCode::Char('N') => self.next_hit(false),
             KeyCode::Char('a') => self.next_anomaly(true),
@@ -399,6 +400,17 @@ impl<'a> App<'a> {
         }
     }
 
+    /// `m`: the List's Matches tab, or back to its Records once there.
+    fn toggle_matches(&mut self) {
+        let on_matches = self.focus == Panel::List && self.list_tab == ListTab::Matches;
+        self.show(Panel::List);
+        self.list_tab = if on_matches {
+            ListTab::Records
+        } else {
+            ListTab::Matches
+        };
+    }
+
     fn select_anomaly(&mut self, k: usize) {
         self.selected = self.rows.row_of_anomaly(k);
         self.sync_tree();
@@ -453,6 +465,7 @@ impl<'a> App<'a> {
                         total: self.data.len() as u64,
                     },
                     max: self.config.max_matches,
+                    counts: MatchCounts::default(),
                 });
                 self.advance_search();
             }
@@ -479,6 +492,7 @@ impl<'a> App<'a> {
                 &mut search.hits,
             );
             search.hits.truncate(search.max);
+            search.counts.update(&self.index, &search.hits);
         }
         if search.current.is_some() {
             return;
@@ -704,28 +718,41 @@ impl<'a> App<'a> {
         Line::from(format!(" {:>width$X}  !! {}", a.offset, a.kind)).fg(Color::Red)
     }
 
-    /// Where match `i` starts, and the record holding it.
+    /// Where match `i` starts, the type and page of its record, and the match
+    /// in its context (or the type's name, for queries matching records).
     fn match_line(&self, i: usize, compact: bool) -> Line<'static> {
-        let Some(hit) = self.search.as_ref().and_then(|s| s.hits.get(i)) else {
+        let Some(search) = &self.search else {
+            return Line::default();
+        };
+        let Some(hit) = search.hits.get(i) else {
             return Line::default();
         };
         let width = if compact { 9 } else { 11 };
-        let what = match hit.rec {
-            Some(r) => {
-                let rec = &self.index.records[r as usize];
-                let acronym = if rec.is_line_data() {
-                    "LIN"
-                } else {
-                    registry::sf(rec.id).map_or("?", |d| d.acronym)
-                };
-                format!("{acronym:<4} {}", registry::display_name(rec.id))
-            }
-            None => "between records".to_owned(),
-        };
-        Line::from(vec![
+        let rec = hit.rec.map(|r| (r, self.index.records[r as usize]));
+        let acronym = rec.map_or("", |(_, rec)| acronym(rec.id));
+        let page = rec
+            .and_then(|(r, _)| self.tree().page_of(r))
+            .map_or(String::new(), |n| format!("#{n}"));
+        let mut line = Line::from(vec![
             Span::from("●").fg(Color::Yellow),
-            Span::from(format!("{:>width$X}  {what}", hit.range.start)),
-        ])
+            Span::from(format!("{:>width$X}  {acronym:<4} ", hit.range.start)),
+            Span::from(format!("{page:<4} ")).fg(Color::DarkGray),
+        ]);
+        let query = search.searcher.query();
+        match hit.context(self.data, &self.index, query, self.cp, MATCH_CONTEXT) {
+            Some(c) => {
+                line.push_span(Span::from(c.before));
+                line.push_span(Span::from(c.matched).fg(Color::Yellow).bold());
+                line.push_span(Span::from(c.after));
+            }
+            None => {
+                let name = rec.map_or("between records".into(), |(_, rec)| {
+                    registry::display_name(rec.id)
+                });
+                line.push_span(Span::from(name.into_owned()));
+            }
+        }
+        line
     }
 
     /// `compact`: offset, acronym and name only, for a narrow list.
@@ -992,9 +1019,15 @@ impl<'a> App<'a> {
         // Below this, the full line would show little more than the offset.
         let compact = area.width < 80;
         let matches = self.search.as_ref().map_or(0, |s| s.hits.len());
+        // Partial while the search runs, truncated at the maximum.
+        let matches_count = match &self.search {
+            Some(s) if matches >= s.max => format!("{matches}+"),
+            Some(s) if !s.is_complete() => format!("{matches}…"),
+            _ => matches.to_string(),
+        };
         let counts = [
             self.index.records.len().to_string(),
-            matches.to_string(),
+            matches_count,
             self.index.anomalies.len().to_string(),
         ];
         let title = list::title(self.list_tab, counts, area.width);
@@ -1017,11 +1050,23 @@ impl<'a> App<'a> {
                     Some(s) if s.is_complete() => " No match",
                     Some(_) => " Searching…",
                 };
+                let header = search.filter(|s| !s.hits.is_empty()).map(|s| {
+                    let mut types: Vec<String> = s
+                        .counts
+                        .most_first()
+                        .into_iter()
+                        .map(|(id, n)| format!("{n} {}", type_label(id)))
+                        .collect();
+                    if s.counts.outside > 0 {
+                        types.push(format!("{} outside records", s.counts.outside));
+                    }
+                    Line::from(format!(" {}", types.join(", ")))
+                });
                 let rows = list::Rows {
                     len: matches,
                     selected: search.and_then(|s| s.current),
                     line: |i| self.match_line(i, compact),
-                    header: None,
+                    header,
                     empty,
                 };
                 self.matches_top = list::draw(frame, area, block, self.matches_top, rows);
@@ -1058,7 +1103,7 @@ fn help_lines(view: View) -> Vec<Line<'static>> {
         ("/", "search"),
         ("*", "search the selected record's type"),
         ("n N", "next, previous match"),
-        ("m", "list the matches"),
+        ("m", "list the matches, back to the records"),
         ("a A", "next, previous anomaly"),
         ("p", "go to page"),
         ("t", "hex text: EBCDIC, ASCII"),
@@ -1221,12 +1266,24 @@ fn size_text(bytes: u64) -> String {
     }
 }
 
+/// `LIN` for line data, `?` for an unregistered type.
+fn acronym(id: SfId) -> &'static str {
+    if id == SfId::LINE_DATA {
+        return "LIN";
+    }
+    registry::sf(id).map_or("?", |d| d.acronym)
+}
+
+/// The acronym, or the hex ID of an unregistered type.
+fn type_label(id: SfId) -> String {
+    match acronym(id) {
+        "?" => id.to_string(),
+        a => a.to_owned(),
+    }
+}
+
 fn record_text(r: &Record, compact: bool) -> String {
-    let acronym = if r.is_line_data() {
-        "LIN"
-    } else {
-        registry::sf(r.id).map_or("?", |d| d.acronym)
-    };
+    let acronym = acronym(r.id);
     if compact {
         return format!(
             "{:>9X}  {acronym:<4} {}",
@@ -2121,7 +2178,7 @@ mod tests {
         );
         assert!(
             screen.contains(&format!(
-                "│●{:>11X}  PTX  Presentation Text Data",
+                "│●{:>11X}  PTX  #1   Presentation Text Data",
                 hits[1].range.start
             )),
             "{screen}"
@@ -2237,5 +2294,50 @@ mod tests {
         app.handle_key(KeyCode::Char('m'));
         assert_eq!((app.view, app.focus), (View::Inspect, Panel::List));
         assert_eq!(app.list_tab, ListTab::Matches);
+        // Again: back to the records, on the current match's record.
+        app.handle_key(KeyCode::Char('j'));
+        let rec = app.current_record();
+        app.handle_key(KeyCode::Char('m'));
+        assert_eq!((app.focus, app.list_tab), (Panel::List, ListTab::Records));
+        assert_eq!(app.current_record(), rec);
+        assert_eq!(rec, app.search.as_ref().unwrap().hits[1].rec);
+        // From another panel, m goes to the matches even if the tab shows them.
+        app.list_tab = ListTab::Matches;
+        app.focus = Panel::Hex;
+        app.handle_key(KeyCode::Char('m'));
+        assert_eq!((app.focus, app.list_tab), (Panel::List, ListTab::Matches));
+    }
+
+    #[test]
+    fn matches_show_page_context_and_counts() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        app.set_view(View::Navigate);
+        type_search(&mut app, "sample");
+        app.handle_key(KeyCode::Char('m'));
+        let screen = screen_sized(&mut app, 120, 14);
+        for expected in [
+            "┌ Records 205 │ Matches 15 │ Anomalies 0 ",
+            // Counts by type, most first.
+            "│ 3 PTX, 2 MPO, 2 IPO, 2 NOP, 1 BPS,",
+            // Resources have no page; the match in its text, introducer left out.
+            "│●         39  BPS       S1SAMPLE ",
+            "│●      C320E  NOP  #1   afpeek sample generated by Ap",
+        ] {
+            assert!(screen.contains(expected), "{expected}\n{screen}");
+        }
+        // Record queries show the type's name; hex shows the bytes around.
+        type_search(&mut app, "x:D3A8AF");
+        let screen = screen_sized(&mut app, 120, 14);
+        assert!(
+            screen.contains("│●      C41BF  BPG  #2   5A 00 10 D3 A8 AF 00 00 00 D7"),
+            "{screen}"
+        );
+        // Partial while searching, truncated at the maximum.
+        app.search.as_mut().unwrap().progress.done = 0;
+        assert!(screen_sized(&mut app, 120, 14).contains("│ Matches 4… │"));
+        app.config.max_matches = 2;
+        type_search(&mut app, "sample");
+        assert!(screen_sized(&mut app, 120, 14).contains("│ Matches 2+ │"));
     }
 }

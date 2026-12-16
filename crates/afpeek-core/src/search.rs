@@ -11,6 +11,7 @@ use crate::ebcdic::{self, CodePage};
 use crate::index::Index;
 use crate::introducer::{SfId, SfLayout};
 use crate::registry;
+use crate::summary::Counts;
 use crate::tree::RecIdx;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,6 +316,128 @@ pub struct Hit {
     pub encoding: Option<TextEncoding>,
 }
 
+/// A match shown in its surroundings: text in the encoding it was found in,
+/// hex for bytes, the name for a name. Control characters show as `·`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Context {
+    pub before: String,
+    pub matched: String,
+    pub after: String,
+}
+
+impl Hit {
+    /// Up to `around` bytes on each side, within the match's record, and within
+    /// its data when the match is there (not the introducer decoded as text);
+    /// `cp` decodes names. `None` for queries matching whole records (`sf:`,
+    /// `page:`), which have no context.
+    pub fn context(
+        &self,
+        data: &[u8],
+        index: &Index,
+        query: &Query,
+        cp: CodePage,
+        around: usize,
+    ) -> Option<Context> {
+        let (start, end) = (self.range.start, self.range.end);
+        let bounds = match self.rec.and_then(|r| index.records.get(r as usize)) {
+            Some(rec) => {
+                let fields = if rec.is_line_data() {
+                    rec.offset + u64::from(rec.prefix)..rec.end()
+                } else {
+                    SfLayout::compute(data, rec).0.data
+                };
+                if fields.start <= start && end <= fields.end {
+                    fields
+                } else {
+                    rec.offset..rec.end()
+                }
+            }
+            None => 0..data.len() as u64,
+        };
+        let bytes = |range: Range<u64>| {
+            let start = range.start.clamp(bounds.start, bounds.end) as usize;
+            let end = range.end.clamp(bounds.start, bounds.end) as usize;
+            data.get(start..end).unwrap_or_default()
+        };
+        let around = around as u64;
+        let matched = bytes(start..end);
+        let show = |b: &[u8]| match self.encoding {
+            Some(TextEncoding::Ascii) => printable(&String::from_utf8_lossy(b)),
+            Some(TextEncoding::Ebcdic(cp) | TextEncoding::Any(cp)) => {
+                printable(&ebcdic::decode(b, cp))
+            }
+            None => b
+                .iter()
+                .map(|x| format!("{x:02X}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+        };
+        match query {
+            Query::SfType(_) | Query::Page(_) => None,
+            Query::Name(_) => Some(Context {
+                before: String::new(),
+                matched: printable(ebcdic::decode(matched, cp).trim_end()),
+                after: String::new(),
+            }),
+            Query::Bytes(_) | Query::Text { .. } => {
+                let mut before = show(bytes(start.saturating_sub(around)..start));
+                let mut after = show(bytes(end..end.saturating_add(around)));
+                // Hex bytes stay apart from the match.
+                if self.encoding.is_none() {
+                    if !before.is_empty() {
+                        before.push(' ');
+                    }
+                    if !after.is_empty() {
+                        after.insert(0, ' ');
+                    }
+                }
+                Some(Context {
+                    before,
+                    matched: show(matched),
+                    after,
+                })
+            }
+        }
+    }
+}
+
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '·' } else { c })
+        .collect()
+}
+
+/// Matches by type of the record holding them, kept up to date as they come.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MatchCounts {
+    pub by_type: Counts<SfId>,
+    /// Matches in bytes outside any record.
+    pub outside: u64,
+    /// Hits counted so far.
+    counted: usize,
+}
+
+impl MatchCounts {
+    /// Counts the hits added since the last call: `hits` only grows (or is
+    /// truncated before this is called).
+    pub fn update(&mut self, index: &Index, hits: &[Hit]) {
+        for hit in hits.get(self.counted..).unwrap_or_default() {
+            match hit.rec.and_then(|r| index.records.get(r as usize)) {
+                Some(rec) => self.by_type.add(rec.id, 1),
+                None => self.outside += 1,
+            }
+        }
+        self.counted = self.counted.max(hits.len());
+    }
+
+    /// Types from the most matches to the fewest, ties in ID order.
+    pub fn most_first(&self) -> Vec<(SfId, u64)> {
+        let mut types: Vec<_> = self.by_type.iter().collect();
+        types.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+        types
+    }
+}
+
 /// Search in progress. Hits come in file order.
 pub struct Searcher<'a> {
     data: &'a [u8],
@@ -512,6 +635,66 @@ mod tests {
 
     fn recs(hits: &[Hit]) -> Vec<Option<RecIdx>> {
         hits.iter().map(|h| h.rec).collect()
+    }
+
+    #[test]
+    fn context_shows_matches_in_their_surroundings() {
+        let file = file();
+        let index = Index::build(&file);
+        let context = |input: &str, around| {
+            let query = Query::parse(input, &SearchOptions::default()).unwrap();
+            let hits = search(&file, input);
+            hits[0].context(&file, &index, &query, CodePage::Cp500, around)
+        };
+        let c = context("a:text", 6).unwrap();
+        // The NOP ends right after its text: nothing past the record.
+        assert_eq!(
+            (c.before.as_str(), c.matched.as_str(), c.after.as_str()),
+            ("ascii ", "text", "")
+        );
+        // In the data: the introducer before the name is left out.
+        let c = context("e:PAGE", 2).unwrap();
+        assert_eq!(
+            (c.before.as_str(), c.matched.as_str(), c.after.as_str()),
+            ("", "PAGE", "1 ")
+        );
+        // After the low byte of the BPG's length, before its flags.
+        let c = context("x:D3A8AF", 1).unwrap();
+        assert_eq!(
+            (c.before.as_str(), c.matched.as_str(), c.after.as_str()),
+            ("10 ", "D3 A8 AF", " 00")
+        );
+        let c = context("name:age2", 4).unwrap();
+        assert_eq!((c.before.as_str(), c.matched.as_str()), ("", "PAGE2"));
+        assert_eq!(context("sf:BPG", 4), None);
+        assert_eq!(context("page:2", 4), None);
+    }
+
+    #[test]
+    fn match_counts_follow_the_hits() {
+        let file = file();
+        let index = Index::build(&file);
+        let mut hits = search(&file, "e:PAGE");
+        hits.extend(search(&file, "a:text"));
+        hits.push(Hit {
+            rec: None,
+            range: 0..1,
+            encoding: None,
+        });
+        let mut counts = MatchCounts::default();
+        counts.update(&index, &hits[..1]);
+        assert_eq!(counts.by_type.total(), 1);
+        counts.update(&index, &hits);
+        counts.update(&index, &hits);
+        assert_eq!(counts.most_first(), [(SfId(BPG), 2), (SfId(NOP), 2)]);
+        assert_eq!(counts.outside, 1);
+        // Pages of the matches.
+        let pages: Vec<_> = hits[..4]
+            .iter()
+            .map(|h| index.tree.page_of(h.rec.unwrap()))
+            .collect();
+        assert_eq!(pages, [Some(1), Some(2), Some(1), Some(2)]);
+        assert_eq!(index.tree.page_of(0), None);
     }
 
     #[test]
