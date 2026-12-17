@@ -104,12 +104,13 @@ pub struct Detail {
 
 impl Detail {
     /// Decodes `records[rec]`, with its neighbours for data split over records.
-    /// `edited` stands for the record, if it was changed: bytes, the records in
+    /// The record is at `offset` in the file. `edited` stands for the record, if it was changed: bytes, the records in
     /// them, and which one it is ([`Edits::in_context`](afpeek_core::Edits)).
     pub fn new(
         data: &[u8],
         records: &[Record],
         rec: usize,
+        offset: u64,
         edited: Option<(Vec<u8>, Vec<Record>, usize)>,
         cp: CodePage,
     ) -> Self {
@@ -117,7 +118,7 @@ impl Detail {
         let index = rec;
         let (data, records, rec, base) = match &edited {
             Some((bytes, around, at)) => {
-                let base = records[rec].offset.wrapping_sub(around[*at].offset);
+                let base = offset.wrapping_sub(around[*at].offset);
                 (&bytes[..], &around[..], *at, base)
             }
             None => (data, records, rec, 0),

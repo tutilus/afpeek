@@ -1,65 +1,97 @@
-//! The listed rows: records and index anomalies interleaved by file offset,
-//! without copying the index.
+//! The listed rows: records of the file, records added and index anomalies in their
+//! order, without copying the index.
 
-use afpeek_core::{Anomaly, Index, SfLayout};
+use afpeek_core::{Anomaly, Edits, Index, SfLayout};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Row {
+    /// Of the file, or added: see [`Edits::is_added`].
     Record(usize),
     Anomaly(usize),
 }
 
+/// A row that is not a record of the file.
+#[derive(Debug, Clone, Copy)]
+struct Extra {
+    row: usize,
+    /// Records of the file before it.
+    before: usize,
+    what: Row,
+}
+
 #[derive(Debug, Default)]
 pub struct Rows {
-    /// Row of each index anomaly, increasing.
-    anomaly_rows: Vec<usize>,
+    /// In row order.
+    extras: Vec<Extra>,
+    /// Position in `extras` of each index anomaly, increasing.
+    anomalies: Vec<usize>,
+    /// Changes `extras` was made with.
+    revision: u64,
 }
 
 impl Rows {
-    /// Places anomalies added to `index` since the last call. Rows already placed
-    /// never move: later records always come after earlier anomalies.
-    pub fn update(&mut self, index: &Index) {
-        for k in self.anomaly_rows.len()..index.anomalies.len() {
+    /// Places anomalies added to `index` since the last call, and records added by
+    /// `edits`. Without the latter, rows already placed never move: later records
+    /// always come after earlier anomalies.
+    pub fn update(&mut self, index: &Index, edits: &Edits) {
+        let mut added: Vec<(usize, usize)> = edits
+            .additions_by_place()
+            .map(|(before, rec)| (before as usize, rec as usize))
+            .collect();
+        if self.revision != edits.revision() || !added.is_empty() {
+            self.revision = edits.revision();
+            self.extras.clear();
+            self.anomalies.clear();
+        }
+        added.reverse();
+        for k in self.anomalies.len()..index.anomalies.len() {
             let offset = index.anomalies[k].offset;
             // An anomaly comes before a record at the same offset.
-            let records_before = index.records.partition_point(|r| r.offset < offset);
-            self.anomaly_rows.push(k + records_before);
+            let before = index.records.partition_point(|r| r.offset < offset);
+            // Records added follow the one before them: ahead of stray bytes.
+            while let Some((b, rec)) = added.pop_if(|a| a.0 <= before) {
+                self.push(b, Row::Record(rec));
+            }
+            self.anomalies.push(self.extras.len());
+            self.push(before, Row::Anomaly(k));
+        }
+        while let Some((before, rec)) = added.pop() {
+            self.push(before, Row::Record(rec));
         }
     }
 
+    fn push(&mut self, before: usize, what: Row) {
+        let row = self.extras.len() + before;
+        self.extras.push(Extra { row, before, what });
+    }
+
     pub fn len(&self, index: &Index) -> usize {
-        index.records.len() + self.anomaly_rows.len()
+        index.records.len() + self.extras.len()
     }
 
     pub fn get(&self, row: usize) -> Row {
-        match self.anomaly_rows.binary_search(&row) {
-            Ok(k) => Row::Anomaly(k),
+        match self.extras.binary_search_by_key(&row, |e| e.row) {
+            Ok(k) => self.extras[k].what,
             Err(k) => Row::Record(row - k),
         }
     }
 
     pub fn row_of_record(&self, i: usize) -> usize {
-        // Anomaly k sits after `anomaly_rows[k] - k` records, which never decreases.
-        let (mut lo, mut hi) = (0, self.anomaly_rows.len());
-        while lo < hi {
-            let k = (lo + hi) / 2;
-            if self.anomaly_rows[k] - k <= i {
-                lo = k + 1;
-            } else {
-                hi = k;
-            }
+        let added = self.extras.iter().find(|e| e.what == Row::Record(i));
+        match added {
+            Some(extra) => extra.row,
+            None => i + self.extras.partition_point(|e| e.before <= i),
         }
-        i + lo
     }
 
     pub fn row_of_anomaly(&self, k: usize) -> usize {
-        self.anomaly_rows[k]
+        self.extras[self.anomalies[k]].row
     }
 
     /// Last index anomaly at `row` or above it.
     pub fn anomaly_up_to(&self, row: usize) -> Option<usize> {
-        self.anomaly_rows
-            .partition_point(|&r| r <= row)
+        self.anomalies
+            .partition_point(|&e| self.extras[e].row <= row)
             .checked_sub(1)
     }
 
@@ -67,7 +99,7 @@ impl Rows {
     pub fn record_at(&self, row: usize) -> usize {
         match self.get(row) {
             Row::Record(i) => i,
-            Row::Anomaly(k) => self.anomaly_rows[k] - k,
+            Row::Anomaly(k) => self.extras[self.anomalies[k]].before,
         }
     }
 
@@ -81,7 +113,9 @@ impl Rows {
     ) -> Option<usize> {
         let has_anomaly = |row: usize| match self.get(row) {
             Row::Anomaly(_) => true,
-            Row::Record(i) => !layout_anomalies(data, index, i).is_empty(),
+            Row::Record(i) => {
+                i < index.records.len() && !layout_anomalies(data, index, i).is_empty()
+            }
         };
         if forward {
             (from + 1..self.len(index)).find(|&r| has_anomaly(r))
@@ -128,7 +162,7 @@ mod tests {
             ..Default::default()
         };
         let mut rows = Rows::default();
-        rows.update(&index);
+        rows.update(&index, &Edits::default());
 
         assert_eq!(rows.len(&index), 5);
         let all: Vec<_> = (0..5).map(|r| rows.get(r)).collect();
@@ -156,9 +190,9 @@ mod tests {
             ..Default::default()
         };
         let mut rows = Rows::default();
-        rows.update(&index);
+        rows.update(&index, &Edits::default());
         index.records.push(rec(10, 0));
-        rows.update(&index);
+        rows.update(&index, &Edits::default());
         assert_eq!(rows.get(1), Row::Anomaly(0));
         assert_eq!(rows.get(2), Row::Record(1));
     }
@@ -171,13 +205,57 @@ mod tests {
             ..Default::default()
         };
         let mut rows = Rows::default();
-        rows.update(&index);
+        rows.update(&index, &Edits::default());
         for i in 0..3 {
             assert_eq!(rows.get(rows.row_of_record(i)), Row::Record(i));
         }
         assert_eq!(rows.record_at(0), 0);
         assert_eq!(rows.record_at(3), 2);
         assert_eq!(rows.record_at(5), 2);
+    }
+
+    #[test]
+    fn added_records_take_rows() {
+        // Three records of 9 bytes, stray bytes before the last one.
+        let data = [
+            [0x5A, 0, 8, 0xD3, 0xEE, 0xEE, 0, 0, 0].as_slice(),
+            &[0x5A, 0, 8, 0xD3, 0xEE, 0xEE, 0, 0, 0],
+            &[1, 2],
+            &[0x5A, 0, 8, 0xD3, 0xEE, 0xEE, 0, 0, 0],
+        ]
+        .concat();
+        let index = Index::build(&data);
+        let mut edits = Edits::default();
+        let mut rows = Rows::default();
+        rows.update(&index, &edits);
+        assert_eq!(rows.len(&index), 4);
+        let nop = SfId([0xD3, 0xEE, 0xEE]);
+        let a = edits.add_record(&data, &index, 1, nop).unwrap() as usize;
+        let b = edits.add_record(&data, &index, 2, nop).unwrap() as usize;
+        let c = edits.add_record(&data, &index, 0, nop).unwrap() as usize;
+        rows.update(&index, &edits);
+        let all: Vec<_> = (0..rows.len(&index)).map(|r| rows.get(r)).collect();
+        use Row::{Anomaly, Record};
+        // Those added after a record come before stray bytes.
+        let expected = [
+            Record(0),
+            Record(c),
+            Record(1),
+            Record(a),
+            Anomaly(0),
+            Record(2),
+            Record(b),
+        ];
+        assert_eq!(all, expected);
+        for (row, what) in expected.iter().enumerate() {
+            match *what {
+                Record(i) => assert_eq!((rows.row_of_record(i), rows.record_at(row)), (row, i)),
+                Anomaly(k) => assert_eq!(rows.row_of_anomaly(k), row),
+            }
+        }
+        while edits.undo().is_some() {}
+        rows.update(&index, &edits);
+        assert_eq!(rows.len(&index), 4);
     }
 
     #[test]
@@ -192,7 +270,7 @@ mod tests {
         };
         index.records[1].length = 9;
         let mut rows = Rows::default();
-        rows.update(&index);
+        rows.update(&index, &Edits::default());
 
         assert_eq!(rows.find_anomaly(&index, &data, 0, true), Some(1));
         assert_eq!(rows.find_anomaly(&index, &data, 1, true), Some(3));
