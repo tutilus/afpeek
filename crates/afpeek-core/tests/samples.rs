@@ -438,6 +438,12 @@ fn sample_search() {
     assert!(s("lorem").iter().all(|&a| a == "PTX"));
     // The embedded TrueType font, in ASCII.
     assert_eq!(s("a:glyf"), ["OCD"]);
+    // Page 4 places each letter of this font on its own, in UTF-16BE.
+    assert!(s("TrueType font: DejaVu").is_empty());
+    assert_eq!(s("ptx:TrueType font: DejaVu"), ["PTX"]);
+    assert_eq!(s("ptx:lorem").len(), s("lorem").len());
+    // Cells of a table row, moved apart.
+    assert_eq!(s("ptx:amet statement 9"), ["PTX"]);
 }
 
 #[test]
@@ -453,7 +459,7 @@ fn search_while_indexing() {
             .advance(&index, data.len() as u64, usize::MAX, &mut hits);
         hits
     };
-    for input in ["sf:BPG", "name:PGN", "DOC00001", "page:3"] {
+    for input in ["sf:BPG", "name:PGN", "DOC00001", "page:3", "ptx:lorem"] {
         let mut builder = IndexBuilder::new(data, Envelope::Rdw);
         let mut index = Index::default();
         let query = Query::parse(input, &SearchOptions::default()).unwrap();

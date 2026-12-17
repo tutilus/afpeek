@@ -108,6 +108,21 @@ pub fn sfs() -> &'static [SfDef] {
     SF_DEFS
 }
 
+/// Structured fields `input` may be the beginning of, case ignored: those whose
+/// acronym or hex ID starts with it, then those whose name contains it.
+pub fn complete_sf(input: &str) -> Vec<&'static SfDef> {
+    let input = input.trim().to_uppercase();
+    let hex: String = input.split_whitespace().collect();
+    let starts = |d: &SfDef| {
+        d.acronym.to_uppercase().starts_with(&input) || d.id.to_string().starts_with(&hex)
+    };
+    let (mut found, others): (Vec<_>, Vec<_>) = SF_DEFS.iter().partition(|d| starts(d));
+    found.sort_by_key(|d| d.acronym);
+    let named = others.into_iter();
+    found.extend(named.filter(|d| d.name.to_uppercase().contains(&input)));
+    found
+}
+
 /// First current definition; see [`triplet_variants`] for all of them.
 pub fn triplet(id: u8) -> Option<&'static TripletDef> {
     triplet_variants(id).first()
@@ -293,6 +308,17 @@ mod tests {
     use super::*;
 
     const BPG: SfId = SfId([0xD3, 0xA8, 0xAF]);
+
+    #[test]
+    fn completes_acronyms_ids_and_names() {
+        let found = |input| -> Vec<_> { complete_sf(input).iter().map(|d| d.acronym).collect() };
+        assert_eq!(found("bp"), ["BPF", "BPG", "BPM", "BPS", "BPT"]);
+        assert_eq!(found("D3 A8 AF"), ["BPG"]);
+        assert_eq!(found("begin page")[..1], ["BPS"]);
+        assert!(found("begin page").contains(&"BPG"));
+        assert!(found("xyz").is_empty());
+        assert_eq!(found("").len(), sfs().len());
+    }
 
     #[test]
     fn sf_table_is_strictly_sorted() {

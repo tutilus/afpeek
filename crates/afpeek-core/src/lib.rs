@@ -2,6 +2,7 @@
 
 pub mod anomaly;
 pub mod decode;
+pub mod describe;
 pub mod ebcdic;
 pub mod envelope;
 pub mod file;
@@ -10,6 +11,7 @@ pub mod introducer;
 pub mod registry;
 pub mod search;
 pub mod summary;
+mod text;
 pub mod tree;
 
 #[cfg(test)]
@@ -17,6 +19,7 @@ mod testutil;
 
 pub use anomaly::{Anomaly, AnomalyKind};
 pub use decode::{Decoded, Part, PartDef, Role, Value, decode, decode_in};
+pub use describe::describe;
 pub use ebcdic::CodePage;
 pub use envelope::Envelope;
 pub use file::AfpFile;
