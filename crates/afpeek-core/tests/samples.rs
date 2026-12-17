@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use afpeek_core::{
     AfpFile, AnomalyKind, CodePage, Counts, Decoded, Envelope, Hit, Index, IndexBuilder, Query,
-    Role, Searcher, SfId, SfLayout, Tree, decode_in, ebcdic, envelope,
+    Role, Searcher, SfId, SfLayout, Tree, decode_in, describe, ebcdic, envelope,
     registry::{self, SfType},
     search::SearchOptions,
 };
@@ -785,4 +785,85 @@ fn form_map_sample_decodes() {
         .collect();
     assert_eq!(sides.len(), 5);
     assert_eq!(sides[4], "X'20' N-up partition 2, front side");
+}
+
+#[test]
+fn page_definition_sample_decodes() {
+    let file = sample("sample-pagedef.afp");
+    let data = file.bytes();
+    let index = Index::build(data);
+    assert!(index.anomalies.is_empty(), "{:?}", index.anomalies);
+    let decoded = decode_all(data, &index);
+    for d in &decoded {
+        let acronym = d.def.unwrap().acronym;
+        assert!(d.anomalies.is_empty(), "{acronym}: {:?}", d.anomalies);
+        let parts = d.flatten();
+        let unparsed = parts.iter().filter(|(_, p)| p.role == Role::Unparsed);
+        assert_eq!(unparsed.count(), 0, "{acronym}");
+    }
+    let content = |acronym: &str| -> Vec<String> {
+        let id = registry::sf_by_acronym(acronym).unwrap().id;
+        let records = index.records.iter().enumerate().filter(|(_, r)| r.id == id);
+        records
+            .map(|(i, _)| describe(data, &index.records, i, CodePage::Cp500, 80).unwrap())
+            .collect()
+    };
+    assert_eq!(content("BDM"), ["LINES", "RECORDS", "XML"]);
+    assert_eq!(content("LND"), ["at 720, 720", "S1SAMPLE at 720, 960"]);
+    assert_eq!(
+        content("RCD"),
+        ["HEADER at 720, 720", "DETAIL at 720, -240"]
+    );
+    assert_eq!(content("XMD"), ["customer at 720, 720", "name at 720, 960"]);
+    assert_eq!(content("FDX"), ["CONFIDENTIAL"]);
+    assert_eq!(content("CCP"), ["M1INVOIC, RECORDS TOTAL"]);
+    // The tests of the CCP, as long as its RGLgth.
+    let ccp = find(&decoded, "CCP").next().unwrap();
+    let comparisons: Vec<_> = ccp
+        .leaves()
+        .into_iter()
+        .filter(|p| p.label == "Comparison")
+        .collect();
+    let comparisons: Vec<_> = comparisons.iter().map(|p| p.value_text()).collect();
+    assert_eq!(comparisons, ["X'00' Any change", "X'01' Equal to"]);
+}
+
+#[test]
+fn index_sample_points_at_its_pages() {
+    let file = sample("sample-index.afp");
+    let data = file.bytes();
+    let index = Index::build(data);
+    assert!(index.anomalies.is_empty(), "{:?}", index.anomalies);
+    let decoded = decode_all(data, &index);
+    for d in &decoded {
+        let acronym = d.def.unwrap().acronym;
+        assert!(d.anomalies.is_empty(), "{acronym}: {:?}", d.anomalies);
+        let parts = d.flatten();
+        let unparsed = parts.iter().filter(|(_, p)| p.role == Role::Unparsed);
+        assert_eq!(unparsed.count(), 0, "{acronym}");
+    }
+
+    // Each index element gives where a page group or page begins and its extent.
+    let number = |d: &Decoded, label: &str| -> u64 {
+        let leaf = d.leaves().into_iter().find(|p| p.label == label);
+        leaf.unwrap().value_text().parse().unwrap()
+    };
+    let tree = &index.tree;
+    let begin = |id: u32| index.records[tree.node(id).begin as usize].offset;
+    let end = |id: u32| index.records[tree.node(id).last.unwrap() as usize].end();
+    let nodes = |wanted: &[&str]| -> Vec<u32> {
+        let ids = 0..tree.len() as u32;
+        ids.filter(|&id| wanted.contains(&acronym(tree, id)))
+            .collect()
+    };
+    let document = nodes(&["BDT"])[0];
+    let targets = nodes(&["BNG", "BPG"]);
+    let elements: Vec<_> = find(&decoded, "IEL").collect();
+    assert_eq!(elements.len(), targets.len());
+    for (d, &node) in elements.iter().zip(&targets) {
+        assert_eq!(number(d, "DirByOff"), begin(node) - begin(document));
+        assert_eq!(number(d, "ByteExt"), end(node) - begin(node));
+        let record = tree.node(node).begin - tree.node(document).begin;
+        assert_eq!(number(d, "SFOff"), u64::from(record));
+    }
 }

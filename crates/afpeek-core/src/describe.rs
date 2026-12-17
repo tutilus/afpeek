@@ -16,6 +16,9 @@ const MCC: SfId = SfId([0xD3, 0xA2, 0x88]);
 const MFC: SfId = SfId([0xD3, 0xA0, 0x88]);
 const MMC: SfId = SfId([0xD3, 0xA7, 0x88]);
 const PGP: SfId = SfId([0xD3, 0xB1, 0xAF]);
+const IEL: SfId = SfId([0xD3, 0xB2, 0xA7]);
+const LLE: SfId = SfId([0xD3, 0xB4, 0x90]);
+const IID: SfId = SfId([0xD3, 0xA6, 0x7B]);
 const NOP: SfId = SfId([0xD3, 0xEE, 0xEE]);
 
 /// Beyond this, only text is read: lists describe records at each redraw.
@@ -23,7 +26,8 @@ const MAX_DECODED: u64 = 8 << 10;
 
 /// What `records[i]` holds, in about `max` characters: the text of a PTX, a NOP
 /// or a line, the name and value of a TLE, the size of a page or medium, the settings of
-/// a medium map, the names in other fields. `None` when there is nothing short to say (images, fonts…).
+/// a medium map, the target of an index element or a link, the names in other
+/// fields. `None` when there is nothing short to say (images, fonts…).
 pub fn describe(
     file: &[u8],
     records: &[Record],
@@ -53,6 +57,9 @@ pub fn describe(
                     MFC => finishing(&decoded),
                     MMC => modifications(&decoded),
                     PGP => placements(&decoded),
+                    IEL => index_element(&decoded),
+                    LLE => link(&decoded),
+                    IID => points(&decoded)?,
                     _ => names(&decoded),
                 }
             }
@@ -226,27 +233,69 @@ fn placements(decoded: &Decoded) -> String {
     lines.collect::<Vec<_>>().join(", ")
 }
 
+/// Adds the text values of `parts` to `out`, once each, and finds their local ID.
+fn walk<'a>(parts: &'a [Part], out: &mut Vec<&'a str>, id: &mut Option<u32>) {
+    for p in parts {
+        match &p.value {
+            Value::Text(t)
+                if t.chars().any(char::is_alphanumeric) && !out.contains(&t.as_str()) =>
+            {
+                out.push(t);
+            }
+            Value::Code { raw, .. } if p.label == "ResLID" => *id = Some(*raw),
+            // MMO (p. 301), MSU (p. 311), MCF-1 (p. 625).
+            Value::Unsigned(n) if ["OVLid", "SUPid", "CFLid"].contains(&&*p.label) => {
+                *id = u32::try_from(*n).ok();
+            }
+            _ => {}
+        }
+        walk(&p.children, out, id);
+    }
+}
+
+/// Names, then where the indexed object is, in bytes from the Begin Document
+/// (MO:DCA p. 210, 396).
+fn index_element(decoded: &Decoded) -> String {
+    let high = number(decoded, "DirByHi");
+    let offset = match number(decoded, "DirByOff") {
+        Some(0xFFFF_FFFF) if high.is_none() => " outside the document".to_owned(),
+        Some(low) => format!(" at byte {:X}", high.unwrap_or(0) << 32 | low),
+        None => String::new(),
+    };
+    names(decoded) + &offset
+}
+
+/// Type, source and target (MO:DCA p. 239).
+fn link(decoded: &Decoded) -> String {
+    let end = |function: u32| {
+        let mut texts = Vec::new();
+        for group in decoded.parts.iter().filter(|p| p.role == Role::Group) {
+            let is = |p: &Part| {
+                p.label == "RGFunct"
+                    && matches!(p.value, Value::Code { raw, .. } if raw == function)
+            };
+            if group.children.iter().any(is) {
+                walk(&group.children, &mut texts, &mut None);
+            }
+        }
+        match texts.is_empty() {
+            true => "…".to_owned(),
+            false => texts.join(" "),
+        }
+    };
+    let kind = meanings(decoded, "LnkType").join("");
+    format!("{kind}: {} → {}", end(2), end(3))
+}
+
+/// Size of an IM image (MO:DCA p. 631).
+fn points(decoded: &Decoded) -> Option<String> {
+    let (x, y) = (number(decoded, "XSize")?, number(decoded, "YSize")?);
+    Some(format!("{x} × {y} points"))
+}
+
 /// Names and other text of the fields, by repeating group after its local ID
 /// (the one PTOCA's SCFL selects a font by), then the position, if any.
 fn names(decoded: &Decoded) -> String {
-    fn walk<'a>(parts: &'a [Part], out: &mut Vec<&'a str>, id: &mut Option<u32>) {
-        for p in parts {
-            match &p.value {
-                Value::Text(t)
-                    if t.chars().any(char::is_alphanumeric) && !out.contains(&t.as_str()) =>
-                {
-                    out.push(t);
-                }
-                Value::Code { raw, .. } if p.label == "ResLID" => *id = Some(*raw),
-                // MMO (p. 301), MSU (p. 311), MCF-1 (p. 625).
-                Value::Unsigned(n) if ["OVLid", "SUPid", "CFLid"].contains(&&*p.label) => {
-                    *id = u32::try_from(*n).ok();
-                }
-                _ => {}
-            }
-            walk(&p.children, out, id);
-        }
-    }
     let mut items = Vec::new();
     let (groups, fields): (Vec<_>, Vec<_>) =
         decoded.parts.iter().partition(|p| p.role == Role::Group);
@@ -272,6 +321,8 @@ fn names(decoded: &Decoded) -> String {
         ("XpsOset", "YpsOset"),
         ("XolOset", "YolOset"),
         ("XoaOset", "YoaOset"),
+        // LND, RCD, XMD (Line Data p. 98, 124, 151).
+        ("IPos", "BPos"),
     ] {
         if let (Some(x), Some(y)) = (number(decoded, x), number(decoded, y)) {
             line.push_str(&format!(" at {x}, {y}"));
@@ -394,6 +445,35 @@ mod tests {
         // Fields missing: nothing invented.
         assert_eq!(one(SfBuilder::new(MDD.0).build()), None);
         assert_eq!(one(SfBuilder::new(PGP.0).data(&[1]).build()), None);
+    }
+
+    #[test]
+    fn index_and_links() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/data/samples/sample-index.afp"
+        );
+        let file = std::fs::read(path).unwrap();
+        let index = Index::build(&file);
+        let all = |acronym: &str| -> Vec<Option<String>> {
+            let id = registry::sf_by_acronym(acronym).unwrap().id;
+            let records = index.records.iter().enumerate();
+            records
+                .filter(|(_, r)| r.id == id)
+                .map(|(i, _)| describe(&file, &index.records, i, CodePage::Cp500, 200))
+                .collect()
+        };
+        let one_of = |acronym: &str| all(acronym)[0].clone().unwrap();
+        assert!(one_of("IEL").starts_with("IDX00001 PGP00001 M1LETTER at byte "));
+        assert_eq!(
+            one_of("LLE"),
+            "Navigation link: DOC00001 PGN00001 → DOC00001 PGN00003"
+        );
+        assert_eq!(one_of("IID"), "16 × 16 points");
+        assert_eq!(one_of("IOC"), "at 300, 2700");
+        assert_eq!(one_of("PPO"), "O1SAMPLE");
+        assert_eq!(one_of("IPG"), "PGN00009 DOC00002");
+        assert_eq!(all("IRD"), [None]);
     }
 
     #[test]

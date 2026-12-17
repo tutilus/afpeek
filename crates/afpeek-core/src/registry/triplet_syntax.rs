@@ -1,6 +1,8 @@
 // Transcribed from the syntax tables of MO:DCA 11 ch. 6, at the pages given in
 // `triplet_table.rs`. Offsets count from Tlength. Sorted by ID (checked by a test).
 
+use super::bcoca;
+use super::linedata::TEXT_ORIENTATION;
 use super::syntax::{
     BitDef, FieldType::*, M, O, ROTATION, Repeat, TripletSyntax, UNIT_BASE, field, flag, reserved,
     rest,
@@ -261,6 +263,55 @@ static FINISHING_POSITIONS: Repeat = Repeat {
     )],
 };
 
+/// X'50' (p. 412).
+static ENCODING_SCHEMES: &[(u32, &str)] = &[
+    (
+        0x0000,
+        "Not specified; presentation environment default encoding",
+    ),
+    (0x0100, "Presentation environment default SBCS encoding"),
+    (0x0200, "Presentation environment default DBCS encoding"),
+    (0x2100, "PC-Data SBCS (ASCII-based)"),
+    (0x3100, "PC-Display SBCS (ASCII-based)"),
+    (0x6100, "EBCDIC Presentation SBCS"),
+    (0x6200, "EBCDIC Presentation DBCS"),
+    (0x7200, "UTF-16, including surrogates"),
+    (0x7807, "UTF-8"),
+    (0x8200, "Unicode Presentation; byte order is big endian"),
+];
+
+/// X'8C' LocFlgs (p. 470).
+static LOCALE_FLAGS: &[BitDef] = &[
+    BitDef {
+        first: 1,
+        width: 3,
+        name: "Language code syntax",
+        values: &[
+            (0b000, "Language code is not specified"),
+            (0b010, "Two-character language identifier (ISO 639-1)"),
+            (0b011, "Three-character language identifier (ISO 639-2)"),
+        ],
+    },
+    flag(
+        4,
+        "Script code",
+        &[
+            (0, "Script code is not specified"),
+            (1, "Four-character script identifier (ISO 15924)"),
+        ],
+    ),
+    BitDef {
+        first: 5,
+        width: 3,
+        name: "Region code syntax",
+        values: &[
+            (0b000, "Region code is not specified"),
+            (0b010, "Two-character region identifier (ISO 3166-1)"),
+            (0b011, "Three-character region identifier (ISO 3166-1)"),
+        ],
+    },
+];
+
 /// X'95' (p. 476).
 static RENDERING_INTENT: &[(u32, &str)] = &[
     (0x00, "perceptual"),
@@ -346,6 +397,11 @@ pub(super) static TRIPLET_SYNTAX: &[TripletSyntax] = &[
             (0x0D80, "MO:DCA IS/3 + Function Set(s)"),
         ]), "ISid", "Interchange set identifier", M),
     ]),
+    // p. 586.
+    triplet(0x1D, &[
+        field(2, 2, Code(ROTATION), "IAxis", "Specifies the orientation of the Inline axis", M),
+        field(4, 2, Code(ROTATION), "BAxis", "Specifies the orientation of the Baseline axis", M),
+    ]),
     // p. 384.
     triplet(0x1F, &[
         field(2, 1, Code(&[
@@ -363,6 +419,11 @@ pub(super) static TRIPLET_SYNTAX: &[TripletSyntax] = &[
         field(8, 1, Bits(FONT_DS_FLAGS), "FtDsFlags", "Qualifies the type of font characters", M),
         field(9, 10, Reserved, "Reserved", "Reserved; not checked", O),
         field(19, 1, Bits(FONT_US_FLAGS), "FtUsFlags", "Describes the font environment", O),
+    ]),
+    // p. 388.
+    triplet(0x20, &[
+        field(2, 2, Code(&[(0xFFFF, "All characters in the code page")]), "GCSGID", "Specifies the Graphic Character Set Global Identifier", M),
+        field(4, 2, Code(&[]), "CPGID", "Specifies the Code Page Global Identifier", M),
     ]),
     // p. 389.
     triplet(0x21, &[
@@ -385,7 +446,7 @@ pub(super) static TRIPLET_SYNTAX: &[TripletSyntax] = &[
     ]),
     // p. 391.
     triplet(0x22, &[
-        field(2, 1, Code(&[(0x30, "Retired value"), (0x40, "Media Type resource"), (0x42, "Media Destination resource")]), "ResType", "Specifies the resource type", M),
+        field(2, 1, Code(&[(0x30, "IOB Reference (line data)"), (0x40, "Media Type resource"), (0x42, "Media Destination resource")]), "ResType", "Specifies the resource type", M),
         field(3, 4, Code(&[]), "ResLID", "Specifies the extended resource local ID", M),
     ]),
     // p. 393.
@@ -393,9 +454,27 @@ pub(super) static TRIPLET_SYNTAX: &[TripletSyntax] = &[
         field(2, 1, Code(&[(0x00, "Usage-dependent"), (0x02, "Page Overlay"), (0x05, "Coded Font")]), "ResType", "Specifies the resource type", M),
         field(3, 1, Code(&[]), "ResLID", "Specifies the resource local ID", M),
     ]),
+    // p. 394.
+    triplet(0x25, &[
+        field(2, 1, Code(&[]), "ResSNum", "Specifies the resource section number", M),
+    ]),
     // p. 395.
     triplet(0x26, &[
         field(2, 2, Code(ROTATION), "CharRot", "Specifies the clockwise character rotation", M),
+    ]),
+    // p. 589.
+    triplet(0x27, &[
+        field(2, 1, Code(&[
+            (0x00, "Standard page origin, 0° rotation"),
+            (0x01, "Lower left origin, 270° rotation"),
+            (0x02, "Lower right origin, 180° rotation"),
+            (0x03, "Upper right origin, 90° rotation"),
+        ]), "TempOrient", "Location and orientation of coordinate system for object position and rotation", M),
+    ]),
+    // p. 396.
+    triplet(0x2D, &[
+        field(2, 4, Ubin, "DirByOff", "Byte offset from the beginning of the document; X'FFFFFFFF' without DirByHi: object is outside document", M),
+        field(6, 4, Ubin, "DirByHi", "Byte offset, high-order bytes", O),
     ]),
     // p. 397.
     triplet(0x36, &[
@@ -416,6 +495,15 @@ pub(super) static TRIPLET_SYNTAX: &[TripletSyntax] = &[
             (0x04, "Conditional eject to next back-side partition"),
         ]), "EjCtrl", "Media eject controls", M),
     ]),
+    // p. 593.
+    triplet(0x46, &[
+        field(2, 1, Code(&[(0x00, "Normal"), (0x01, "Annotation"), (0x02, "Redaction"), (0x03, "Highlight")]), "PgOvType", "Specifies the page overlay type", M),
+        field(3, 1, Ubin, "Level", "The level of the overlay", O),
+    ]),
+    // p. 594.
+    triplet(0x47, &[
+        field(2, 1, Code(&[(0x00, "Low"), (0xFF, "High")]), "Frequency", "Frequency of use", M),
+    ]),
     // p. 403.
     triplet(0x4B, &[
         field(2, 1, Code(UNIT_BASE), "XoaBase", "Presentation space unit base for the X axis", M),
@@ -428,6 +516,14 @@ pub(super) static TRIPLET_SYNTAX: &[TripletSyntax] = &[
         field(2, 1, Code(&[(0x02, "Actual object area size")]), "SizeType", "Specifies the actual object area size to be used", M),
         field(3, 3, Ubin, "XoaSize", "Object area extent for the X axis", M),
         field(6, 3, Ubin, "YoaSize", "Object area extent for the Y axis", M),
+    ]),
+    // p. 405.
+    triplet(0x4D, &[
+        reserved(2, 1, M),
+        field(3, 3, Sbin, "XarOset", "X-axis origin of the area", M),
+        field(6, 3, Sbin, "YarOset", "Y-axis origin of the area", M),
+        field(9, 3, Ubin, "XarSize", "Area extent for the X axis", M),
+        field(12, 3, Ubin, "YarSize", "Area extent for the Y axis", M),
     ]),
     // p. 406.
     triplet(0x4E, &[
@@ -445,6 +541,30 @@ pub(super) static TRIPLET_SYNTAX: &[TripletSyntax] = &[
         field(10, 1, Ubin, "ColSize3", "Number of bits in component 3", M),
         field(11, 1, Ubin, "ColSize4", "Number of bits in component 4", M),
         rest(12, Undf, "Color", "Color specification", M),
+    ]),
+    // p. 410.
+    triplet(0x50, &[
+        field(2, 2, Code(ENCODING_SCHEMES), "ESidCP", "Encoding Scheme Identifier for Code Page", M),
+        field(4, 2, Code(ENCODING_SCHEMES), "ESidUD", "Encoding Scheme Identifier for User Data", O),
+    ]),
+    // p. 414.
+    triplet(0x56, &[
+        field(2, 4, Ubin, "PageNum", "Sequence Number of Page", M),
+    ]),
+    // p. 415.
+    triplet(0x57, &[
+        field(2, 4, Ubin, "ByteExt", "Byte Extent of Object", M),
+        field(6, 4, Ubin, "BytExtHi", "Byte extent of object, high-order bytes", O),
+    ]),
+    // p. 416.
+    triplet(0x58, &[
+        field(2, 4, Ubin, "SFOff", "Structured field offset; X'FFFFFFFF' without SFOffHi: object is outside document", M),
+        field(6, 4, Ubin, "SFOffHi", "Structured field offset, high-order bytes", O),
+    ]),
+    // p. 417.
+    triplet(0x59, &[
+        field(2, 4, Ubin, "SFExt", "Number of structured fields in object", M),
+        field(6, 4, Ubin, "SFExtHi", "Number of structured fields in object, high-order bytes", O),
     ]),
     // p. 418.
     triplet(0x5A, &[
@@ -523,9 +643,29 @@ pub(super) static TRIPLET_SYNTAX: &[TripletSyntax] = &[
             (0x05, "Landscape 90"),
         ]), "MedOrient", "Orientation of the medium presentation space", M),
     ]),
+    // Line Data p. 110.
+    triplet(0x69, &[
+        field(2, 2, Code(&[]), "DescID", "Identifies a bar code symbol descriptor", M),
+        field(4, 1, Bits(&[
+            flag(0, "HRI", &[(0, "HRI is presented"), (1, "HRI is not presented")]),
+            BitDef { first: 1, width: 2, name: "HRIPos", values: &[(0b00, "Default HRI position"), (0b01, "HRI below"), (0b10, "HRI above")] },
+            flag(3, "Astrsk", &[(0, "Asterisk not presented"), (1, "Asterisk presented")]),
+            flag(5, "SuppSym", &[(0, "Present bar code symbol"), (1, "Suppress presentation of symbol")]),
+            flag(6, "TrlBlk", &[(0, "Do not suppress trailing blanks in data"), (1, "Suppress trailing blanks in data")]),
+        ]), "SymbFlgs", "Bar code symbol flags", O),
+        field(5, 2, Ubin, "BCWdth", "Desired symbol width", O),
+        field(7, 1, Code(bcoca::TYPES), "BCType", "Bar code type", O),
+        field(8, 1, Code(&[]), "BCMod", "Bar code modifier", O),
+        field(9, 1, Code(&[(0xFF, "BCOCA default font")]), "FntLID", "Font local identifier", O),
+        field(10, 2, Code(bcoca::COLORS), "Color", "Bar code color", O),
+        field(12, 1, Ubin, "ModWdth", "Module width in mils", O),
+        field(13, 2, Ubin, "ElmtHt", "Element Height in L-units", O),
+        field(15, 1, Ubin, "Mult", "Height multiplier", O),
+        field(16, 2, Ubin, "WE:NE", "Wide-to-narrow ratio", O),
+    ]),
     // p. 429.
     triplet(0x6C, &[
-        field(2, 1, Code(&[(0xDC, "Preprinted Form Overlay (PFO) object"), (0xDF, "Overlay object"), (0x5F, "Retired for private use")]), "ObjType", "Specifies the object type", M),
+        field(2, 1, Code(&[(0xDC, "Preprinted Form Overlay (PFO) object"), (0xDF, "Overlay object"), (0x5F, "Page Segment object (line data)")]), "ObjType", "Specifies the object type", M),
         field(3, 8, Char, "ObjName", "Name of the object", M),
         field(11, 3, Sbin, "XobjOset", "X axis origin for the object", M),
         field(14, 3, Sbin, "YobjOset", "Y axis origin for the object", M),
@@ -556,6 +696,10 @@ pub(super) static TRIPLET_SYNTAX: &[TripletSyntax] = &[
         field(11, 1, Ubin, "UTCDiffH", "Hours ahead of or behind UTC", M),
         field(12, 1, Ubin, "UTCDiffM", "Minutes ahead of or behind UTC", M),
     ]),
+    // p. 598.
+    triplet(0x73, &[
+        reserved(2, 2, M),
+    ]),
     // p. 437.
     triplet(0x74, &[
         reserved(2, 1, M),
@@ -585,6 +729,100 @@ pub(super) static TRIPLET_SYNTAX: &[TripletSyntax] = &[
         field(9, 2, Sbin, "V-uniform increment", "Uniform character increment value for vertical writing", M),
         field(11, 2, Sbin, "H-baseline adjustment", "Baseline offset adjustment value for horizontal writing", M),
         field(13, 2, Sbin, "V-baseline adjustment", "Baseline offset adjustment value for vertical writing", M),
+    ]),
+    // Line Data p. 118.
+    triplet(0x7B, &[
+        reserved(2, 1, M),
+        rest(3, Undf, "AddParm", "Additional parameters for non-linear bar code symbols", M),
+    ]),
+    // Line Data p. 71.
+    triplet(0x7C, &[
+        field(2, 2, Ubin, "PageNum", "Initial page number", M),
+        reserved(4, 1, M),
+        field(5, 1, Code(&[(0x00, "Stop"), (0x01, "Resume"), (0x02, "Continue"), (0x03, "Reset")]), "CountCtr", "Page count control for Data Map", M),
+        field(6, 1, Bits(&[
+            flag(0, "Count control for MO:DCA pages", &[(0, "Do not count MO:DCA pages"), (1, "Count MO:DCA pages")]),
+            flag(1, "Count control for constant pages", &[(0, "Do not count constant pages"), (1, "Count constant pages")]),
+        ]), "CountFlgs", "Bits that specify additional page count controls", M),
+    ]),
+    // Line Data p. 140.
+    triplet(0x7E, &[
+        field(2, 1, Code(&[(0x01, "All parameters"), (0x02, "Start parameters"), (0x03, "End parameters")]), "ParmSpc", "Parameter specification", M),
+        field(3, 2, Ubin, "Graphid", "ID for matching Start/End graphic pairs", M),
+        field(5, 1, Code(&[
+            (0x01, "Horizontal line at current position"),
+            (0x02, "Vertical line at current position"),
+            (0x03, "Diagonal line at current position"),
+            (0x04, "Full Arc at current position"),
+            (0x05, "Box at current position"),
+        ]), "GrPrim", "Graphics primitive", M),
+        reserved(6, 1, M),
+        field(7, 1, Bits(&[
+            flag(1, "Fill", &[(0, "Interior of primitive is not filled"), (1, "Interior of primitive is filled")]),
+            flag(2, "Boundary", &[(0, "Boundary of primitive is not drawn"), (1, "Boundary of primitive is drawn")]),
+        ]), "GraFlgs", "Graphics flags", M),
+        field(8, 2, Ubin, "Iend", "I-coordinate for primitive end point", M),
+        field(10, 2, Ubin, "Bend", "B-coordinate for primitive end point", M),
+        field(12, 2, Ubin, "HAXIS", "Length of ellipse X-axis for rounded corner on box", M),
+        field(14, 2, Ubin, "VAXIS", "Length of ellipse Y-axis for rounded corner on box", M),
+        field(16, 1, Ubin, "MH", "Integer multiplier for radius of full arc", M),
+        field(17, 1, Ubin, "MFR", "Fractional multiplier for radius of full arc", M),
+        field(18, 2, Code(&[]), "DescID", "Identifies a graphics descriptor", M),
+        field(20, 1, Code(&[(0x02, "Overpaint")]), "FGMix", "Foreground mixing rule", O),
+        reserved(21, 1, O),
+        field(22, 1, Code(&[]), "LineTpe", "Line type for primitive boundary", O),
+        field(23, 1, Ubin, "LineWMH", "Line width for primitive boundary: integral multiplier", O),
+        field(24, 1, Ubin, "LineWMFR", "Line width for primitive boundary: fractional multiplier", O),
+        field(25, 1, Code(&[]), "PattSet", "Pattern set for primitive fill", O),
+        field(26, 1, Code(&[]), "PattSymb", "Pattern symbol for primitive fill", O),
+        field(27, 2, Sbin, "XMAJ", "I-coordinate of arc major axis end point", O),
+        field(29, 2, Sbin, "YMIN", "B-coordinate of arc minor axis end point", O),
+        field(31, 2, Sbin, "XMIN", "I-coordinate of arc minor axis end point", O),
+        field(33, 2, Sbin, "YMAJ", "B-coordinate of arc major axis end point", O),
+    ]),
+    // Line Data p. 73.
+    triplet(0x7F, &[
+        field(2, 4, Code(TEXT_ORIENTATION), "TxtOrent", "Text (I,B) Orientation", M),
+        field(6, 2, Ubin, "LeftMar", "Left Margin Offset from page edge", M),
+        field(8, 2, Ubin, "TopMar", "Top Margin Offset from page edge", M),
+        field(10, 2, Ubin, "RightMar", "Right Margin Offset from page edge", M),
+        field(12, 2, Ubin, "BotMar", "Bottom Margin Offset from page edge", M),
+    ]),
+    // p. 442.
+    triplet(0x80, &[
+        field(2, 4, Ubin, "SeqNum", "Sequence Number", M),
+        field(6, 4, Ubin, "LevNum", "Level Number", M),
+    ]),
+    // p. 443.
+    triplet(0x81, &[
+        field(2, 1, Ubin, "PGPRG", "PGP repeating group number", M),
+    ]),
+    // p. 444.
+    triplet(0x82, &[
+        reserved(2, 1, M),
+        field(3, 1, Code(&[
+            (0x00, "Undefined"),
+            (0x01, "Unsigned binary number"),
+            (0x02, "Signed binary number"),
+            (0x03, "Bit string"),
+            (0x04, "Defined constant"),
+            (0x05, "Character string"),
+            (0x06, "Name"),
+        ]), "ParmSyn", "Parameter syntax", M),
+        rest(4, Undf, "ParmVal", "Parameter value passed", O),
+    ]),
+    // p. 446.
+    triplet(0x83, &[
+        field(2, 1, Bits(&[
+            flag(0, "Object view control", &[(0, "Intended for viewing"), (1, "Not intended for viewing")]),
+            flag(1, "Object indexing control", &[(0, "Intended to be indexed"), (1, "Not intended to be indexed")]),
+        ]), "PRSFlg", "Flags that control the presentation of an object", M),
+    ]),
+    // p. 447.
+    triplet(0x84, &[
+        field(2, 1, Code(&[(0x01, "Fixed-metric technology"), (0x02, "Relative-metric technology")]), "MetTech", "Metric Technology", M),
+        field(3, 1, Code(UNIT_BASE), "RPuBase", "Raster-pattern resolution unit base", M),
+        field(4, 2, Ubin, "RPUnits", "Raster-pattern resolution units per unit base", M),
     ]),
     // p. 448.
     repeating(0x85, &[
@@ -628,6 +866,21 @@ pub(super) static TRIPLET_SYNTAX: &[TripletSyntax] = &[
         field(4, 1, Code(&[(0x01, "Report finishing exception"), (0x02, "Do not report finishing exception")]), "RepFinEx", "Finishing exception reporting rule if exception does not stop presentation", M),
         reserved(5, 2, M),
     ]),
+    // Line Data p. 119.
+    triplet(0x89, &[
+        reserved(2, 1, M),
+        field(3, 1, Bits(&[
+            flag(0, "Object name override", &[
+                (0, "Do not use selected input data to override object name"),
+                (1, "Use selected data to override object name"),
+            ]),
+        ]), "QualFlg", "Object reference qualifier flags", M),
+    ]),
+    // Line Data p. 165.
+    triplet(0x8A, &[
+        reserved(2, 2, M),
+        rest(4, Gid, "XMLName", "Name of Start Tag or Attribute in XML data", M),
+    ]),
     // p. 464.
     triplet(0x8B, &[
         field(2, 1, Bits(DATA_OBJECT_FONT_FLAGS), "DOFtFlgs", "Flags that specify additional font information", M),
@@ -639,6 +892,16 @@ pub(super) static TRIPLET_SYNTAX: &[TripletSyntax] = &[
         field(12, 2, Code(&[(0x0001, "Unicode")]), "EncID", "Environment-specific encoding identifier", M),
         reserved(14, 2, M),
     ]),
+    // p. 469.
+    triplet(0x8C, &[
+        reserved(2, 1, M),
+        field(3, 1, Bits(LOCALE_FLAGS), "LocFlgs", "Flags that specify additional syntax information", M),
+        field(4, 8, Gid, "LangCode", "Language code as registered in ISO-639; encoding is UTF-16BE", M),
+        field(12, 8, Gid, "ScrptCde", "Script code as registered in ISO-15924; encoding is UTF-16BE", M),
+        field(20, 8, Gid, "RegCde", "Region code as registered in ISO-3166; encoding is UTF-16BE", M),
+        reserved(28, 8, M),
+        rest(36, Gid, "VarCde", "Variant code; encoding is UTF-16BE", O),
+    ]),
     // p. 472.
     triplet(0x8E, &[
         field(2, 1, Ubin, "Seqnum", "Sequence number", M),
@@ -649,6 +912,26 @@ pub(super) static TRIPLET_SYNTAX: &[TripletSyntax] = &[
     triplet(0x8F, &[
         reserved(2, 2, M),
         field(4, 2, Code(&[(0x0001, "MO:DCA GA")]), "FctSetID", "Specifies the MO:DCA Function Set ID", M),
+    ]),
+    // p. 474.
+    triplet(0x91, &[
+        reserved(2, 1, M),
+        field(3, 1, Code(&[(0x01, "Process the CMR as an audit CMR"), (0x02, "Process the CMR as an instruction CMR"), (0x03, "Process the CMR as a link CMR")]), "ProcMode", "Specifies the processing mode for the CMR", M),
+        field(4, 1, Code(&[
+            (0x01, "Data object"),
+            (0x02, "Page or overlay"),
+            (0x03, "Document"),
+            (0x04, "Print file"),
+            (0x05, "Page/sheet group"),
+        ]), "CMRScpe", "Specifies the scope of the CMR", M),
+    ]),
+    // Line Data p. 122.
+    triplet(0x93, &[
+        field(2, 1, Bits(&[
+            flag(0, "Start New Symbol if reused", &[(0, "Continue adding to symbol already started"), (1, "Start a new symbol")]),
+        ]), "CBCFlgs", "Flags that control the concatenation of bar code data fields", M),
+        field(3, 2, Ubin, "SymbID", "Identifies a bar code symbol concatenation", M),
+        field(5, 2, Ubin, "SegOrder", "Order of concatenation for this segment; 0: not specified", M),
     ]),
     // p. 476.
     triplet(0x95, &[
@@ -672,9 +955,61 @@ pub(super) static TRIPLET_SYNTAX: &[TripletSyntax] = &[
         field(3, 2, Code(&[(0x0000, "Device default appearance"), (0x0001, "Device default monochrome appearance")]), "DevApp", "Specifies the appearance to be assumed by the device", M),
         reserved(5, 2, M),
     ]),
+    // p. 482.
+    triplet(0x9A, &[
+        reserved(2, 2, M),
+        field(4, 1, Code(UNIT_BASE), "XBase", "Unit base for image resolution in the X direction", M),
+        field(5, 1, Code(UNIT_BASE), "YBase", "Unit base for image resolution in the Y direction", M),
+        field(6, 2, Ubin, "XResol", "Number of image points in X direction per X unit base", M),
+        field(8, 2, Ubin, "YResol", "Number of image points in Y direction per Y unit base", M),
+    ]),
+    // p. 484.
+    triplet(0x9C, &[
+        reserved(2, 2, M),
+        field(4, 1, Code(&[
+            (0x01, "MediaBox"),
+            (0x02, "CropBox"),
+            (0x03, "BleedBox"),
+            (0x04, "TrimBox"),
+            (0x05, "ArtBox"),
+        ]), "PDFSize", "Parameter used to determine the PDF presentation space size", M),
+        field(5, 1, Code(UNIT_BASE), "XocBase", "Presentation space size unit base for the width", O),
+        field(6, 1, Code(UNIT_BASE), "YocBase", "Presentation space size unit base for the height", O),
+        field(7, 2, Ubin, "XocUnits", "Presentation space size units per unit base for the width", O),
+        field(9, 2, Ubin, "YocUnits", "Presentation space size units per unit base for the height", O),
+        field(11, 3, Ubin, "XpsSize", "Presentation space width", O),
+        field(14, 3, Ubin, "YpsSize", "Presentation space height", O),
+    ]),
+    // p. 486.
+    triplet(0x9D, &[
+        reserved(2, 2, M),
+        field(4, 1, Code(&[(0x01, "Keep group together as a recovery unit")]), "GrpFnct", "Specifies the purpose of the grouping", M),
+    ]),
     // p. 487.
     triplet(0x9E, &[
         reserved(2, 2, M),
         rest(4, Gid, "SetupName", "Setup name; encoding is UTF-16BE", M),
+    ]),
+    // p. 488.
+    triplet(0xE0, &[
+        reserved(2, 4, M),
+        field(6, 1, Code(&[(0x01, "Password-based (PBKDF2 + AES)"), (0x02, "HSM (PKCS11 API + AES)"), (0xFF, "Custom")]), "EncMthd", "Method used to encrypt the object", M),
+        rest(7, Undf, "EncInfo", "Method-specific information about the encryption", M),
+    ]),
+    // p. 495.
+    triplet(0xEA, &[
+        reserved(2, 2, M),
+        field(4, 1, Bits(&[
+            flag(0, "Outline", &[(1, "Display an outline of the object area")]),
+            flag(1, "Shading", &[(1, "Shade the object area")]),
+            flag(2, "Icon", &[(1, "Display a device-specific failure icon in the object area")]),
+        ]), "IndFlags", "Flags that specify the failure indications to display", M),
+        field(5, 1, Ubin, "AltTxtLen", "Length of the following AltText", M),
+        rest(6, Gid, "AltText", "Alternate text string of AltTxtLen bytes in UTF-16BE, then data without architectural definition", O),
+    ]),
+    // p. 498.
+    triplet(0xFF, &[
+        reserved(2, 2, M),
+        rest(4, Undf, "DatExt", "Data bytes that extend the data field of the previous triplet", M),
     ]),
 ];

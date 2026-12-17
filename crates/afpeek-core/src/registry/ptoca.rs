@@ -78,7 +78,7 @@ static ROTATION: &[(u32, &str)] = &[
 ];
 
 /// Table 13, p. 103.
-static STC_COLORS: &[(u32, &str)] = &[
+pub(super) static STC_COLORS: &[(u32, &str)] = &[
     (0x0000, "Presentation-process default"),
     (0x0001, "Blue"),
     (0x0002, "Red"),

@@ -1,5 +1,5 @@
-"""Derives sample-rdw.afp, sample-damaged.afp, sample-barcode.afp, sample-font.afp
-and sample-formmap.afp from sample.afp.
+"""Derives sample-rdw.afp, sample-damaged.afp, sample-barcode.afp, sample-font.afp,
+sample-formmap.afp and sample-index.afp, and writes sample-pagedef.afp, from sample.afp.
 
 Each damage in sample-damaged.afp is listed in README.md and checked by
 crates/afpeek-core/tests/samples.rs.
@@ -312,3 +312,181 @@ erg = next(i for i, r in enumerate(formmap) if acronym_is(r, ERG))
 formmap[erg:erg] = form_map + overlay
 formmap = [sf(BPF, ebcdic("PF000001", 8) + now), *formmap, sf(EPF, ebcdic("PF000001", 8))]
 open("sample-formmap.afp", "wb").write(b"".join(formmap))
+
+# Document index, links, preprocessing and IM image: what FOP leaves out of a
+# document (MO:DCA Reference, structures p. 88-96, fields ch. 5, IM image p. 629).
+# The index comes before the document and gives the real offsets of its page
+# groups and pages, counted from BDT.
+BDI, EDI, IEL, LLE, IPG, MPG = "D3A8A7", "D3A9A7", "D3B2A7", "D3B490", "D3AFAF", "D3ABAF"
+BSG, ESG, PPO, TLE = "D3A8D9", "D3A9D9", "D3ADC3", "D3A090"
+BII, EII, IOC, IID, ICP, IRD = "D3A87B", "D3A97B", "D3A77B", "D3A67B", "D3AC7B", "D3EE7B"
+BNG, ENG, BPG = "D3A8AD", "D3A9AD", "D3A8AF"
+
+
+def u32(n):
+    return n.to_bytes(4, "big")
+
+
+def insert_after(records, sf_id, nth, new):
+    at = [i for i, r in enumerate(records) if acronym_is(r, sf_id)][nth]
+    records[at + 1 : at + 1] = new
+
+
+def link_end(function, page_name, area):
+    """LLE group: a page of the document, and an area of it in 1440ths of an inch."""
+    return group(bytes([function]) + fqn(0x83, "DOC00001") + fqn(0x87, page_name)
+        + triplet(0x4B, bytes(2) + u16(14400) * 2)
+        + triplet(0x4D, bytes(1) + b"".join(s24(n) for n in area)))
+
+
+im_image = [
+    sf(BII, ebcdic("IMI00001", 8)),
+    # At (300, 2700) in image points, 0 and 90 degrees, one pel per point.
+    sf(IOC, s24(300) + s24(2700) + bytes.fromhex("0000 2D00") + bytes(8) + u16(1000) * 2 + b"\xFF\xFF"),
+    # 240 points per inch, 16x16, cells of 8x8, dark blue.
+    sf(IID, bytes.fromhex("0000 0960 0960 0000 0000 0000 00 00") + u16(2400) * 2 + u16(16) * 2
+        + bytes.fromhex("0000 0000 2D00") + u16(8) * 2 + bytes.fromhex("0001 0009")),
+    # One cell of the default size, repeated to fill the image.
+    sf(ICP, u16(0) * 2 + b"\xFF" * 4 + u16(16) * 2),
+    sf(IRD, letter_a),
+    sf(EII, ebcdic("IMI00001", 8)),
+]
+first_bdt = next(i for i, r in enumerate(recs) if acronym_is(r, BDT))
+before, document = [bytes(r) for r in recs[:first_bdt]], [bytes(r) for r in recs[first_bdt:]]
+insert_after(document, EGR, 0, im_image)
+# A page saved from another document, mapped then included on page 4.
+saved = fqn(0x83, "DOC00002")
+insert_after(document, EAG, 3, [sf(IPG, ebcdic("PGN00009", 8) + bytes(8) + b"\x80" + saved)])
+insert_after(document, BAG, 3, [sf(MPG, group(saved + fqn(0x87, "PGN00009")))])
+insert_after(document, EAG, 0, [
+    sf(LLE, bytes([1, 0]) + link_end(2, "PGN00001", (500, 500, 2000, 300))
+        + link_end(3, "PGN00003", (0, 0, 11906, 16838))),
+])
+# Preprocess the overlay at 0 and 180 degrees.
+insert_after(document, BDT, 0, [
+    sf(BSG, ebcdic("REG00001", 8)),
+    sf(MPO, group(fqn(0x84, "O1SAMPLE") + triplet(0x24, bytes([0x02, 1])))),
+    sf(PPO, group(b"\xDF" + bytes(2) + b"\xA0" + b"\xFF" * 6 + fqn(0x84, "O1SAMPLE"))),
+    sf(ESG, ebcdic("REG00001", 8)),
+])
+
+offsets = [0]
+for r in document:
+    offsets.append(offsets[-1] + len(r))
+index, pages, entry = [], 0, 0
+for i, r in enumerate(document):
+    if not (acronym_is(r, BNG) or acronym_is(r, BPG)):
+        continue
+    is_group = acronym_is(r, BNG)
+    entry += 1
+    end = next(j for j in range(i, len(document)) if acronym_is(document[j], ENG if is_group else EPG))
+    count = sum(acronym_is(d, BPG) for d in document[i:end])
+    index.append(sf(IEL,
+        fqn(0xCA, f"IDX{entry:05}")
+        + fqn(0x0D if is_group else 0x87, r[9:17].decode("cp500"))
+        + (fqn(0x8D, "M1LETTER") if is_group and pages == 0 else b"")
+        + triplet(0x2D, u32(offsets[i]))
+        + triplet(0x57, u32(offsets[end + 1] - offsets[i]))
+        + triplet(0x58, u32(i))
+        + triplet(0x59, u32(end + 1 - i))
+        + triplet(0x5A, bytes([0xAF, 0]) + u32(pages))
+        + (triplet(0x5E, bytes([0xAF, 0]) + u32(count)) if is_group
+            else triplet(0x81, b"\x01") + triplet(0x83, b"\0"))))
+    # The group's tag, repeated in the index.
+    if is_group and pages == 0:
+        index.append(sf(TLE, fqn(0x0B, "CustomerId") + triplet(0x36, bytes(2) + "0001".encode("cp500"))
+            + triplet(0x80, u32(1) + u32(1))))
+    pages += 0 if is_group else 1
+index = [sf(BDI, ebcdic("INDEX001", 8) + fqn(0x83, "DOC00001")), *index, sf(EDI, ebcdic("INDEX001", 8))]
+open("sample-index.afp", "wb").write(b"".join(before + index + document))
+
+# Page definition, alone in a resource group: one data map per kind of line data
+# (LND, RCD, XMD), built from the Line Data Reference (structure p. 26, fields and
+# triplets ch. 5).
+BPM, EPM, BDM, EDM, BDX, EDX = "D3A8CB", "D3A9CB", "D3A8CA", "D3A9CA", "D3A8E3", "D3A9E3"
+CCP, DXD, LNC, LND, RCD, XMD = "D3A7CA", "D3A6E3", "D3AAE7", "D3A6E7", "D3A68D", "D3A68E"
+FDS, FDX = "D3AAEC", "D3EEEC"
+NO_NAME = b"\xFF" * 8
+
+
+def data_map(name, data_format, triplets, descriptors, fixed=b""):
+    name = ebcdic(name, 8)
+    return [
+        sf(BDM, name + bytes([data_format]) + triplets),
+        sf(BAG, ebcdic("AEG00001", 8)),
+        sf(PGD, units + s24(11906) + s24(16838) + bytes(3)),
+        sf(EAG, ebcdic("AEG00001", 8)),
+        sf(BDX, name),
+        sf(DXD, bytes(4)),
+        sf(LNC, u16(len(descriptors))),
+        *descriptors,
+        *([sf(FDS, u16(len(fixed))), sf(FDX, fixed)] if fixed else []),
+        sf(EDX, name),
+        sf(EDM, name),
+    ]
+
+
+def lnd(flags, i, b, channel, start, length, more=b""):
+    """Text at 0,90 degrees in font 1; the next LND is the second."""
+    return sf(LND, u16(flags) + u16(i) + u16(b) + bytes.fromhex("0000 2D00 01") + bytes([channel])
+        + u16(2) * 3 + NO_NAME + b"\0" + u32(start) + u16(length) + more)
+
+
+ebcdic_data = triplet(0x50, bytes.fromhex("6100 6100"))
+lines_map = data_map("LINES", 0, ebcdic_data, [
+    # Old format, without color and conditional processing.
+    lnd(0x7000, 720, 720, 1, 1, 80),
+    # Black, conditional processing by CCP 1, then a page segment and a bar code.
+    lnd(0x3038, 720, 960, 0, 1, 0xFFFF, u16(8) + u16(0) + b"\0" + u16(1)
+        + triplet(0x6C, b"\x5F" + ebcdic("S1SAMPLE", 8) + s24(0) + s24(-240))
+        + triplet(0x69, u16(1) + bytes.fromhex("20 0000 11 02 FF FF07 0E 0190 01 FFFF"))
+        + triplet(0x93, b"\0" + u16(1) + u16(1))
+        + triplet(0x7B, bytes.fromhex("00 01"))
+        + triplet(0x22, bytes.fromhex("30 00000001"))
+        + triplet(0x89, bytes.fromhex("00 80"))),
+], "CONFIDENTIAL".encode("cp500"))
+
+
+def rcd(record, kind, flags, b, more=b""):
+    return sf(RCD, ebcdic(record, 10) + bytes([kind]) + flags.to_bytes(3, "big") + b"\0" + u16(720) + u16(b)
+        + bytes.fromhex("0000 2D00 01") + u16(0) + NO_NAME + b"\0" + u32(1) + u16(0xFFFF)
+        + u16(0) + b"\0" + u16(0) + u16(1) + u16(720) + b"\0" + u16(0) + u16(0) + u16(0) + bytes(13) + more)
+
+
+margins = triplet(0x7F, bytes.fromhex("0000 2D00") + u16(720) * 4)
+count = triplet(0x7C, u16(1) + bytes([0, 3, 0x40]))
+records_map = data_map("RECORDS", 1, ebcdic_data + margins + count, [
+    rcd("HEADER", 1, 0x308084, 720),
+    # A filled box with a solid boundary behind the record.
+    rcd("DETAIL", 0, 0x340004, -240, triplet(0x7E, bytes([1]) + u16(0) + bytes([5, 0, 0x60])
+        + u16(9000) + u16(400) + u16(0) * 2 + bytes([1, 0]) + u16(1)
+        + bytes.fromhex("02 00 07 01 00 00 10"))),
+])
+
+
+def xmd(tag, b, flags):
+    return sf(XMD, b"\0" + flags.to_bytes(3, "big") + b"\0" + u16(720) + u16(b) + bytes.fromhex("0000 2D00 01")
+        + u16(0) + bytes(2) + NO_NAME + b"\0" + u32(1) + u16(0xFFFF) + u16(0) + b"\0" + u16(0) + u16(0)
+        + u16(720) + b"\0" + u16(0) + u16(0) + u16(0) + bytes(13)
+        + triplet(0x8A, bytes(2) + tag.encode("utf-16-be")))
+
+
+xml_map = data_map("XML", 2, triplet(0x50, bytes.fromhex("7200 7200")) + margins, [
+    xmd("customer", 720, 0x300004),
+    xmd("name", 960, 0x300004),
+])
+# A change in the compared data invokes a medium map; "TOTAL" a data map.
+tests = (bytes([1, 2]) + ebcdic("M1INVOIC", 8) + bytes([0]) + ebcdic("", 8) + bytes([0]) + ebcdic("", 5)
+    + bytes([130, 0]) + ebcdic("", 8) + bytes([2]) + ebcdic("RECORDS", 8) + bytes([1]) + ebcdic("TOTAL", 5))
+page_definition = resource("P1SAMPLE", 0xFD, [
+    sf(BPM, ebcdic("P1SAMPLE", 8)),
+    sf(CCP, u16(1) + u16(0) + bytes(2) + u16(2) + u16(25) + u16(5) + tests),
+    *lines_map,
+    *records_map,
+    *xml_map,
+    sf(EPM, ebcdic("P1SAMPLE", 8)),
+])
+BRG = "D3A8C6"
+group_name = ebcdic("RG000001", 8)
+open("sample-pagedef.afp", "wb").write(
+    b"".join([sf(BRG, group_name), *page_definition, sf(ERG, group_name)]))

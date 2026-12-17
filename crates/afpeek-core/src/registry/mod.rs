@@ -10,6 +10,7 @@ pub mod bcoca;
 mod foca;
 pub mod goca;
 pub mod ioca;
+mod linedata;
 mod mmc;
 pub mod ptoca;
 mod sf_syntax;
@@ -23,6 +24,7 @@ use std::borrow::Cow;
 use crate::introducer::SfId;
 
 use foca::FOCA_SYNTAX;
+use linedata::LINE_DATA_SYNTAX;
 use sf_syntax::SF_SYNTAX;
 use sf_table::SF_DEFS;
 use syntax::{SfSyntax, TripletSyntax};
@@ -143,12 +145,14 @@ pub fn triplets() -> &'static [TripletDef] {
 
 /// Syntax of a structured field, if described yet.
 pub fn sf_syntax(id: SfId) -> Option<&'static SfSyntax> {
-    [SF_SYNTAX, FOCA_SYNTAX].into_iter().find_map(|table| {
-        table
-            .binary_search_by_key(&id, |s| s.id)
-            .ok()
-            .map(|i| &table[i])
-    })
+    [SF_SYNTAX, FOCA_SYNTAX, LINE_DATA_SYNTAX]
+        .into_iter()
+        .find_map(|table| {
+            table
+                .binary_search_by_key(&id, |s| s.id)
+                .ok()
+                .map(|i| &table[i])
+        })
 }
 
 /// Syntax of the first form of a triplet, if described yet; see [`triplet_form`].
@@ -453,16 +457,21 @@ mod tests {
 
     #[test]
     fn sf_syntax_is_sorted_and_registered() {
-        for table in [SF_SYNTAX, FOCA_SYNTAX] {
+        for table in [SF_SYNTAX, FOCA_SYNTAX, LINE_DATA_SYNTAX] {
             assert!(table.windows(2).all(|w| w[0].id < w[1].id));
         }
-        assert!(
-            FOCA_SYNTAX
+        // Every registered field is described, once.
+        for d in sfs() {
+            let tables = [SF_SYNTAX, FOCA_SYNTAX, LINE_DATA_SYNTAX];
+            let count = tables
                 .iter()
-                .all(|f| SF_SYNTAX.iter().all(|s| s.id != f.id))
-        );
+                .flat_map(|t| t.iter())
+                .filter(|s| s.id == d.id)
+                .count();
+            assert_eq!(count, 1, "{} {}", d.id, d.acronym);
+        }
         assert_eq!(FOCA_SYNTAX.len(), 19, "FOCA ch. 6, without NOP");
-        for s in SF_SYNTAX.iter().chain(FOCA_SYNTAX) {
+        for s in SF_SYNTAX.iter().chain(FOCA_SYNTAX).chain(LINE_DATA_SYNTAX) {
             let def = sf(s.id).unwrap_or_else(|| panic!("{} not registered", s.id));
             check_fields(def.acronym, s.fields, 0);
             match s.tail {
@@ -643,7 +652,7 @@ mod tests {
         let bdt = sf_syntax(SfId([0xD3, 0xA8, 0xA8])).unwrap();
         assert_eq!(bdt.fields[0].name, "DocName");
         assert_eq!(bdt.tail, syntax::Tail::Triplets);
-        assert!(sf_syntax(SfId([0xD3, 0xA6, 0xC5])).is_none());
+        assert!(sf_syntax(SfId([0xD3, 0xA7, 0x01])).is_none());
         assert_eq!(triplet_syntax(0x02).unwrap().fields[2].name, "FQName");
         assert!(triplet_syntax(0x03).is_none());
     }

@@ -30,7 +30,7 @@ const fn structure(
 }
 
 /// Bar code types, table 9 p. 34.
-static TYPES: &[(u32, &str)] = &[
+pub(super) static TYPES: &[(u32, &str)] = &[
     (0x01, "Code 39 (3-of-9 Code), AIM USS-39"),
     (0x02, "MSI (modified Plessey code)"),
     (0x03, "UPC/CGPC—Version A"),
@@ -67,7 +67,7 @@ static TYPES: &[(u32, &str)] = &[
 ];
 
 /// Standard OCA color-value table, table 11 p. 39, and X'FFFF'.
-static COLORS: &[(u32, &str)] = &[
+pub(super) static COLORS: &[(u32, &str)] = &[
     (0x0000, "Device default"),
     (0x0001, "Blue"),
     (0x0002, "Red"),
