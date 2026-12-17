@@ -10,6 +10,7 @@ pub mod extract;
 pub mod file;
 pub mod index;
 pub mod introducer;
+pub mod raw;
 pub mod registry;
 pub mod search;
 pub mod summary;
@@ -29,6 +30,7 @@ pub use extract::{Extraction, Format};
 pub use file::AfpFile;
 pub use index::{Index, IndexBuilder, Progress, Record};
 pub use introducer::{Introducer, SfId, SfLayout};
+pub use raw::RawEdits;
 pub use search::{
     Case, Context, Hit, MatchCounts, Query, QueryError, SearchOptions, Searcher, TextEncoding,
 };

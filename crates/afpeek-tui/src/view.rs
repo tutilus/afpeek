@@ -1,4 +1,4 @@
-//! The three views and where their panels go: one view at a time, so that the
+//! The four views and where their panels go: one view at a time, so that the
 //! screen fits a small terminal and opens on the file rather than raw bytes.
 
 use crossterm::event::KeyCode;
@@ -17,6 +17,7 @@ pub enum Panel {
     Fields,
     Info,
     Hex,
+    Raw,
 }
 
 impl Panel {
@@ -28,6 +29,7 @@ impl Panel {
             Panel::Fields => "Fields",
             Panel::Info => "Info",
             Panel::Hex => "Hex",
+            Panel::Raw => "Raw",
         }
     }
 }
@@ -38,17 +40,20 @@ pub enum View {
     Overview,
     Navigate,
     Inspect,
+    /// The whole file in hex, whatever its structure.
+    Raw,
 }
 
 impl View {
-    /// From the top level down; `1`, `2`, `3` select them.
-    pub const ALL: [View; 3] = [View::Overview, View::Navigate, View::Inspect];
+    /// From the top level down; `1` to `4` select them.
+    pub const ALL: [View; 4] = [View::Overview, View::Navigate, View::Inspect, View::Raw];
 
     pub fn name(self) -> &'static str {
         match self {
             View::Overview => "overview",
             View::Navigate => "navigate",
             View::Inspect => "inspect",
+            View::Raw => "raw",
         }
     }
 
@@ -63,6 +68,7 @@ impl View {
             View::Overview => "Overview",
             View::Navigate => "Navigate",
             View::Inspect => "Inspect",
+            View::Raw => "Raw",
         }
     }
 
@@ -86,6 +92,7 @@ impl View {
             View::Overview => Panel::Tree,
             View::Navigate => Panel::List,
             View::Inspect => Panel::Fields,
+            View::Raw => Panel::Raw,
         }
     }
 
@@ -95,6 +102,7 @@ impl View {
             View::Overview => &[Panel::Summary, Panel::Tree],
             View::Navigate => &[Panel::Tree, Panel::List],
             View::Inspect => &[Panel::List, Panel::Fields, Panel::Info, Panel::Hex],
+            View::Raw => &[Panel::Raw],
         }
     }
 
@@ -138,6 +146,7 @@ impl View {
                         .areas(area);
                 vec![(Panel::Tree, tree), (Panel::List, records)]
             }
+            View::Raw => vec![(Panel::Raw, area)],
             View::Inspect => {
                 // The hex view takes the width: its rows hold a multiple of 8 bytes.
                 let [left, hex] =
@@ -269,7 +278,9 @@ mod tests {
         assert_eq!(View::Inspect.showing(Panel::Hex), View::Inspect);
         assert_eq!(View::from_digit('2'), Some(View::Navigate));
         assert_eq!(View::from_digit('0'), None);
-        assert_eq!(View::from_digit('4'), None);
+        assert_eq!(View::from_digit('4'), Some(View::Raw));
+        assert_eq!(View::from_digit('5'), None);
+        assert_eq!(View::Raw.up(), Some(View::Inspect));
         assert_eq!(View::from_name("Inspect"), Some(View::Inspect));
     }
 

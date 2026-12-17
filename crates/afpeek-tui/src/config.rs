@@ -56,7 +56,7 @@ code_page = "cp500"
 text_column = "ebcdic"
 # Labeled boxes under the bytes of the hex view at startup: true, false.
 boxes = true
-# View at startup: overview, navigate, inspect.
+# View at startup: overview, navigate, inspect, raw.
 view = "overview"
 "#;
 
@@ -182,7 +182,7 @@ options:
   --code-page <name>     cp500 or cp037
   --text <encoding>      hex view text column: ebcdic or ascii
   --boxes <on|off>       labeled boxes under the bytes of the hex view
-  --view <name>          view at startup: overview, navigate or inspect
+  --view <name>          view at startup: overview, navigate, inspect or raw
   --max-matches <n>      matches kept per search
   -V, --version          print the version and exit
   -h, --help             this help";

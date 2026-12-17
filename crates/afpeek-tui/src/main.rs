@@ -11,6 +11,7 @@ mod export;
 mod field_edit;
 mod hex_edit;
 mod list;
+mod raw_view;
 mod rows;
 mod tree_view;
 mod view;
@@ -51,12 +52,13 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Clear, Gauge, List, ListState, Paragraph, Wrap},
 };
+use raw_view::RawView;
 use rows::{Row, Rows, layout_anomalies};
 use tree_view::TreeView;
 use view::{Panel, TextScroll, View, scroll_arrows};
 
 /// Shown in the status bar when no record is selected.
-const HINT: &str = "?: keys  1 2 3: views  /: search  p: page  q: quit";
+const HINT: &str = "?: keys  1-4: views  /: search  p: page  q: quit";
 
 /// Bytes indexed between two updates sent to the UI.
 const CHUNK_BYTES: usize = 16 << 20;
@@ -94,24 +96,52 @@ fn main() -> Result<()> {
         .clone()
         .with_context(|| format!("no file given\n\n{}", config::USAGE))?;
     let (config, warnings) = args.config().map_err(anyhow::Error::msg)?;
-    let file = AfpFile::open(&path).with_context(|| format!("opening {path}"))?;
+    let first = AfpFile::open(&path).with_context(|| format!("opening {path}"))?;
+    let mut terminal = ratatui::init();
+    let mut result = explore(&mut terminal, first, path, config.clone(), |app| {
+        app.warn(&warnings)
+    });
+    // A file just written, opened in place of the one it comes from.
+    while let Ok(Some(Reopen { path, view, cursor })) = result {
+        let config = Config {
+            view,
+            ..config.clone()
+        };
+        result = AfpFile::open(&path)
+            .with_context(|| format!("opening {path}"))
+            .and_then(|file| {
+                explore(&mut terminal, file, path, config, |app| {
+                    app.raw.go_to(cursor);
+                    app.message = Some(format!("Opened {}", app.path));
+                })
+            });
+    }
+    ratatui::restore();
+    result.map(|_| ())
+}
+
+/// Runs the UI on a file, indexed in the background; returns the next file to open.
+fn explore(
+    terminal: &mut DefaultTerminal,
+    file: AfpFile,
+    path: String,
+    config: Config,
+    prepare: impl FnOnce(&mut App),
+) -> Result<Option<Reopen>> {
     let data = file.bytes();
     let envelope = envelope::detect(data);
     let stop = AtomicBool::new(false);
     let (tx, rx) = mpsc::channel();
 
-    let mut terminal = ratatui::init();
-    let result = thread::scope(|s| {
+    thread::scope(|s| {
         let stop = &stop;
         s.spawn(move || index_in_background(data, envelope, tx, stop));
         let mut app = App::new(path, data, envelope, config);
-        app.warn(&warnings);
-        let result = app.run(&mut terminal, &rx);
+        prepare(&mut app);
+        let result = app.run(terminal, &rx);
         stop.store(true, Ordering::Relaxed);
-        result
-    });
-    ratatui::restore();
-    result
+        result.map(|()| app.reopen)
+    })
 }
 
 fn index_in_background(
@@ -130,9 +160,20 @@ fn index_in_background(
     }
 }
 
+/// A file to open in place of the current one, and where.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Reopen {
+    path: String,
+    view: View,
+    /// Of the raw view.
+    cursor: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PromptKind {
     Page,
+    /// Offset in the raw view.
+    Offset,
     Search,
     /// File to extract this to.
     Extract(Choice),
@@ -227,6 +268,10 @@ struct App<'a> {
     edits: Edits,
     editor: Option<Editor>,
     field_editor: Option<FieldEditor>,
+    raw: RawView,
+    /// The last file written with changes, which `o` opens.
+    written: Option<String>,
+    reopen: Option<Reopen>,
     /// Bytes being typed in the hex view.
     draft: Option<Draft>,
     confirm: Option<Confirm>,
@@ -275,6 +320,9 @@ impl<'a> App<'a> {
             edits: Edits::default(),
             editor: None,
             field_editor: None,
+            raw: RawView::new(data.len() as u64),
+            written: None,
+            reopen: None,
             draft: None,
             confirm: None,
             changes: Vec::new(),
@@ -304,6 +352,9 @@ impl<'a> App<'a> {
             }
             self.advance_search();
             self.advance_export();
+            if self.reopen.is_some() {
+                return Ok(());
+            }
             terminal.draw(|frame| self.draw(frame))?;
 
             // Poll often while indexing or searching, to refresh the screen.
@@ -368,6 +419,12 @@ impl<'a> App<'a> {
             self.draft_key(code);
             return true;
         }
+        if self.view == View::Raw && self.raw.typing {
+            if let Err(e) = self.raw.type_key(code, self.data, self.text_column) {
+                self.message = Some(e);
+            }
+            return true;
+        }
         if self.menu.is_some() {
             self.menu_key(code);
             return true;
@@ -379,9 +436,14 @@ impl<'a> App<'a> {
             self.message = Some(format!("Canceled, {} removed", path.display()));
             return true;
         }
+        self.command(code)
+    }
+
+    /// Keys when nothing is being typed or asked. Returns `false` to quit.
+    fn command(&mut self, code: KeyCode) -> bool {
         match code {
-            KeyCode::Char('q') if self.edits.is_unsaved() => {
-                let changes = changes_text(self.edits.len());
+            KeyCode::Char('q') if self.unsaved() > 0 => {
+                let changes = changes_text(self.unsaved());
                 self.confirm = Some(Confirm {
                     question: format!("Quit and lose {changes}?"),
                     then: Then::Quit,
@@ -389,11 +451,21 @@ impl<'a> App<'a> {
             }
             KeyCode::Char('q') => return false,
             KeyCode::Char('x') => self.open_menu(),
+            KeyCode::Char('e' | 'E') if self.view == View::Raw => self.type_raw(),
+            KeyCode::Char('e' | 'E' | 'd' | 'U') if self.raw.edits.changes() > 0 => {
+                self.message = Some("Bytes were changed in Raw (4): w to save, u to undo".into());
+            }
+            KeyCode::Char('d' | 'U') if self.view == View::Raw => {
+                self.message = Some("This changes records: go back with Esc first".into());
+            }
             KeyCode::Char('e') => self.edit(),
             KeyCode::Char('E') => self.open_draft(),
             KeyCode::Char('d') => self.ask_delete(),
-            KeyCode::Char('u') => self.undo(),
             KeyCode::Char('U') => self.restore(),
+            KeyCode::Char('u') if self.raw.edits.changes() > 0 => self.undo_raw(),
+            KeyCode::Char('u') => self.undo(),
+            KeyCode::Char('o') => self.open_written(),
+            KeyCode::Char(':') => self.prompt = Some((PromptKind::Offset, String::new())),
             KeyCode::Char('w') => self.ask_save(),
             KeyCode::Esc => self.back(),
             KeyCode::Char('?') => {
@@ -423,6 +495,7 @@ impl<'a> App<'a> {
 
     fn key(&mut self, code: KeyCode) {
         match self.focus {
+            Panel::Raw => self.raw_key(code),
             Panel::List => self.list_key(code),
             Panel::Tree => self.tree_key(code),
             Panel::Fields | Panel::Hex | Panel::Info => {
@@ -441,6 +514,9 @@ impl<'a> App<'a> {
 
     /// Keeps the focus if the view shows it, else focuses the view's home panel.
     fn set_view(&mut self, view: View) {
+        if view == View::Raw && self.view != View::Raw {
+            self.raw_from_selection();
+        }
         self.view = view;
         self.zoom = false;
         if !view.has(self.focus) {
@@ -563,6 +639,7 @@ impl<'a> App<'a> {
             Some(row) => {
                 self.selected = row;
                 self.sync_tree();
+                self.raw_to_row();
             }
             None => self.message = Some("No more anomalies".into()),
         }
@@ -721,6 +798,9 @@ impl<'a> App<'a> {
         {
             detail.go_to(hit.range.start);
         }
+        if self.view == View::Raw {
+            self.raw.go_to_origin(hit.range.start);
+        }
     }
 
     fn tree_key(&mut self, code: KeyCode) {
@@ -781,6 +861,9 @@ impl<'a> App<'a> {
             (KeyCode::Char(c), PromptKind::Page) if c.is_ascii_digit() && input.len() < 12 => {
                 input.push(c)
             }
+            (KeyCode::Char(c), PromptKind::Offset) if c.is_ascii_hexdigit() && input.len() < 16 => {
+                input.push(c.to_ascii_uppercase())
+            }
             (KeyCode::Char(c), PromptKind::Search) if input.len() < 256 => input.push(c),
             (KeyCode::Char(c), PromptKind::Extract(_) | PromptKind::Save) if input.len() < 4096 => {
                 input.push(c)
@@ -794,6 +877,7 @@ impl<'a> App<'a> {
                 match kind {
                     PromptKind::Page => self.go_to_page(input.parse().unwrap_or(0)),
                     PromptKind::Search => self.start_search(input),
+                    PromptKind::Offset => self.go_to_offset(&input),
                     PromptKind::Extract(choice) => self.start_export(input, choice),
                     PromptKind::Save => self.start_save(input),
                 }
@@ -818,6 +902,118 @@ impl<'a> App<'a> {
             TextColumn::Ebcdic(cp) => TextEncoding::Ebcdic(cp),
             TextColumn::Ascii => TextEncoding::Ascii,
         }
+    }
+
+    /// Changes that quitting would lose.
+    fn unsaved(&self) -> usize {
+        let records = match self.edits.is_unsaved() {
+            true => self.edits.len(),
+            false => 0,
+        };
+        records + self.raw.edits.changes()
+    }
+
+    /// Puts the raw cursor on the selected match, record or anomaly.
+    fn raw_from_selection(&mut self) {
+        self.sync_detail();
+        let offset = match (self.rows_get(), &self.detail) {
+            (Some(Row::Anomaly(k)), _) => self.index.anomalies[k].offset,
+            (_, Some(detail)) => detail.position(),
+            _ => return,
+        };
+        self.raw.go_to_origin(offset);
+    }
+
+    fn rows_get(&self) -> Option<Row> {
+        (self.selected < self.rows.len(&self.index)).then(|| self.rows.get(self.selected))
+    }
+
+    /// Puts the raw cursor, if shown, where the selected row begins.
+    fn raw_to_row(&mut self) {
+        let offset = match self.rows_get() {
+            Some(Row::Anomaly(k)) => self.index.anomalies[k].offset,
+            Some(Row::Record(i)) => self.index.records[i].offset,
+            None => return,
+        };
+        if self.view == View::Raw {
+            self.raw.go_to_origin(offset);
+        }
+    }
+
+    fn raw_key(&mut self, code: KeyCode) {
+        if self.raw.move_key(code) {
+            self.select_from_raw();
+        }
+    }
+
+    /// Selects the record under the raw cursor, if any.
+    fn select_from_raw(&mut self) {
+        let offset = self.raw.origin();
+        let Some(rec) = offset.and_then(|o| self.index.at_offset(o)) else {
+            return;
+        };
+        self.selected = self.rows.row_of_record(rec as usize);
+        self.sync_tree();
+        if self.raw.edits.changes() == 0 {
+            self.sync_detail();
+            if let (Some(detail), Some(offset)) = (&mut self.detail, offset) {
+                detail.go_to(offset);
+            }
+        }
+    }
+
+    /// `:`: an offset in hex, in the raw view.
+    fn go_to_offset(&mut self, input: &str) {
+        let Ok(offset) = u64::from_str_radix(input, 16) else {
+            return;
+        };
+        self.set_view(View::Raw);
+        self.raw.go_to(offset);
+        self.select_from_raw();
+        if offset > self.raw.cursor() {
+            let last = self.raw.cursor();
+            self.message = Some(format!("The file ends at {last:X}"));
+        }
+    }
+
+    /// `e` in the raw view. Not with changes to records pending: changing bytes may
+    /// split the file into other records.
+    fn type_raw(&mut self) {
+        if !self.edits.is_empty() {
+            let then = match self.edits.is_unsaved() {
+                true => "w: save, u: undo",
+                false => "o: open the file saved, u: undo",
+            };
+            self.message = Some(format!("Records were changed: not both at once ({then})"));
+            return;
+        }
+        self.raw.typing = true;
+    }
+
+    fn undo_raw(&mut self) {
+        if let Some(at) = self.raw.edits.undo() {
+            self.set_view(View::Raw);
+            self.raw.go_to(at);
+            let left = changes_text(self.raw.edits.changes());
+            self.message = Some(format!("Undone, {left} left"));
+        }
+    }
+
+    /// `o`: the last file written with changes, in place of this one.
+    fn open_written(&mut self) {
+        let Some(path) = self.written.clone() else {
+            self.message = Some("No file written yet (w: save changes)".into());
+            return;
+        };
+        if self.unsaved() > 0 {
+            self.message = Some("Changes not saved would be lost (w: save)".into());
+            return;
+        }
+        self.reopen = Some(Reopen {
+            path,
+            view: self.view,
+            cursor: self.raw.cursor(),
+        });
     }
 
     /// `e`: the texts of a PTX, or the selected field; a PTX field other than text
@@ -1141,7 +1337,7 @@ impl<'a> App<'a> {
 
     /// `w`: lists the changes and asks for a file.
     fn ask_save(&mut self) {
-        if self.edits.is_empty() {
+        if self.edits.is_empty() && self.raw.edits.changes() == 0 {
             self.message = Some("No change to save (e: edit text, d: delete)".into());
             return;
         }
@@ -1163,6 +1359,17 @@ impl<'a> App<'a> {
 
     fn changes_lines(&self) -> Vec<Line<'static>> {
         const SHOWN: usize = 10;
+        let raw = &self.raw.edits;
+        if raw.changes() > 0 {
+            let changes = changes_text(raw.changes());
+            let (before, after) = (self.data.len(), raw.len());
+            return vec![
+                Line::from(format!(" {changes} to bytes ")).fg(Color::Green),
+                Line::from(format!(" {before} bytes, {after} now ")),
+                Line::from(" Nothing is recomputed. The file written is then opened. ")
+                    .fg(Color::DarkGray),
+            ];
+        }
         let changes = self.edits.changes();
         let mut lines: Vec<Line> = changes
             .iter()
@@ -1214,7 +1421,11 @@ impl<'a> App<'a> {
     }
 
     fn start_save(&mut self, path: String) {
-        match Export::save(&path, self.data, &self.index, &self.edits) {
+        let export = match self.raw.edits.changes() {
+            0 => Export::save(&path, self.data, &self.index, &self.edits),
+            _ => Export::save_raw(&path, &self.raw.edits),
+        };
+        match export {
             Ok(export) => self.export = Some(export),
             Err(e) => {
                 self.message = Some(format!("{e:#}"));
@@ -1283,10 +1494,23 @@ impl<'a> App<'a> {
                 if let Some(revision) = export.revision() {
                     self.edits.mark_saved(revision);
                 }
-                let note = match export.missing_end() {
-                    true => "; an End is missing, as in this file",
-                    false => "",
+                let path = export.path.to_string_lossy().into_owned();
+                if export.is_raw() {
+                    // Other records, perhaps: nothing known of this file holds.
+                    self.reopen = Some(Reopen {
+                        path: path.clone(),
+                        view: View::Raw,
+                        cursor: self.raw.cursor(),
+                    });
+                }
+                let note = match (export.missing_end(), export.is_save()) {
+                    (true, _) => "; an End is missing, as in this file",
+                    (_, true) => "; o: open it",
+                    _ => "",
                 };
+                if export.is_save() {
+                    self.written = Some(path);
+                }
                 let size = size_text(export.written());
                 format!("Wrote {} ({size}){note}", export.path.display())
             }
@@ -1347,6 +1571,7 @@ impl<'a> App<'a> {
         let begin = self.tree().node(node).begin as usize;
         self.selected = self.rows.row_of_record(begin);
         self.top = self.selected;
+        self.raw_to_row();
     }
 
     fn tree(&self) -> &Tree {
@@ -1501,9 +1726,20 @@ impl<'a> App<'a> {
             };
             return Line::from(vec![Span::from("EDIT  ").fg(Color::Green).bold(), hint]);
         }
+        if self.view == View::Raw && self.raw.typing && self.message.is_none() {
+            let typing = Span::from("EDIT RAW  ").fg(Color::Green).bold();
+            return Line::from(vec![
+                typing,
+                Span::from(self.raw.hint()).fg(Color::DarkGray),
+            ]);
+        }
         match &self.prompt {
             Some((PromptKind::Page, input)) => {
                 return Line::from(format!("Go to page: {input}▏  (Enter, Esc)")).bold();
+            }
+            Some((PromptKind::Offset, input)) => {
+                let prompt = format!("Go to offset: {input}▏  (hex, Enter, Esc)");
+                return Line::from(prompt).bold();
             }
             Some((PromptKind::Search, input)) => {
                 let hint = if complete::stem(input).is_some() {
@@ -1603,6 +1839,7 @@ impl<'a> App<'a> {
                 Panel::Summary => self.draw_summary(frame, area),
                 Panel::Tree => self.draw_tree(frame, area),
                 Panel::List => self.draw_list(frame, area),
+                Panel::Raw => self.draw_raw(frame, area),
                 Panel::Fields | Panel::Info | Panel::Hex => {}
             }
         }
@@ -1672,12 +1909,42 @@ impl<'a> App<'a> {
             };
             file.push_span(Span::from(text).fg(Color::Green).bold());
         }
+        if self.raw.edits.changes() > 0 {
+            let changes = changes_text(self.raw.edits.changes());
+            let text = format!("{changes} to bytes, w: save  ");
+            file.push_span(Span::from(text).fg(Color::Green).bold());
+        }
         file.push_span(Span::from(format!("{}  ?: keys ", self.path)));
         let width = u16::try_from(file.width()).unwrap_or(u16::MAX);
         let [left, right] =
             Layout::horizontal([Constraint::Min(0), Constraint::Length(width)]).areas(area);
         frame.render_widget(views, left);
         frame.render_widget(file.fg(Color::DarkGray), right);
+    }
+
+    fn draw_raw(&mut self, frame: &mut Frame, area: Rect) {
+        let typing = if self.raw.typing { " — editing" } else { "" };
+        let (at, column) = (self.raw.cursor(), self.text_column.name());
+        let title = format!(" Raw — {column} — {at:X}{typing} ");
+        let block = self.block(title, Panel::Raw);
+        let search = self.search.as_ref();
+        let hits = |range: std::ops::Range<u64>| match search {
+            // With some margin, for a match begun before the first row.
+            Some(s) => s
+                .within(range.start.saturating_sub(256)..range.end)
+                .iter()
+                .map(|h| h.range.clone())
+                .collect(),
+            None => Vec::new(),
+        };
+        let shown = raw_view::Shown {
+            data: self.data,
+            index: &self.index,
+            indexed: self.progress.done,
+            column: self.text_column,
+            hits: &hits,
+        };
+        self.raw.draw(frame, area, block, &shown);
     }
 
     /// What the file holds, as far as it is indexed.
@@ -1947,8 +2214,8 @@ impl<'a> App<'a> {
 
 /// Keys of the `?` popup: those valid anywhere, then those of the view's panels.
 fn help_lines(view: View) -> Vec<Line<'static>> {
-    const GLOBAL: [(&str, &str); 18] = [
-        ("1 2 3", "views: Overview, Navigate, Inspect"),
+    const GLOBAL: [(&str, &str); 20] = [
+        ("1 2 3 4", "views: Overview, Navigate, Inspect, Raw"),
         ("Enter Esc", "down, up a level"),
         ("Tab S-Tab", "next, previous panel"),
         ("z", "zoom the panel (Esc to leave)"),
@@ -1958,10 +2225,12 @@ fn help_lines(view: View) -> Vec<Line<'static>> {
         ("m", "list the matches, back to the records"),
         ("a A", "next, previous anomaly"),
         ("p", "go to page"),
+        (":", "go to an offset in the raw view"),
         ("x", "extract a page, a resource, text…"),
         ("e E", "edit a PTX's text or a field, edit bytes"),
         ("d U", "delete a record, restore it as in the file"),
         ("u w", "undo the last change, save to a new file"),
+        ("o", "open the file saved"),
         ("t", "hex text: EBCDIC, ASCII"),
         ("b", "hex: show, hide the boxes"),
         ("?", "these keys"),
@@ -1978,6 +2247,10 @@ fn help_lines(view: View) -> Vec<Line<'static>> {
                 ("Space", "fold, unfold"),
             ],
             Panel::Hex => &[("←→↑↓ hjkl", "cursor; PgUp PgDn, g G")],
+            Panel::Raw => &[
+                ("←→↑↓ hjkl", "cursor; PgUp PgDn, g G"),
+                ("e", "type bytes anywhere, nothing is recomputed"),
+            ],
             Panel::List => &[
                 ("↑↓ j k", "move; PgUp PgDn, g G"),
                 ("[ ]", "tabs: Records, Matches, Anomalies"),
@@ -2432,7 +2705,7 @@ mod tests {
         let screen = screen(&mut app);
         let bar = screen.lines().next().unwrap();
         assert!(
-            bar.starts_with(" 1 Overview  2 Navigate  3 Inspect"),
+            bar.starts_with(" 1 Overview  2 Navigate  3 Inspect  4 Raw"),
             "{bar}"
         );
         assert!(bar.ends_with("sample.afp  ?: keys"), "{bar}");
@@ -2958,6 +3231,155 @@ mod tests {
             "{message}"
         );
         assert!(app.field_editor.is_none());
+    }
+
+    #[test]
+    fn raw_view_shows_the_whole_file() {
+        let file = damaged();
+        let mut app = app_with(file.bytes());
+        // Where the hex cursor is.
+        select(&mut app, "BPG");
+        let at = detail(&app).position();
+        keys(&mut app, "4");
+        assert_eq!((app.view, app.focus), (View::Raw, Panel::Raw));
+        assert_eq!(app.raw.cursor(), at);
+        let shown = screen_sized(&mut app, 120, 30);
+        assert!(
+            shown.contains(&format!(" Raw — CP500 — {at:X} ")),
+            "{shown}"
+        );
+        // Records are named where they begin.
+        assert!(shown.contains("PGP00001]··L¿ö  BNG IMM"), "{shown}");
+
+        // To the first anomaly: seven bytes in no record, in red.
+        app.selected = 0;
+        keys(&mut app, "a");
+        let stray = app.index.anomalies[0].offset;
+        assert_eq!(app.raw.cursor(), stray);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let cells = terminal.backend().buffer().content().iter();
+        let red = cells
+            .filter(|c| c.fg == Color::Red && c.symbol() != " ")
+            .count();
+        // The first one is under the cursor; 2 digits and a character each.
+        assert_eq!(red, 6 * 3);
+
+        // Moves select the record under the cursor, which Esc goes back to.
+        app.handle_key(KeyCode::Home);
+        assert_eq!(app.current_record(), Some(0));
+        keys(&mut app, ":1a");
+        app.handle_key(KeyCode::Enter);
+        assert_eq!(app.raw.cursor(), 0x1A);
+        app.handle_key(KeyCode::Esc);
+        assert_eq!(app.view, View::Inspect);
+        assert_eq!(app.current_record(), Some(1));
+        assert_eq!(detail(&app).position(), 0x1A);
+
+        // From anywhere, and past the end.
+        keys(&mut app, ":ffffffff");
+        app.handle_key(KeyCode::Enter);
+        assert_eq!(app.raw.cursor(), file.bytes().len() as u64 - 1);
+        assert!(
+            app.message
+                .as_deref()
+                .unwrap()
+                .starts_with("The file ends at")
+        );
+        // Matches and pages are followed.
+        type_search(&mut app, "DOC00001");
+        let hit = app.search.as_ref().unwrap().hits[0].range.start;
+        assert_eq!(app.raw.cursor(), hit);
+        app.go_to_page(1);
+        let page = app.index.records[app.current_record().unwrap() as usize].offset;
+        assert_eq!(app.raw.cursor(), page);
+    }
+
+    #[test]
+    fn raw_bytes_are_typed_saved_and_opened() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        // Not with changes to records pending.
+        select(&mut app, "NOP");
+        keys(&mut app, "d4e");
+        assert!(!app.raw.typing);
+        assert!(
+            app.message
+                .as_deref()
+                .unwrap()
+                .starts_with("Records were changed")
+        );
+        app.handle_key(KeyCode::Esc);
+        keys(&mut app, "u4");
+        app.go_to_page(1);
+        let at = app.raw.cursor();
+        // The length of the BPG, wrong on purpose: not refused, nor fixed.
+        keys(&mut app, "lle");
+        let shown = screen_sized(&mut app, 120, 30);
+        assert!(shown.contains("EDIT RAW  0-9 a-f: replace"), "{shown}");
+        keys(&mut app, "ff");
+        app.handle_key(KeyCode::Esc);
+        assert!(!app.raw.typing);
+        // The cursor stays where it is moved, the record not decoded as changed.
+        keys(&mut app, "l");
+        assert_eq!(app.raw.cursor(), at + 4);
+        let shown = screen_sized(&mut app, 120, 30);
+        assert!(shown.contains("1 change to bytes, w: save"), "{shown}");
+        app.handle_key(KeyCode::Esc);
+        keys(&mut app, "d");
+        assert!(app.message.as_deref().unwrap().contains("changed in Raw"));
+        assert!(app.edits.is_empty());
+        assert!(app.handle_key(KeyCode::Char('q')) && app.confirm.is_some());
+        keys(&mut app, "n");
+
+        keys(&mut app, "w");
+        let shown = screen_sized(&mut app, 120, 30);
+        assert!(shown.contains("Nothing is recomputed"), "{shown}");
+        let dir = scratch("raw");
+        let path = dir.join("raw.afp");
+        type_path(&mut app, &path);
+        while app.export.is_some() {
+            app.advance_export();
+        }
+        let written = std::fs::read(&path).unwrap();
+        let differ = written.iter().zip(file.bytes()).enumerate();
+        let differ: Vec<_> = differ
+            .filter(|(_, (a, b))| a != b)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(differ, [at as usize + 2]);
+        assert!(!Index::build(&written).anomalies.is_empty());
+        // Opened next, at the same place.
+        let reopen = app.reopen.clone().unwrap();
+        assert_eq!(reopen.path, path.to_str().unwrap());
+        assert_eq!(reopen.view, View::Raw);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn saved_file_is_opened_on_demand() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        keys(&mut app, "o");
+        assert!(
+            app.message
+                .as_deref()
+                .unwrap()
+                .starts_with("No file written")
+        );
+        select(&mut app, "NOP");
+        keys(&mut app, "dw");
+        let dir = scratch("open");
+        let path = dir.join("new.afp");
+        type_path(&mut app, &path);
+        while app.export.is_some() {
+            app.advance_export();
+        }
+        assert!(app.message.as_deref().unwrap().ends_with("o: open it"));
+        assert!(app.reopen.is_none());
+        keys(&mut app, "o");
+        assert_eq!(app.reopen.as_ref().unwrap().view, View::Inspect);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

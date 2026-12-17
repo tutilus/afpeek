@@ -16,6 +16,7 @@ afpeek statement.afp
 - **Search.** Text in EBCDIC and ASCII (vim-like smart case), text as PTX records show it, hex bytes, structured field type, Begin name or page number; results listed with their page and context, counted by record type. The search runs while the file is still being indexed.
 - **Extraction.** A page or page group as a document of its own with its resources, a resource, the font, PDF or image an object container holds, or the text of pages in UTF-8. The file itself is never modified.
 - **Editing.** Change the text of a PTX, the value of a field or the bytes of any record, delete records, pages or resources; changes wait, can be undone, and are saved to a new file with every length recomputed.
+- **Raw view.** The whole file in hex from its first byte, whatever its structure, bytes outside records included; its bytes can be replaced, inserted and removed freely, to repair a file or to make an invalid one.
 - **Tolerance.** A damaged file never stops afpeek: unrecognized bytes, bad lengths, missing Ends and badly formed triplets are reported as anomalies, listed and reachable with `a`/`A`.
 - **Envelopes.** `0x5A` streams and RDW-prefixed records (mainframe transfers), including line data in mixed documents.
 
@@ -40,7 +41,7 @@ afpeek [options] <file.afp>
   --code-page <name>     cp500 or cp037
   --text <encoding>      hex view text column: ebcdic or ascii
   --boxes <on|off>       labeled boxes under the bytes of the hex view
-  --view <name>          view at startup: overview, navigate or inspect
+  --view <name>          view at startup: overview, navigate, inspect or raw
   --max-matches <n>      matches kept per search
   -V, --version          print the version and exit
   -h, --help             this help
@@ -53,6 +54,7 @@ afpeek shows one view at a time, so that it fits an 80×24 terminal:
 | `1` Overview | Summary, Tree |
 | `2` Navigate | Tree, List |
 | `3` Inspect | List, Fields, Info, Hex |
+| `4` Raw | the whole file in hex |
 
 The List has three tabs: **Records** (the structured fields and line records, with index anomalies in place), **Matches** (the results of the current search) and **Anomalies**.
 
@@ -62,7 +64,7 @@ The List has three tabs: **Records** (the structured fields and line records, wi
 
 | Key | Action |
 |---|---|
-| `1` `2` `3` | Overview, Navigate, Inspect |
+| `1` `2` `3` `4` | Overview, Navigate, Inspect, Raw |
 | Enter, Esc | down a level (tree → records → fields), back up |
 | Tab, Shift-Tab | next, previous panel |
 | `z` | zoom the focused panel (Esc to leave) |
@@ -72,6 +74,7 @@ The List has three tabs: **Records** (the structured fields and line records, wi
 | `m` | list the matches; again, back to the records |
 | `a` `A` | next, previous anomaly |
 | `p` | go to page |
+| `:` | go to an offset (hex), in the raw view |
 | `x` | extract the selected page, resource, text… |
 | `e` | edit the text of the selected PTX, or the selected field |
 | `E` | edit the bytes of the selected record in the hex view |
@@ -79,6 +82,7 @@ The List has three tabs: **Records** (the structured fields and line records, wi
 | `U` | restore the selected record as it is in the file |
 | `u` | undo the last change |
 | `w` | save the changes to a new file |
+| `o` | open the file saved, in place of this one |
 | `t` | hex text column: EBCDIC or ASCII |
 | `b` | hex view: show or hide the boxes, to fit twice as many bytes |
 | `q` | quit |
@@ -143,13 +147,19 @@ The length of the record (and its RDW) follows; it cannot be typed. The lengths 
 
 `d` deletes a record at once. On a Begin or an End, it deletes the whole element, after a confirmation telling whether a reference to a deleted resource remains. Document indexes are not updated: a warning tells when their offsets become wrong.
 
+### Raw view
+
+`4` shows the file as it is, the cursor on the same byte as in the hex view; Esc goes back to the record under the cursor. Record headers are in blue, with the type of the records beginning on a row at its end if there is room; bytes in no record are in red, those added or changed in green. Search, pages and anomalies work there too.
+
+`e` types bytes, with the same keys as `E`, plus Backspace to remove the byte before and `u` to undo; Esc stops. Unlike `E`, nothing is recomputed nor refused: changing a length cuts the file differently. This is why changes to bytes and changes to records are not pending together, and why afpeek opens the file once written, to index it again.
+
 ## Configuration
 
 Settings are read from `~/.config/afpeek/config.toml` (or `$XDG_CONFIG_HOME/afpeek/config.toml`; on Windows `%APPDATA%\afpeek\config.toml`); command-line options override them. `afpeek --print-config` writes a commented example: search case (`smart` by default), maximum matches, EBCDIC code page (`cp500`, `cp037`), the hex view's text column and boxes, and the view at startup. A bad file never prevents afpeek from starting: the problem is shown in the status bar and defaults apply. See `docs/architecture.md`, "Configuration".
 
 ## Roadmap
 
-After 1.0, in order: adding triplets and structured fields, a raw hex view and editor of the whole file, a CLI, then visualizing blocks (images, graphics, bar codes, font characters). Also planned: a Resources tab linking each reference to its resource, rendering whole pages, and an MCP server for AI-driven AFP handling.
+After 1.0, in order: adding triplets and structured fields, a CLI, then visualizing blocks (images, graphics, bar codes, font characters). Also planned: a Resources tab linking each reference to its resource, rendering whole pages, and an MCP server for AI-driven AFP handling.
 
 ## Development
 
