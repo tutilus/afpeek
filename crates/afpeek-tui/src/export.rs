@@ -7,7 +7,8 @@ use std::{
 };
 
 use afpeek_core::{
-    CodePage, Edits, Extraction, Format, Index, NodeId, Progress, edit::Save, extract::base_name,
+    CodePage, Edits, Extraction, Format, Index, NodeId, Progress, RawEdits, edit::Save,
+    extract::base_name, raw::RawSave,
 };
 use anyhow::{Context, Result, bail};
 
@@ -78,6 +79,7 @@ pub struct Export {
 enum Work {
     Extraction(Extraction),
     Save(Save),
+    Raw(RawSave),
 }
 
 /// Creates the file; never over an existing one, which may be the source.
@@ -106,11 +108,27 @@ impl Export {
         Ok(Self { path, file, work })
     }
 
+    /// The file with its bytes changed.
+    pub fn save_raw(path: &str, edits: &RawEdits) -> Result<Self> {
+        let (path, file) = create(path)?;
+        let work = Work::Raw(edits.save());
+        Ok(Self { path, file, work })
+    }
+
+    /// Whether this is a whole file, which can be opened in place of this one.
+    pub fn is_save(&self) -> bool {
+        !matches!(self.work, Work::Extraction(_))
+    }
+
+    pub fn is_raw(&self) -> bool {
+        matches!(self.work, Work::Raw(_))
+    }
+
     /// What was saved, as an [`Edits::revision`].
     pub fn revision(&self) -> Option<u64> {
         match &self.work {
             Work::Save(save) => Some(save.revision),
-            Work::Extraction(_) => None,
+            Work::Extraction(_) | Work::Raw(_) => None,
         }
     }
 
@@ -118,6 +136,7 @@ impl Export {
         match &self.work {
             Work::Extraction(e) => e.progress(),
             Work::Save(s) => s.progress(),
+            Work::Raw(s) => s.progress(),
         }
     }
 
@@ -131,6 +150,7 @@ impl Export {
         let progress = match &mut self.work {
             Work::Extraction(e) => e.advance(data, index, budget, &mut out)?,
             Work::Save(s) => s.advance(data, budget, &mut out)?,
+            Work::Raw(s) => s.advance(data, budget, &mut out)?,
         };
         std::io::Write::flush(&mut out)?;
         Ok(progress)

@@ -19,6 +19,7 @@ afpeek-core
 ├── file        AfpFile: the memory-mapped file
 ├── envelope    Envelope, detect(): splitting the file into records
 ├── introducer  Introducer, SfId, SfLayout
+├── raw         RawEdits: bytes of the whole file changed, whatever its structure
 ├── registry    SfDef, TripletDef, SfType, SfCategory, Spec, syntax: field descriptions
 ├── ebcdic      CodePage, decode()
 ├── index       IndexBuilder, Index, Record
@@ -300,6 +301,10 @@ A page as a `Document` takes the resource groups before its BDT, then, in its do
 - `fragments` gives the runs of characters of a PTX (`text::Runs`, whose `Holder` tells what holds each), `set_text` replaces one: a TRN is cut in chained ones past 253 bytes (PTOCA p. 115), then the introducer and RDW lengths are set. Text of a glyph layout chain is refused, as glyph IDs are presented instead (p. 122), and that following a lone UCT keeps its length.
 - Since encodings are guessed from bytes, the record is read again after a change, which is refused if the text is not the one typed.
 
+### raw: bytes of the whole file
+
+`RawEdits` is a piece table: ranges of the file and of the bytes added, so that a change in a file of several gigabytes costs nothing. `splice` replaces, inserts and removes, `read` gives bytes with their offset in the file (none for those added), `position` and `origin` map offsets both ways, `save` writes by budget. Nothing is recomputed, and the index of the file no longer applies: the TUI keeps these changes apart from `Edits`, and opens the file once written.
+
 ### search: incremental search
 
 ```rust
@@ -365,7 +370,7 @@ max_matches = 100000
 code_page = "cp500"     # cp500, cp037
 text_column = "ebcdic"  # ebcdic, ascii: hex view text column at startup
 boxes = true            # labeled boxes under the bytes of the hex view at startup
-view = "overview"       # overview, navigate, inspect: view at startup
+view = "overview"       # overview, navigate, inspect, raw: view at startup
 ```
 
 `afpeek --print-config` writes this example. The file is read as a plain TOML table (`toml`, no derive), setting by setting: a missing file is silent, an unreadable file, invalid TOML, an unknown setting or a bad value is reported in the status bar at startup, and that setting keeps its default while the others apply. A bad command-line option, typed on purpose, is an error.
@@ -430,7 +435,7 @@ Versions follow [Semantic Versioning](https://semver.org) and are driven by [rel
    4. ~~**Bytes of any record**: `E` in the TUI, in the hex view; `U` takes back the changes of one record.~~ Done. Raw on purpose: anomalies tell what no longer fits.
    5. ~~**Fields by type**: `e` in the Fields panel: text, numbers, documented codes, flags, with the lengths of what holds them.~~ Done.
    6. **Adding triplets and structured fields**: a triplet chosen among those the structured field takes, a repeating group, or a record chosen among those its place allows, a Begin coming with its End; each starts with its mandatory fields, then is filled in as any other. Prerequisite: the registry carries the triplets each structured field takes (the "Triplets" tables of MO:DCA ch. 5) and what each element holds (the structure figures of ch. 4).
-   7. **Raw view and editing**: the whole file in hex from its first byte, whatever its structure, bytes between records included, with the limits of records marked; its bytes replaced, inserted and removed without anything being recomputed, to repair damaged files or make invalid ones for tests.
+   7. ~~**Raw view and editing**: the whole file in hex from its first byte, whatever its structure, bytes between records included, with the limits of records marked; its bytes replaced, inserted and removed without anything being recomputed, to repair damaged files or make invalid ones for tests.~~ Done. View `4`, `raw::RawEdits`.
    8. **Constraints** (later): edits go through the decoded structure, never as blind bytes. Each field is edited according to its definition and the constraints the references give it: type, length, range of values, documented codes and bits, reserved fields kept at zero, mandatory fields kept; triplets and repeating groups according to their syntax. A value breaking a constraint is refused, or kept as an anomaly when the user forces it. Adding or removing data (a triplet, a group, text) changes the sizes that hold it: the writer recomputes the record's length in its introducer, and the lengths and counts that enclose the change (triplet length, repeating group length, control sequence and self-defining field lengths, RDW), within the maximum the references set. Edits are replacements overlaid on the file, which is never modified: the result is written to a new file. Prerequisite: the registry carries each field's range (the Range column of the syntax tables, not transcribed yet) and which field holds the length or count of which part.
 14. **CLI** (`afpeek-cli`): index, tree, decode, search and extract from the command line, with the shared query syntax and configuration.
 15. **Visualizing blocks**: some blocks shown as what they draw, rather than as bytes: images (IOCA), graphics (GOCA), bar codes (BCOCA), font characters (FOCA), in a panel or exported to a file. In `afpeek-render`, because of its dependencies.

@@ -59,7 +59,7 @@ impl TextColumn {
     }
 
     /// Printable character for `byte`, `·` otherwise.
-    fn char(self, byte: u8) -> char {
+    pub fn char(self, byte: u8) -> char {
         let c = match self {
             TextColumn::Ebcdic(cp) => cp.char(byte),
             TextColumn::Ascii if byte.is_ascii() => char::from(byte),
