@@ -3,9 +3,11 @@
 use std::path::PathBuf;
 
 use afpeek_core::{
-    AfpFile, AnomalyKind, CodePage, Counts, Decoded, Edits, Envelope, Extraction, Format, Hit,
-    Index, IndexBuilder, Query, Role, Searcher, SfId, SfLayout, TextEncoding, Tree, decode_in,
-    describe, ebcdic, envelope,
+    AfpFile, AnomalyKind, CodePage, Counts, Decoded, EditError, Edits, Envelope, Extraction,
+    Format, Hit, Index, IndexBuilder, Query, Role, Searcher, SfId, SfLayout, TextEncoding, Tree,
+    decode_in, describe, ebcdic,
+    edit::{FieldKind, FieldValue},
+    envelope,
     registry::{self, SfType},
     search::SearchOptions,
 };
@@ -1065,4 +1067,94 @@ fn deleting_warns_about_references_and_the_index() {
         .unwrap();
     edits.delete(document_index);
     assert!(!edits.breaks_index(&index));
+}
+
+/// A record changed decodes as in its file: with the rest of its object.
+#[test]
+fn records_decode_the_same_in_their_context() {
+    for sample_name in ["sample-barcode.afp", "sample-font.afp"] {
+        let file = sample(sample_name);
+        let data = file.bytes();
+        let index = Index::build(data);
+        let edits = Edits::default();
+        for rec in 0..index.records.len() {
+            let edited = edits.record(data, &index, rec as u32).unwrap();
+            let (bytes, records, at) = edits.in_context(data, &index, rec as u32, &edited);
+            let labels = |d: &Decoded| -> Vec<String> {
+                let parts = d.flatten().into_iter();
+                parts
+                    .map(|(_, p)| format!("{} {}", p.label, p.value_text()))
+                    .collect()
+            };
+            let there = decode_in(&bytes, &records, at, CodePage::Cp500);
+            let here = decode_in(data, &index.records, rec, CodePage::Cp500);
+            assert_eq!(labels(&there), labels(&here));
+            assert!(there.anomalies.is_empty());
+        }
+    }
+}
+
+/// Every field with a typed value changes to another, on its own, and reads back;
+/// texts may grow, with the lengths of what holds them.
+#[test]
+fn every_field_of_the_samples_can_change() {
+    let cp = CodePage::Cp500;
+    let mut changed = std::collections::BTreeMap::new();
+    for sample_name in [
+        "sample.afp",
+        "sample-rdw.afp",
+        "sample-barcode.afp",
+        "sample-formmap.afp",
+        "sample-index.afp",
+        "sample-pagedef.afp",
+    ] {
+        let file = sample(sample_name);
+        let data = file.bytes();
+        let index = Index::build(data);
+        let mut seen = std::collections::BTreeSet::new();
+        for rec in 0..index.records.len() {
+            let parts = decode_in(data, &index.records, rec, cp).flatten().len();
+            // Once per type and size is enough.
+            if !seen.insert((index.records[rec].id, parts)) {
+                continue;
+            }
+            for n in 0..parts.min(60) {
+                let mut edits = Edits::default();
+                let Ok(field) = edits.field(data, &index, rec as u32, n, cp) else {
+                    continue;
+                };
+                let value = match (&field.value, &field.kind) {
+                    (FieldValue::Text(t), FieldKind::Text { fixed: true, .. }) => {
+                        FieldValue::Text(if t == "Z" { "Y" } else { "Z" }.to_owned())
+                    }
+                    (FieldValue::Text(t), _) => FieldValue::Text(format!("{t}Z")),
+                    (FieldValue::Number(v), FieldKind::Number { max, .. }) => {
+                        FieldValue::Number(if v == max { v - 1 } else { v + 1 })
+                    }
+                    (FieldValue::Raw(raw), _) => FieldValue::Raw(raw ^ 1),
+                    _ => unreachable!(),
+                };
+                let name = field.def.name;
+                let result = edits.set_field(data, &index, rec as u32, n, &value, cp);
+                if matches!(name, "AltText" | "SegData") || result == Err(EditError::FixedSize) {
+                    continue;
+                }
+                assert_eq!(result, Ok(true), "{sample_name} {rec} {n} {name}");
+                let now = edits.field(data, &index, rec as u32, n, cp).unwrap();
+                assert_eq!(now.value, value, "{name}");
+                *changed.entry(name).or_insert(0) += 1;
+                if matches!(value, FieldValue::Text(_)) {
+                    let edited = edits.edited(rec as u32).unwrap();
+                    let (bytes, records, at) = edits.in_context(data, &index, rec as u32, edited);
+                    let d = decode_in(&bytes, &records, at, cp);
+                    assert!(d.anomalies.is_empty(), "{name}: {:?}", d.anomalies);
+                }
+            }
+        }
+    }
+    for name in [
+        "AttVal", "FQName", "XoaOset", "MFCScpe", "PgFlgs", "DocName", "TRNDATA",
+    ] {
+        assert!(changed.contains_key(name), "{name} {changed:?}");
+    }
 }

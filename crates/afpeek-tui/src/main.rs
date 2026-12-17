@@ -8,6 +8,8 @@ mod config;
 mod detail;
 mod editor;
 mod export;
+mod field_edit;
+mod hex_edit;
 mod list;
 mod rows;
 mod tree_view;
@@ -24,9 +26,13 @@ use std::{
 };
 
 use afpeek_core::{
-    AfpFile, CodePage, Edits, Envelope, Hit, Index, IndexBuilder, MatchCounts, NodeId, Progress,
-    Query, QueryError, Record, SearchOptions, Searcher, SfId, Summary, TextEncoding, Tree,
-    describe, ebcdic, edit::Change, envelope, registry, search::QUERY_SYNTAX,
+    AfpFile, CodePage, EditError, Edits, Envelope, Hit, Index, IndexBuilder, MatchCounts, NodeId,
+    Part, Progress, Query, QueryError, Record, Role, SearchOptions, Searcher, SfId, Summary,
+    TextEncoding, Tree, decode_in, describe, ebcdic,
+    edit::Change,
+    envelope,
+    registry::{self, SfType},
+    search::QUERY_SYNTAX,
 };
 use anyhow::{Context, Result};
 use complete::Completion;
@@ -35,6 +41,8 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use detail::{Detail, TextColumn};
 use editor::{Action, Editor};
 use export::{Choice, Export, Menu};
+use field_edit::FieldEditor;
+use hex_edit::Draft;
 use list::ListTab;
 use ratatui::{
     DefaultTerminal, Frame,
@@ -218,6 +226,9 @@ struct App<'a> {
     export: Option<Export>,
     edits: Edits,
     editor: Option<Editor>,
+    field_editor: Option<FieldEditor>,
+    /// Bytes being typed in the hex view.
+    draft: Option<Draft>,
     confirm: Option<Confirm>,
     /// Changes and warnings, shown with the save prompt.
     changes: Vec<Line<'static>>,
@@ -263,6 +274,8 @@ impl<'a> App<'a> {
             export: None,
             edits: Edits::default(),
             editor: None,
+            field_editor: None,
+            draft: None,
             confirm: None,
             changes: Vec::new(),
             search: None,
@@ -347,6 +360,14 @@ impl<'a> App<'a> {
             self.editor_key(code);
             return true;
         }
+        if self.field_editor.is_some() {
+            self.field_key(code);
+            return true;
+        }
+        if self.draft.is_some() {
+            self.draft_key(code);
+            return true;
+        }
         if self.menu.is_some() {
             self.menu_key(code);
             return true;
@@ -368,9 +389,11 @@ impl<'a> App<'a> {
             }
             KeyCode::Char('q') => return false,
             KeyCode::Char('x') => self.open_menu(),
-            KeyCode::Char('e') => self.open_editor(),
+            KeyCode::Char('e') => self.edit(),
+            KeyCode::Char('E') => self.open_draft(),
             KeyCode::Char('d') => self.ask_delete(),
             KeyCode::Char('u') => self.undo(),
+            KeyCode::Char('U') => self.restore(),
             KeyCode::Char('w') => self.ask_save(),
             KeyCode::Esc => self.back(),
             KeyCode::Char('?') => {
@@ -453,7 +476,12 @@ impl<'a> App<'a> {
         // The last indexed record may continue in records indexed since.
         let stale = |d: &Detail| d.rec != rec || (d.rec + 1 == d.seen && d.seen < records.len());
         if self.detail.as_ref().is_none_or(stale) {
-            let edited = self.edits.edited(rec as u32);
+            let id = rec as u32;
+            let edited = match &self.draft {
+                Some(draft) if draft.rec == id => Some(&draft.edited),
+                _ => self.edits.edited(id),
+            };
+            let edited = edited.map(|e| self.edits.in_context(self.data, &self.index, id, e));
             self.detail = Some(Detail::new(self.data, records, rec, edited, self.cp));
         }
     }
@@ -792,7 +820,101 @@ impl<'a> App<'a> {
         }
     }
 
-    /// `e`: the texts of the selected PTX.
+    /// `e`: the texts of a PTX, or the selected field; a PTX field other than text
+    /// is taken where fields are shown as selected.
+    fn edit(&mut self) {
+        let Some(rec) = self.selected_record() else {
+            self.message = Some("No record selected".into());
+            return;
+        };
+        self.sync_detail();
+        let in_detail = matches!(self.focus, Panel::Fields | Panel::Info | Panel::Hex);
+        let is_text =
+            |p: &Part| p.role == Role::Text || p.label == "TRNDATA" || !p.children.is_empty();
+        let part = self.detail.as_ref().and_then(Detail::selected_part);
+        let has_text = self
+            .edits
+            .fragments(self.data, &self.index, rec, self.text_encoding())
+            .is_ok_and(|f| !f.is_empty());
+        if has_text && (!in_detail || part.is_none_or(is_text)) {
+            self.open_editor();
+        } else if in_detail {
+            self.open_field(rec);
+        } else if self.edits.is_deleted(rec) {
+            self.message = Some("Cannot edit: deleted (U: restore)".into());
+        } else {
+            self.show(Panel::Fields);
+            self.message = Some("Choose a field, then e to change it".into());
+        }
+    }
+
+    fn open_field(&mut self, rec: u32) {
+        let part = self.detail.as_ref().map_or(0, |d| d.selected);
+        match self.edits.field(self.data, &self.index, rec, part, self.cp) {
+            Ok(field) => self.field_editor = Some(FieldEditor::new(rec, part, field)),
+            Err(EditError::Deleted) => {
+                self.message = Some("Cannot edit: deleted (U: restore)".into());
+            }
+            Err(e) => self.message = Some(format!("Cannot edit: {e} (E: edit the bytes)")),
+        }
+    }
+
+    fn field_key(&mut self, code: KeyCode) {
+        let Some(editor) = &mut self.field_editor else {
+            return;
+        };
+        let value = match editor.key(code) {
+            field_edit::Action::None => return,
+            field_edit::Action::Close => {
+                self.field_editor = None;
+                return;
+            }
+            field_edit::Action::Set(value) => value,
+        };
+        let (rec, part) = (editor.rec, editor.part);
+        let (data, index) = (self.data, &self.index);
+        match self
+            .edits
+            .set_field(data, index, rec, part, &value, self.cp)
+        {
+            Ok(changed) => {
+                self.field_editor = None;
+                self.redecode(0);
+                if let Some(detail) = &mut self.detail {
+                    detail.select(part);
+                }
+                let mut text = self.applied_text(changed);
+                // A resource renamed may be named elsewhere.
+                let names = self.index.tree.node_of(rec);
+                let begin = names.map(|n| self.index.tree.node(n).begin);
+                let range = begin.filter(|&b| changed && self.edits.edited(b).is_some());
+                let by = range
+                    .filter(|&b| self.renamed(b))
+                    .and_then(|b| self.edits.reference_to(self.data, &self.index, &(b..b + 1)));
+                if let Some(by) = by {
+                    let r = self.index.records[by as usize];
+                    let named = acronym(r.id);
+                    text = format!("Renamed, but {named} at {:X} has the old name", r.offset);
+                }
+                self.message = Some(text);
+            }
+            Err(e) => {
+                if let Some(editor) = &mut self.field_editor {
+                    editor.error = Some(e);
+                }
+            }
+        }
+    }
+
+    /// Whether the element beginning at `rec` has another name than in the file.
+    fn renamed(&self, rec: u32) -> bool {
+        let Some(node) = self.tree().node_of(rec) else {
+            return false;
+        };
+        self.edits.name(self.data, &self.index, node) != self.tree().node(node).name
+    }
+
+    /// The texts of the selected PTX.
     fn open_editor(&mut self) {
         let Some(rec) = self.selected_record() else {
             self.message = Some("No record selected".into());
@@ -810,6 +932,92 @@ impl<'a> App<'a> {
             }
             Err(e) => self.message = Some(format!("Cannot edit: {e}")),
         }
+    }
+
+    /// `E`: the bytes of the selected record, in the hex view.
+    fn open_draft(&mut self) {
+        let Some(rec) = self.selected_record() else {
+            self.message = Some("No record selected".into());
+            return;
+        };
+        match self.edits.record(self.data, &self.index, rec) {
+            Ok(edited) => {
+                self.sync_detail();
+                self.show(Panel::Hex);
+                self.draft = Some(Draft::new(rec, edited));
+            }
+            Err(e) => self.message = Some(format!("Cannot edit: {e}")),
+        }
+    }
+
+    fn draft_key(&mut self, code: KeyCode) {
+        self.sync_detail();
+        let (Some(draft), Some(detail)) = (&mut self.draft, &mut self.detail) else {
+            return;
+        };
+        let at = detail.in_record();
+        match draft.key(code, at as usize, self.text_column) {
+            hex_edit::Action::None => {}
+            hex_edit::Action::Move => match code {
+                KeyCode::Backspace => detail.hex_key(KeyCode::Left),
+                // Letters are typed, or do nothing.
+                KeyCode::Char(_) => {}
+                code => detail.hex_key(code),
+            },
+            hex_edit::Action::Changed(at) => self.redecode(at as u64),
+            hex_edit::Action::Cancel => {
+                self.draft = None;
+                self.redecode(at);
+            }
+            hex_edit::Action::Apply => {
+                if let Some(Draft { rec, edited, .. }) = self.draft.take() {
+                    let changed = self.edits.replace(self.data, &self.index, rec, edited);
+                    self.redecode(at);
+                    self.message = Some(self.applied_text(changed));
+                }
+            }
+        }
+    }
+
+    /// Decodes the selected record again after a change, the cursor at `at` in it.
+    fn redecode(&mut self, at: u64) {
+        self.detail = None;
+        self.sync_detail();
+        if let Some(detail) = &mut self.detail {
+            detail.go_to_byte(at);
+        }
+    }
+
+    fn applied_text(&self, changed: bool) -> String {
+        let anomalies = self
+            .detail
+            .as_ref()
+            .map_or(0, |d| d.decoded.anomalies.len());
+        match (changed, anomalies) {
+            (false, _) => "Nothing changed".to_owned(),
+            (true, 0) => "Changed (u: undo, w: save)".to_owned(),
+            (true, n) => {
+                let anomalies = anomalies_text(n);
+                format!("Changed, with {anomalies}: see Info (u: undo, w: save)")
+            }
+        }
+    }
+
+    /// `U`: takes back what was done to the selected record, whatever was done since.
+    fn restore(&mut self) {
+        let rec = self.selected_record();
+        let Some(range) = rec.and_then(|r| self.edits.restore(r)) else {
+            self.message = Some("This record is as in the file".into());
+            return;
+        };
+        let at = self.detail.as_ref().map_or(0, Detail::in_record);
+        self.redecode(at);
+        let name = self.record_name(range.start);
+        let count = match range.len() {
+            1 => String::new(),
+            n => format!(", {n} records"),
+        };
+        self.message = Some(format!("Restored {name}{count} (u: undo)"));
     }
 
     fn editor_key(&mut self, code: KeyCode) {
@@ -867,6 +1075,10 @@ impl<'a> App<'a> {
         };
         let range = match self.edits.deletion(&self.index, rec) {
             Ok(range) => range,
+            Err(EditError::Deleted) => {
+                self.message = Some("Already deleted (U: restore)".into());
+                return;
+            }
             Err(e) => {
                 self.message = Some(format!("Cannot delete: {e}"));
                 return;
@@ -894,7 +1106,7 @@ impl<'a> App<'a> {
     fn delete(&mut self, range: std::ops::Range<u32>) {
         let name = self.record_name(range.start);
         self.edits.delete(range);
-        self.message = Some(format!("Deleted {name} (u: undo, w: save)"));
+        self.message = Some(format!("Deleted {name} (U: restore, u: undo, w: save)"));
     }
 
     /// `u`: undoes the last change and goes there.
@@ -912,7 +1124,11 @@ impl<'a> App<'a> {
     /// Acronym, and name or content of a record.
     fn record_name(&self, rec: u32) -> String {
         let r = rec as usize;
-        let acronym = acronym(self.index.records[r].id);
+        let id = self
+            .edits
+            .edited(rec)
+            .map_or(self.index.records[r].id, |e| e.record.id);
+        let acronym = acronym(id);
         let content = match self.edits.edited(rec) {
             Some(e) => describe(&e.bytes, std::slice::from_ref(&e.record), 0, self.cp, 30),
             None => describe(self.data, &self.index.records, r, self.cp, 30),
@@ -960,9 +1176,7 @@ impl<'a> App<'a> {
                     };
                     Line::from(format!(" - {name}{count} ")).fg(Color::Red)
                 }
-                Change::Edited(rec) => {
-                    Line::from(format!(" ~ {} ", self.record_name(*rec))).fg(Color::Green)
-                }
+                Change::Edited(rec) => self.edited_line(*rec),
             })
             .collect();
         if changes.len() > SHOWN {
@@ -973,6 +1187,30 @@ impl<'a> App<'a> {
             lines.push(Line::from(warning).fg(Color::Yellow));
         }
         lines
+    }
+
+    /// A changed record, and what no longer fits in it: bytes typed in hex may break
+    /// the lengths they hold.
+    fn edited_line(&self, rec: u32) -> Line<'static> {
+        let name = Span::from(format!(" ~ {} ", self.record_name(rec))).fg(Color::Green);
+        let mut line = Line::from(name);
+        let Some(edited) = self.edits.edited(rec) else {
+            return line;
+        };
+        let original = &self.index.records[rec as usize];
+        let (bytes, records, at) = self.edits.in_context(self.data, &self.index, rec, edited);
+        let now = decode_in(&bytes, &records, at, self.cp).anomalies.len();
+        let before = decode_in(self.data, &self.index.records, rec as usize, self.cp);
+        if now > before.anomalies.len() {
+            line.push_span(Span::from(format!("! {} ", anomalies_text(now))).fg(Color::Yellow));
+        }
+        let delimits = |id| matches!(SfType::of(id), SfType::Begin | SfType::End);
+        if edited.record.id != original.id && (delimits(original.id) || delimits(edited.record.id))
+        {
+            let warning = "! Begin and End may no longer match ";
+            line.push_span(Span::from(warning).fg(Color::Yellow));
+        }
+        line
     }
 
     fn start_save(&mut self, path: String) {
@@ -1122,9 +1360,8 @@ impl<'a> App<'a> {
     }
 
     fn name(&self, node: NodeId) -> String {
-        let node = self.tree().node(node);
-        let acronym = registry::sf(node.id).map_or("?", |d| d.acronym);
-        match node.name {
+        let acronym = registry::sf(self.tree().node(node).id).map_or("?", |d| d.acronym);
+        match self.edits.name(self.data, &self.index, node) {
             Some(name) => format!("{acronym} {}", ebcdic::decode_printable(&name, self.cp)),
             None => acronym.to_owned(),
         }
@@ -1227,8 +1464,11 @@ impl<'a> App<'a> {
                     Some(e) => describe(&e.bytes, std::slice::from_ref(&e.record), 0, self.cp, max),
                     None => describe(self.data, records, i, self.cp, max),
                 };
-                let length = edited.map_or(rec.length, |e| e.record.length);
-                let text = record_text(&Record { length, ..*rec }, width, content.is_some());
+                let shown = edited.map_or(*rec, |e| Record {
+                    offset: rec.offset,
+                    ..e.record
+                });
+                let text = record_text(&shown, width, content.is_some());
                 if deleted {
                     let content = content.map_or(String::new(), |c| format!("  {c}"));
                     let text = Span::from(text + &content).style(deleted_style());
@@ -1253,6 +1493,13 @@ impl<'a> App<'a> {
             let question = Span::from(confirm.question.clone()).bold();
             return Line::from(vec![question, Span::from("  y: yes, any other key: no")])
                 .fg(Color::Yellow);
+        }
+        if let Some(draft) = &self.draft {
+            let hint = match &draft.error {
+                Some(error) => Span::from(error.clone()).fg(Color::Red),
+                None => Span::from(draft.hint()).fg(Color::DarkGray),
+            };
+            return Line::from(vec![Span::from("EDIT  ").fg(Color::Green).bold(), hint]);
         }
         match &self.prompt {
             Some((PromptKind::Page, input)) => {
@@ -1393,6 +1640,9 @@ impl<'a> App<'a> {
             let title = format!(" Text of PTX at {offset:X} — {texts} pieces, {encoding} ");
             editor.draw(frame, main, title);
         }
+        if let Some(editor) = &self.field_editor {
+            editor.draw(frame, main);
+        }
         if matches!(self.prompt, Some((PromptKind::Save, _))) {
             self.draw_changes(frame, main);
         }
@@ -1532,7 +1782,13 @@ impl<'a> App<'a> {
         fields_area: Option<Rect>,
         info_area: Option<Rect>,
     ) {
-        let hex_block = self.block(format!(" Hex — {} ", self.text_column.name()), Panel::Hex);
+        let column = self.text_column.name();
+        let hex_title = match &self.draft {
+            Some(d) if d.text => format!(" Hex — editing the {column} text "),
+            Some(_) => format!(" Hex — {column} — editing "),
+            None => format!(" Hex — {column} "),
+        };
+        let hex_block = self.block(hex_title, Panel::Hex);
         let fields_title = match self.detail.as_ref().map(|d| self.index.records[d.rec]) {
             Some(r) if r.is_line_data() => " Fields — Line data ".to_owned(),
             Some(r) => format!(" Fields — {} ", registry::display_name(r.id)),
@@ -1691,7 +1947,7 @@ impl<'a> App<'a> {
 
 /// Keys of the `?` popup: those valid anywhere, then those of the view's panels.
 fn help_lines(view: View) -> Vec<Line<'static>> {
-    const GLOBAL: [(&str, &str); 17] = [
+    const GLOBAL: [(&str, &str); 18] = [
         ("1 2 3", "views: Overview, Navigate, Inspect"),
         ("Enter Esc", "down, up a level"),
         ("Tab S-Tab", "next, previous panel"),
@@ -1703,8 +1959,9 @@ fn help_lines(view: View) -> Vec<Line<'static>> {
         ("a A", "next, previous anomaly"),
         ("p", "go to page"),
         ("x", "extract a page, a resource, text…"),
-        ("e d", "edit the text of a PTX, delete a record"),
-        ("u w", "undo, save the changes to a new file"),
+        ("e E", "edit a PTX's text or a field, edit bytes"),
+        ("d U", "delete a record, restore it as in the file"),
+        ("u w", "undo the last change, save to a new file"),
         ("t", "hex text: EBCDIC, ASCII"),
         ("b", "hex: show, hide the boxes"),
         ("?", "these keys"),
@@ -1750,6 +2007,13 @@ fn deleted_style() -> Style {
     Style::new()
         .fg(Color::DarkGray)
         .add_modifier(Modifier::CROSSED_OUT)
+}
+
+fn anomalies_text(n: usize) -> String {
+    match n {
+        1 => "1 anomaly".to_owned(),
+        n => format!("{n} anomalies"),
+    }
 }
 
 fn changes_text(n: usize) -> String {
@@ -2507,9 +2771,12 @@ mod tests {
                 .starts_with("Deleted NOP afpeek sample")
         );
         app.handle_key(KeyCode::Char('d'));
-        assert_eq!(app.message.as_deref(), Some("Cannot delete: deleted"));
+        assert_eq!(app.message.as_deref(), Some("Already deleted (U: restore)"));
         app.handle_key(KeyCode::Char('e'));
-        assert_eq!(app.message.as_deref(), Some("Cannot edit: deleted"));
+        assert_eq!(
+            app.message.as_deref(),
+            Some("Cannot edit: deleted (U: restore)")
+        );
 
         // A page: after a confirmation.
         app.go_to_page(2);
@@ -2543,6 +2810,213 @@ mod tests {
         app.handle_key(KeyCode::Char('u'));
         assert_eq!(app.message.as_deref(), Some("Nothing to undo"));
         assert!(!app.handle_key(KeyCode::Char('q')));
+    }
+
+    #[test]
+    fn one_change_is_restored() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        app.set_view(View::Navigate);
+        app.focus = Panel::List;
+        app.go_to_page(2);
+        keys(&mut app, "dy");
+        // Something else since, then back on a record of the page.
+        select(&mut app, "NOP");
+        keys(&mut app, "d");
+        app.go_to_page(2);
+        app.handle_key(KeyCode::Down);
+        keys(&mut app, "U");
+        assert_eq!(
+            app.message.as_deref(),
+            Some("Restored BPG PGN00002, 14 records (u: undo)")
+        );
+        assert_eq!(app.edits.len(), 1, "the NOP is still deleted");
+        keys(&mut app, "U");
+        assert_eq!(
+            app.message.as_deref(),
+            Some("This record is as in the file")
+        );
+        keys(&mut app, "u");
+        assert_eq!(app.edits.len(), 2);
+    }
+
+    #[test]
+    fn bytes_are_edited_in_hex() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        app.set_view(View::Navigate);
+        select(&mut app, "TLE");
+        let length = app.index.records[app.current_record().unwrap() as usize].length;
+        keys(&mut app, "E");
+        assert_eq!((app.view, app.focus), (View::Inspect, Panel::Hex));
+        // The value's last digit, "0001" to "0002": keys of the view are typed.
+        app.handle_key(KeyCode::End);
+        keys(&mut app, "f2");
+        let shown = screen_sized(&mut app, 140, 40);
+        assert!(shown.contains("AttVal  \"0002\""), "{shown}");
+        assert!(shown.contains(" Hex — CP500 — editing "), "{shown}");
+        assert!(shown.contains("EDIT  0-9 a-f: replace"), "{shown}");
+        assert!(app.edits.is_empty(), "a draft until applied");
+        // One byte more, typed as text: the triplet's own length is not touched.
+        app.handle_key(KeyCode::End);
+        keys(&mut app, "o");
+        app.handle_key(KeyCode::Tab);
+        keys(&mut app, "q");
+        app.handle_key(KeyCode::Enter);
+        let message = app.message.clone().unwrap();
+        assert!(message.starts_with("Changed, with 1 anomaly"), "{message}");
+        let rec = app.current_record().unwrap();
+        assert_eq!(app.edits.edited(rec).unwrap().record.length, length + 1);
+        keys(&mut app, "w");
+        let shown = screen_sized(&mut app, 140, 40);
+        assert!(
+            shown.contains("~ TLE CustomerId = 0002 ! 1 anomaly"),
+            "{shown}"
+        );
+        app.handle_key(KeyCode::Esc);
+
+        // Canceled: as before.
+        keys(&mut app, "E");
+        app.handle_key(KeyCode::End);
+        keys(&mut app, "xx");
+        assert_eq!(app.draft.as_ref().unwrap().edited.record.length, length - 1);
+        app.handle_key(KeyCode::Esc);
+        assert_eq!(app.edits.edited(rec).unwrap().record.length, length + 1);
+        keys(&mut app, "U");
+        assert!(app.edits.is_empty());
+        assert!(screen_sized(&mut app, 140, 40).contains("AttVal  \"0001\""));
+    }
+
+    /// Selects the first part with this label.
+    fn select_part(app: &mut App, label: &str) {
+        app.sync_detail();
+        let detail = app.detail.as_mut().unwrap();
+        let flat = detail.decoded.flatten();
+        let i = flat.iter().position(|(_, p)| p.label == label).unwrap();
+        detail.select(i);
+    }
+
+    #[test]
+    fn fields_are_edited_by_type() {
+        let file = sample_named("sample-formmap.afp");
+        let mut app = app(file.bytes());
+        app.set_view(View::Navigate);
+        // From the list: to the fields first.
+        select(&mut app, "TLE");
+        keys(&mut app, "e");
+        assert_eq!((app.view, app.focus), (View::Inspect, Panel::Fields));
+        // Text, with the length of its triplet.
+        select_part(&mut app, "AttVal");
+        keys(&mut app, "e");
+        let shown = screen_sized(&mut app, 140, 40);
+        assert!(shown.contains("┌ AttVal — Attribute Value ─"), "{shown}");
+        keys(&mut app, "/25");
+        app.handle_key(KeyCode::Enter);
+        assert_eq!(app.message.as_deref(), Some("Changed (u: undo, w: save)"));
+        let shown = screen_sized(&mut app, 140, 40);
+        assert!(shown.contains("AttVal  \"0001/25\""), "{shown}");
+
+        // A number, refused then corrected.
+        select(&mut app, "MDD");
+        select_part(&mut app, "XmUnits");
+        keys(&mut app, "e9");
+        app.handle_key(KeyCode::Enter);
+        assert!(screen(&mut app).contains(" from 0 to 65535 "));
+        app.handle_key(KeyCode::Backspace);
+        app.handle_key(KeyCode::Backspace);
+        app.handle_key(KeyCode::Enter);
+        assert_eq!(detail(&app).selected_part().unwrap().value_text(), "1440");
+
+        // A code, from the list or typed.
+        select(&mut app, "MFC");
+        select_part(&mut app, "MFCScpe");
+        keys(&mut app, "e");
+        assert!(screen(&mut app).contains("X'01' Print file level MFC"));
+        app.handle_key(KeyCode::Up);
+        app.handle_key(KeyCode::Enter);
+        let value = |app: &App| detail(app).selected_part().unwrap().value_text();
+        assert_eq!(value(&app), "X'01' Print file level MFC");
+        keys(&mut app, "e");
+        app.handle_key(KeyCode::Backspace);
+        keys(&mut app, "z3");
+        app.handle_key(KeyCode::Enter);
+        assert_eq!(value(&app), "X'03' Document level MFC, selected document");
+
+        // Flags.
+        select_part(&mut app, "MFCFlgs");
+        keys(&mut app, "e ");
+        assert!(screen(&mut app).contains("B'0' Activate Medium Finishing Control  Process"));
+        app.handle_key(KeyCode::Enter);
+        assert!(value(&app).starts_with("X'00'"), "{}", value(&app));
+
+        // Lengths and others say why.
+        select_part(&mut app, "Tlength");
+        keys(&mut app, "e");
+        let message = app.message.clone().unwrap();
+        assert!(
+            message.contains("a length, set from what it counts"),
+            "{message}"
+        );
+        assert!(app.field_editor.is_none());
+    }
+
+    #[test]
+    fn elements_are_renamed() {
+        let file = sample_named("sample-formmap.afp");
+        let mut app = app(file.bytes());
+        select(&mut app, "BMO");
+        select_part(&mut app, "OvlyName");
+        keys(&mut app, "eX");
+        app.handle_key(KeyCode::Enter);
+        // "O1SAMPLEX" is 9 bytes.
+        assert!(screen(&mut app).contains(" 8 bytes at most "));
+        app.handle_key(KeyCode::Backspace);
+        app.handle_key(KeyCode::Backspace);
+        app.handle_key(KeyCode::Enter);
+        let message = app.message.clone().unwrap();
+        assert!(message.starts_with("Renamed, but MMO at "), "{message}");
+        assert_eq!(app.edits.len(), 2, "the EMO too");
+        app.set_view(View::Navigate);
+        let node = app.tree().node_of(app.current_record().unwrap()).unwrap();
+        assert_eq!(app.name(node), "BMO O1SAMPL");
+        keys(&mut app, "u");
+        assert!(app.edits.is_empty());
+    }
+
+    #[test]
+    fn text_and_fields_of_a_ptx() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        select(&mut app, "PTX");
+        select_part(&mut app, "DSPLCMNT");
+        keys(&mut app, "e");
+        assert!(app.field_editor.is_some() && app.editor.is_none());
+        app.handle_key(KeyCode::Esc);
+        select_part(&mut app, "TRNDATA");
+        keys(&mut app, "e");
+        assert!(app.editor.is_some());
+    }
+
+    #[test]
+    fn edited_image_data_decodes_with_its_object() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        // The second IPD of the first image continues its data.
+        select(&mut app, "IPD");
+        app.selected += 1;
+        app.sync_detail();
+        let before = screen_sized(&mut app, 160, 50);
+        assert!(before.contains("DATA (continued)"));
+        keys(&mut app, "E");
+        app.handle_key(KeyCode::End);
+        let shown = screen_sized(&mut app, 160, 50);
+        assert!(
+            shown.contains("DATA (continued)") || shown.contains("End Segment"),
+            "{shown}"
+        );
+        assert_eq!(detail(&app).decoded.anomalies.len(), 0);
+        let end = app.index.records[app.current_record().unwrap() as usize].end();
+        assert_eq!(detail(&app).position(), end - 1);
     }
 
     #[test]
