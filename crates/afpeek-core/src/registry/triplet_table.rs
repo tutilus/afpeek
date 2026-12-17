@@ -1,4 +1,5 @@
-// Generated from MO:DCA 11 table 55 and FOCA 06 table 23. Sorted by ID, then
+// Generated from MO:DCA 11 table 55 and FOCA 06 table 23, plus the triplets only
+// defined by Line Data 05 ch. 5. Sorted by ID, then
 // current before retired definitions (checked by a test).
 
 use super::{Spec, SpecDoc, Status, TripletDef};
@@ -47,6 +48,7 @@ pub(super) static TRIPLET_DEFS: &[TripletDef] = &[
     TripletDef { id: 0x64, name: "Object Origin Identifier", status: Status::Retired, spec: Spec { doc: SpecDoc::Modca, page: 596 } },
     TripletDef { id: 0x65, name: "Comment", status: Status::Current, spec: Spec { doc: SpecDoc::Modca, page: 426 } },
     TripletDef { id: 0x68, name: "Medium Orientation", status: Status::Current, spec: Spec { doc: SpecDoc::Modca, page: 427 } },
+    TripletDef { id: 0x69, name: "Bar Code Symbol Descriptor", status: Status::Current, spec: Spec { doc: SpecDoc::LineData, page: 110 } },
     TripletDef { id: 0x6C, name: "Resource Object Include", status: Status::Current, spec: Spec { doc: SpecDoc::Modca, page: 429 } },
     TripletDef { id: 0x6D, name: "Extension Font", status: Status::Current, spec: Spec { doc: SpecDoc::Foca, page: 185 } },
     TripletDef { id: 0x70, name: "Presentation Space Reset Mixing", status: Status::Current, spec: Spec { doc: SpecDoc::Modca, page: 431 } },
@@ -57,6 +59,10 @@ pub(super) static TRIPLET_DEFS: &[TripletDef] = &[
     TripletDef { id: 0x75, name: "Color Fidelity", status: Status::Current, spec: Spec { doc: SpecDoc::Modca, page: 438 } },
     TripletDef { id: 0x78, name: "Font Fidelity", status: Status::Current, spec: Spec { doc: SpecDoc::Modca, page: 441 } },
     TripletDef { id: 0x79, name: "Metric Adjustment", status: Status::Current, spec: Spec { doc: SpecDoc::Foca, page: 186 } },
+    TripletDef { id: 0x7B, name: "Additional Bar Code Parameters", status: Status::Current, spec: Spec { doc: SpecDoc::LineData, page: 118 } },
+    TripletDef { id: 0x7C, name: "Page Count Control", status: Status::Current, spec: Spec { doc: SpecDoc::LineData, page: 71 } },
+    TripletDef { id: 0x7E, name: "Graphics Descriptor", status: Status::Current, spec: Spec { doc: SpecDoc::LineData, page: 140 } },
+    TripletDef { id: 0x7F, name: "Margin Definition", status: Status::Current, spec: Spec { doc: SpecDoc::LineData, page: 73 } },
     TripletDef { id: 0x80, name: "Attribute Qualifier", status: Status::Current, spec: Spec { doc: SpecDoc::Modca, page: 442 } },
     TripletDef { id: 0x81, name: "Page Position Information", status: Status::Current, spec: Spec { doc: SpecDoc::Modca, page: 443 } },
     TripletDef { id: 0x82, name: "Parameter Value", status: Status::Current, spec: Spec { doc: SpecDoc::Modca, page: 444 } },
@@ -66,11 +72,14 @@ pub(super) static TRIPLET_DEFS: &[TripletDef] = &[
     TripletDef { id: 0x86, name: "Text Fidelity", status: Status::Current, spec: Spec { doc: SpecDoc::Modca, page: 459 } },
     TripletDef { id: 0x87, name: "Media Fidelity", status: Status::Current, spec: Spec { doc: SpecDoc::Modca, page: 461 } },
     TripletDef { id: 0x88, name: "Finishing Fidelity", status: Status::Current, spec: Spec { doc: SpecDoc::Modca, page: 462 } },
+    TripletDef { id: 0x89, name: "Object Reference Qualifier", status: Status::Current, spec: Spec { doc: SpecDoc::LineData, page: 119 } },
+    TripletDef { id: 0x8A, name: "XML Name", status: Status::Current, spec: Spec { doc: SpecDoc::LineData, page: 165 } },
     TripletDef { id: 0x8B, name: "Data-Object Font Descriptor", status: Status::Current, spec: Spec { doc: SpecDoc::Modca, page: 464 } },
     TripletDef { id: 0x8C, name: "Locale Selector", status: Status::Current, spec: Spec { doc: SpecDoc::Modca, page: 469 } },
     TripletDef { id: 0x8E, name: "UP3i Finishing Operation", status: Status::Current, spec: Spec { doc: SpecDoc::Modca, page: 472 } },
     TripletDef { id: 0x8F, name: "MO:DCA Function Set", status: Status::Current, spec: Spec { doc: SpecDoc::Modca, page: 473 } },
     TripletDef { id: 0x91, name: "Color Management Resource Descriptor", status: Status::Current, spec: Spec { doc: SpecDoc::Modca, page: 474 } },
+    TripletDef { id: 0x93, name: "Concatenate Bar Code Data", status: Status::Current, spec: Spec { doc: SpecDoc::LineData, page: 122 } },
     TripletDef { id: 0x95, name: "Rendering Intent", status: Status::Current, spec: Spec { doc: SpecDoc::Modca, page: 476 } },
     TripletDef { id: 0x96, name: "CMR Tag Fidelity", status: Status::Current, spec: Spec { doc: SpecDoc::Modca, page: 479 } },
     TripletDef { id: 0x97, name: "Device Appearance", status: Status::Current, spec: Spec { doc: SpecDoc::Modca, page: 481 } },

@@ -10,6 +10,8 @@ Synthetic but realistic AFP files, produced by Apache FOP from `sample.fo`. They
 | `sample-barcode.afp` | `sample.afp` with two bar code objects added to page 4 (see below). |
 | `sample-font.afp` | `sample.afp` with a FOCA code page, font character set and coded font added to the resource group (see below). |
 | `sample-formmap.afp` | `sample.afp` in a print file (BPF), with the form map and the overlay it refers to added to the resource group (see below). |
+| `sample-index.afp` | `sample.afp` with a document index before the document, and links, preprocessing, an included page and an IM image in it (see below). |
+| `sample-pagedef.afp` | A page definition alone in a resource group: 3 data maps, one per kind of line data (see below). |
 
 ## What `sample.afp` covers
 
@@ -52,6 +54,27 @@ FOP invokes medium maps and includes an overlay without providing them, so `deri
 
 The whole is wrapped in a print file (BPF, EPF). Every record decodes with no unparsed byte and no anomaly.
 
+## Index and links in `sample-index.afp`
+
+FOP writes none of these, so `derive.py` adds them, built from the MO:DCA Reference:
+
+1. `INDEX001`, a document index (BDI, EDI) with one IEL per page group and page, giving its real offset and extent in bytes and structured fields from BDT, and a TLE.
+2. A resource environment group (BSG, ESG) preprocessing the overlay (PPO).
+3. A link (LLE) from an area of page 1 to page 3.
+4. On page 4, a page saved from another document (MPG, IPG), and `IMI00001`, an IM image made of a cell repeated in a 16×16 square (BII, IOC, IID, ICP, IRD, EII).
+
+Every record decodes with no unparsed byte and no anomaly.
+
+## Page definition in `sample-pagedef.afp`
+
+`derive.py` writes `P1SAMPLE` from the Line Data Reference, with a CCP (a medium map invoked on a change, a data map on `TOTAL`) and three data maps:
+
+1. `LINES`, for traditional line data: an LND in the old short format, one with color, conditional processing, a page segment and a bar code, and fixed text (FDS, FDX).
+2. `RECORDS`, for record format line data: a page header and a detail RCD, the latter in a filled box, with margins and a page count.
+3. `XML`, for XML data: two XMDs selected by their start tag, in UTF-16.
+
+Every record decodes with no unparsed byte and no anomaly.
+
 ## Damages in `sample-damaged.afp`
 
 1. Extension flag set on the first IMM: the extension length runs past the field (`BadExtension`).
@@ -68,7 +91,7 @@ Decoding adds one anomaly: the bogus IMM extension swallows the IMM's name (`Sho
 tests/data/samples/generate.sh
 ```
 
-It runs FOP with a full JDK through the flake's locked nixpkgs, then `derive.py` for the five variants. Output is deterministic.
+It runs FOP with a full JDK through the flake's locked nixpkgs, then `derive.py` for the seven other samples. Output is deterministic.
 
 - `fop.xconf.in`: FOP configuration. IBM core fonts with built-in metrics, plus DejaVu Sans embedded (`@DEJAVU_TTF@` is filled in by the script).
 - `logo.png`, `badge.png`: generated test images.

@@ -855,7 +855,7 @@ mod tests {
 
     #[test]
     fn unknown_field_is_unparsed() {
-        let file = SfBuilder::new([0xD3, 0xA6, 0xC5]).data(b"ABC").build();
+        let file = SfBuilder::new([0xD3, 0xA7, 0x01]).data(b"ABC").build();
         let d = decode_last(&file);
         let data = d.parts.last().unwrap();
         assert_eq!(

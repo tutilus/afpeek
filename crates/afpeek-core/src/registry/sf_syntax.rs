@@ -2,6 +2,7 @@
 // `sf_table.rs`. Sorted by ID (checked by a test).
 
 use super::mmc::MMC_KEYWORDS;
+use super::ptoca::STC_COLORS;
 use super::syntax::{
     BitDef, Content, FieldDef, FieldType::*, GroupDef, GroupLength, M, O, ROTATION, SfSyntax, Tail,
     UNIT_BASE, field, flag, reserved, rest,
@@ -55,6 +56,120 @@ static MPS_GROUPS: GroupDef = GroupDef {
     triplets: false,
     repeat: None,
 };
+
+/// LLE: attributes, source and target (p. 239).
+static LLE_GROUPS: GroupDef = GroupDef {
+    length: GroupLength::Leading(2),
+    fields: &[
+        field(
+            0,
+            2,
+            Ubin,
+            "RGLength",
+            "Total length of this repeating group",
+            M,
+        ),
+        field(
+            2,
+            1,
+            Code(&[
+                (0x01, "Link attribute specification"),
+                (0x02, "Link source specification"),
+                (0x03, "Link target specification"),
+            ]),
+            "RGFunct",
+            "Repeating group function",
+            M,
+        ),
+    ],
+    triplets: true,
+    repeat: None,
+};
+
+/// PPO: an object each (p. 343).
+static PPO_GROUPS: GroupDef = GroupDef {
+    length: GroupLength::Leading(2),
+    fields: &[
+        field(
+            0,
+            2,
+            Ubin,
+            "RGLength",
+            "Total length of this repeating group",
+            M,
+        ),
+        field(
+            2,
+            1,
+            Code(&[
+                (0x92, "Other object data"),
+                (0xDF, "Overlay"),
+                (0xFB, "Image (IOCA)"),
+            ]),
+            "ObjType",
+            "Object type",
+            M,
+        ),
+        reserved(3, 2, M),
+        field(5, 1, Bits(PPO_FLAGS), "ProcFlgs", "Processing flags", M),
+        field(
+            6,
+            3,
+            Sbin,
+            "XocaOset",
+            "X axis origin for object content; X'FFFFFF': not specified",
+            M,
+        ),
+        field(
+            9,
+            3,
+            Sbin,
+            "YocaOset",
+            "Y axis origin for object content; X'FFFFFF': not specified",
+            M,
+        ),
+    ],
+    triplets: true,
+    repeat: None,
+};
+
+/// PPO ProcFlgs (p. 344).
+static PPO_FLAGS: &[BitDef] = &[
+    flag(
+        0,
+        "0 degrees",
+        &[(1, "Preprocess the object at 0 degree orientation")],
+    ),
+    flag(
+        1,
+        "90 degrees",
+        &[(1, "Preprocess the object at 90 degree orientation")],
+    ),
+    flag(
+        2,
+        "180 degrees",
+        &[(1, "Preprocess the object at 180 degree orientation")],
+    ),
+    flag(
+        3,
+        "270 degrees",
+        &[(1, "Preprocess the object at 270 degree orientation")],
+    ),
+    flag(
+        4,
+        "Preprocess all objects",
+        &[
+            (0, "Preprocess only the selected paginated object"),
+            (1, "Preprocess all paginated objects in the file"),
+        ],
+    ),
+];
+
+/// IOC (p. 633).
+static IM_MAPPING: &[(u32, &str)] = &[
+    (0x03E8, "Image point-to-pel"),
+    (0x07D0, "Image point-to-two pel (double-dot)"),
+];
 
 /// MCC: copy subgroups (p. 246).
 static MCC_GROUPS: GroupDef = GroupDef {
@@ -300,6 +415,21 @@ pub(super) static SF_SYNTAX: &[SfSyntax] = &[
     sf(0xD3A288, &[], Tail::Groups(&MCC_GROUPS)),
     // OBD, p. 313.
     sf(0xD3A66B, &[], Tail::Triplets),
+    // IID, p. 631.
+    sf(0xD3A67B, &[
+        field(0, 12, Code(&[]), "ConData1", "Constant data", M),
+        field(12, 1, Code(UNIT_BASE), "XBase", "Unit base for the image X axis", M),
+        field(13, 1, Code(UNIT_BASE), "YBase", "Unit base for the image Y axis", M),
+        field(14, 2, Ubin, "XUnits", "Image points per unit base for the image X axis", M),
+        field(16, 2, Ubin, "YUnits", "Image points per unit base for the image Y axis", M),
+        field(18, 2, Ubin, "XSize", "Size of image in X direction", M),
+        field(20, 2, Ubin, "YSize", "Size of image in Y direction", M),
+        field(22, 6, Code(&[]), "ConData2", "Constant data", M),
+        field(28, 2, Ubin, "XCSizeD", "Default size of image cell in X direction", M),
+        field(30, 2, Ubin, "YCSizeD", "Default size of image cell in Y direction", M),
+        field(32, 2, Code(&[]), "ConData3", "Constant data", M),
+        field(34, 2, Code(STC_COLORS), "Color", "Image color", M),
+    ], Tail::None),
     // MDD, p. 257. Old MDDs end after YmUnits and should be tolerated (architecture
     // note): what follows is optional here, mandatory in the table.
     sf(0xD3A688, &[
@@ -316,6 +446,8 @@ pub(super) static SF_SYNTAX: &[SfSyntax] = &[
             ]),
         ]), "MDDFlgs", "Specify control information for the media", O),
     ], Tail::Triplets),
+    // CDD, p. 183.
+    sf(0xD3A692, &[field(0, 12, Undf, "Retired", "Retired parameters", M)], Tail::Triplets),
     // PTD-1, p. 628.
     sf(0xD3A69B, &[
         field(0, 1, Code(UNIT_BASE), "XptBase", "Text presentation space unit base for the X axis", M),
@@ -338,15 +470,30 @@ pub(super) static SF_SYNTAX: &[SfSyntax] = &[
     ], Tail::Triplets),
     // GDD, p. 208.
     object(0xD3A6BB, &[rest(0, Undf, "GOCAdes", "Up to 32,759 bytes of GOCA-defined descriptor data", O)], Content::GocaDescriptor),
+    // FGD, p. 583.
+    sf(0xD3A6C5, &[field(0, 4, Undf, "ConData", "Constant data", M)], Tail::None),
     // BDD, p. 134; BCOCA appendix B, p. 176.
     object(0xD3A6EB, &[rest(0, Undf, "BCOCAdes", "Up to 32,759 bytes of BCOCA-defined descriptor data", O)], Content::BcocaDescriptor),
     // IDD, p. 209.
     object(0xD3A6FB, &[rest(0, Undf, "IOCAdes", "Up to 32,759 bytes of IOCA-defined descriptor data", O)], Content::IocaDescriptor),
+    // IOC, p. 633.
+    sf(0xD3A77B, &[
+        field(0, 3, Ubin, "XoaOset", "X-axis origin of the object area", M),
+        field(3, 3, Ubin, "YoaOset", "Y-axis origin of the object area", M),
+        field(6, 2, Code(ROTATION), "XoaOrent", "The object area's X-axis rotation from the X axis of the reference coordinate system", M),
+        field(8, 2, Code(ROTATION), "YoaOrent", "The object area's Y-axis rotation from the X axis of the reference coordinate system", M),
+        field(10, 8, Code(&[]), "ConData1", "Constant data", M),
+        field(18, 2, Code(IM_MAPPING), "XMap", "Image mapping in X direction", M),
+        field(20, 2, Code(IM_MAPPING), "YMap", "Image mapping in Y direction", M),
+        field(22, 2, Code(&[]), "ConData2", "Constant data", M),
+    ], Tail::None),
     // MMC, p. 289.
     sf(0xD3A788, &[
         field(0, 1, Ubin, "MMCid", "Medium Modification Control identifier", M),
         field(1, 1, Code(&[(0xFF, "Constant data")]), "Constant", "Constant data", M),
     ], Tail::Keywords(MMC_KEYWORDS)),
+    // CTC, p. 582.
+    sf(0xD3A79B, &[field(0, 10, Undf, "ConData", "Constant data", M)], Tail::None),
     // PEC, p. 319.
     sf(0xD3A7A8, &[reserved(0, 2, M)], Tail::Triplets),
     // PMC, p. 341.
@@ -356,6 +503,8 @@ pub(super) static SF_SYNTAX: &[SfSyntax] = &[
     ], Tail::Triplets),
     // BPS, p. 167.
     sf(0xD3A85F, &named("PsegName", "Name of the page segment", M), Tail::Triplets),
+    // BII, p. 629.
+    sf(0xD3A87B, &named("ImoName", "Name of the IM image data object", O), Tail::None),
     // BOC, p. 155.
     sf(0xD3A892, &named("ObjCName", "Name of the object container", M), Tail::Triplets),
     // BPT, p. 169.
@@ -377,6 +526,8 @@ pub(super) static SF_SYNTAX: &[SfSyntax] = &[
     sf(0xD3A8BB, &named("GdoName", "Name of the graphics data object", O), Tail::Triplets),
     // BDG, p. 135.
     sf(0xD3A8C4, &named("DEGName", "Name of the document environment group", O), Tail::Triplets),
+    // BFG, p. 582.
+    sf(0xD3A8C5, &named("FEGName", "Name of the Form Environment Group", O), Tail::None),
     // BRG, p. 172.
     sf(0xD3A8C6, &named("RGrpName", "Name of the resource group", O), Tail::Triplets),
     // BOG, p. 160.
@@ -402,6 +553,8 @@ pub(super) static SF_SYNTAX: &[SfSyntax] = &[
     sf(0xD3A8FB, &named("IdoName", "Name of the image data object", O), Tail::Triplets),
     // EPS, p. 202.
     sf(0xD3A95F, &named("PsegName", "Name of the page segment", O), Tail::None),
+    // EII, p. 630.
+    sf(0xD3A97B, &named("ImoName", "Name of the IM image data object", O), Tail::None),
     // EOC, p. 198.
     sf(0xD3A992, &named("ObjCName", "Name of the object container", O), Tail::Triplets),
     // EPT, p. 203.
@@ -420,6 +573,8 @@ pub(super) static SF_SYNTAX: &[SfSyntax] = &[
     sf(0xD3A9BB, &named("GdoName", "Name of the graphics data object", O), Tail::Triplets),
     // EDG, p. 188.
     sf(0xD3A9C4, &named("DEGName", "Name of the document environment group", O), Tail::None),
+    // EFG, p. 583.
+    sf(0xD3A9C5, &named("FEGName", "Name of the Form Environment Group", O), Tail::None),
     // ERG, p. 204.
     sf(0xD3A9C6, &named("RGrpName", "Name of the resource group", O), Tail::Triplets),
     // EOG, p. 199.
@@ -444,6 +599,14 @@ pub(super) static SF_SYNTAX: &[SfSyntax] = &[
     sf(0xD3AB88, &[], Tail::Groups(&TRIPLET_GROUPS)),
     // MCF, p. 250.
     sf(0xD3AB8A, &[], Tail::Groups(&TRIPLET_GROUPS)),
+    // MCD, p. 248.
+    sf(0xD3AB92, &[], Tail::Groups(&TRIPLET_GROUPS)),
+    // MPT, p. 310.
+    sf(0xD3AB9B, &[], Tail::Groups(&TRIPLET_GROUPS)),
+    // MPG, p. 305.
+    sf(0xD3ABAF, &[], Tail::Groups(&TRIPLET_GROUPS)),
+    // MGO, p. 286.
+    sf(0xD3ABBB, &[], Tail::Groups(&TRIPLET_GROUPS)),
     // MDR, p. 259.
     sf(0xD3ABC3, &[], Tail::Groups(&TRIPLET_GROUPS)),
     // IMM, p. 212.
@@ -454,6 +617,8 @@ pub(super) static SF_SYNTAX: &[SfSyntax] = &[
     sf(0xD3ABD8, &[], Tail::Groups(&TRIPLET_GROUPS)),
     // MSU, p. 311.
     sf(0xD3ABEA, &[], Tail::Groups(&MSU_GROUPS)),
+    // MBC, p. 245.
+    sf(0xD3ABEB, &[], Tail::Groups(&TRIPLET_GROUPS)),
     // MIO, p. 287: one group holding a Mapping Option triplet.
     sf(0xD3ABFB, &[], Tail::Groups(&TRIPLET_GROUPS)),
     // OBP, p. 315: its single repeating group of fixed fields is laid out in place.
@@ -475,16 +640,35 @@ pub(super) static SF_SYNTAX: &[SfSyntax] = &[
             (0x05, "Retired value"),
         ]), "RefCSys", "Reference coordinate system", M),
     ], Tail::None),
+    // ICP, p. 630.
+    sf(0xD3AC7B, &[
+        field(0, 2, Ubin, "XCOset", "Offset of image cell in X direction", M),
+        field(2, 2, Ubin, "YCOset", "Offset of image cell in Y direction", M),
+        field(4, 2, Ubin, "XCSize", "Size of image cell in X direction; X'FFFF': default X-extent in IID", M),
+        field(6, 2, Ubin, "YCSize", "Size of image cell in Y direction; X'FFFF': default Y-extent in IID", M),
+        field(8, 2, Ubin, "XFilSize", "Size of fill rectangle in X direction; X'FFFF': image cell X-extent", M),
+        field(10, 2, Ubin, "YFilSize", "Size of fill rectangle in Y direction; X'FFFF': image cell Y-extent", M),
+    ], Tail::None),
     // PGP-1, p. 628.
     sf(0xD3ACAF, &[
         field(0, 3, Ubin, "XmOset", "Xm coordinate of page presentation space origin", M),
         field(3, 3, Ubin, "YmOset", "Ym coordinate of page presentation space origin", M),
     ], Tail::None),
+    // PPO, p. 343.
+    sf(0xD3ADC3, &[], Tail::Groups(&PPO_GROUPS)),
     // IPS, p. 237.
     sf(0xD3AF5F, &[
         field(0, 8, Char, "PsegName", "Name of the page segment resource", M),
         field(8, 3, Sbin, "XpsOset", "X axis origin for positioning objects", M),
         field(11, 3, Sbin, "YpsOset", "Y-axis origin for positioning objects", M),
+    ], Tail::Triplets),
+    // IPG, p. 232.
+    sf(0xD3AFAF, &[
+        field(0, 8, Char, "PgName", "Name of the page", M),
+        reserved(8, 8, M),
+        field(16, 1, Bits(&[
+            flag(0, "Format of included page", &[(1, "The referenced page is carried in a document in a print file level resource group")]),
+        ]), "IPgFlgs", "Specify control information for the included page", M),
     ], Tail::Triplets),
     // IOB, p. 214.
     sf(0xD3AFC3, &[
@@ -545,6 +729,15 @@ pub(super) static SF_SYNTAX: &[SfSyntax] = &[
         ]), "PFCFlgs", "Flags", M),
         reserved(2, 2, M),
     ], Tail::Triplets),
+    // IEL, p. 210.
+    sf(0xD3B2A7, &[], Tail::Triplets),
+    // LLE, p. 239.
+    sf(0xD3B490, &[
+        field(0, 1, Code(&[(0x01, "Navigation link"), (0x02, "Annotation link"), (0x03, "Append link")]), "LnkType", "Link type", M),
+        reserved(1, 1, M),
+    ], Tail::Groups(&LLE_GROUPS)),
+    // IRD, p. 635.
+    sf(0xD3EE7B, &[rest(0, Undf, "IMdata", "Up to 32,759 bytes of IM image raster data", O)], Tail::None),
     // OCD, p. 318.
     sf(0xD3EE92, &[rest(0, Undf, "ObjCdat", "Up to 32,759 bytes of object data", O)], Tail::None),
     // PTX, p. 355.
