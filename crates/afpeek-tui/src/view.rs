@@ -1,5 +1,5 @@
-//! The four views and where their panels go: one view at a time, so that the
-//! screen fits a small terminal and opens on the file rather than raw bytes.
+//! What the screen shows and where: a center (summary, records or raw bytes), the
+//! tree beside it, and a bottom panel of tabs, the last two shown on demand.
 
 use crossterm::event::KeyCode;
 use ratatui::{
@@ -9,66 +9,65 @@ use ratatui::{
     widgets::{Block, Paragraph},
 };
 
+/// What takes the keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Panel {
-    Summary,
     Tree,
+    Summary,
     List,
-    Fields,
-    Info,
-    Hex,
     Raw,
+    Fields,
+    Hex,
+    Matches,
+    Anomalies,
+    Changes,
 }
 
 impl Panel {
     pub fn name(self) -> &'static str {
         match self {
-            Panel::Summary => "Summary",
             Panel::Tree => "Tree",
-            Panel::List => "List",
-            Panel::Fields => "Fields",
-            Panel::Info => "Info",
-            Panel::Hex => "Hex",
+            Panel::Summary => "Summary",
+            Panel::List => "Records",
             Panel::Raw => "Raw",
+            Panel::Fields => "Fields",
+            Panel::Hex => "Hex",
+            Panel::Matches => "Matches",
+            Panel::Anomalies => "Anomalies",
+            Panel::Changes => "Changes",
         }
     }
 }
 
+/// The center: the file as a whole, as records, as bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum View {
     #[default]
-    Overview,
-    Navigate,
-    Inspect,
+    Summary,
+    Records,
     /// The whole file in hex, whatever its structure.
     Raw,
 }
 
 impl View {
-    /// From the top level down; `1` to `4` select them.
-    pub const ALL: [View; 4] = [View::Overview, View::Navigate, View::Inspect, View::Raw];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            View::Overview => "overview",
-            View::Navigate => "navigate",
-            View::Inspect => "inspect",
-            View::Raw => "raw",
-        }
-    }
-
-    pub fn from_name(name: &str) -> Option<View> {
-        Self::ALL
-            .into_iter()
-            .find(|v| v.name().eq_ignore_ascii_case(name))
-    }
+    /// `1` to `3` select them.
+    pub const ALL: [View; 3] = [View::Summary, View::Records, View::Raw];
 
     pub fn title(self) -> &'static str {
         match self {
-            View::Overview => "Overview",
-            View::Navigate => "Navigate",
-            View::Inspect => "Inspect",
+            View::Summary => "Summary",
+            View::Records => "Records",
             View::Raw => "Raw",
+        }
+    }
+
+    /// From a setting; the views of version 1.0 go to the nearest one.
+    pub fn from_name(name: &str) -> Option<View> {
+        match name.to_ascii_lowercase().as_str() {
+            "summary" | "overview" => Some(View::Summary),
+            "records" | "navigate" | "inspect" => Some(View::Records),
+            "raw" => Some(View::Raw),
+            _ => None,
         }
     }
 
@@ -81,91 +80,180 @@ impl View {
         Self::ALL.get(i as usize).copied()
     }
 
-    /// The view Esc goes back to.
-    pub fn up(self) -> Option<View> {
-        Self::ALL.get(self.number().checked_sub(2)?).copied()
-    }
-
-    /// Panel focused when the view is entered.
-    pub fn home(self) -> Panel {
+    pub fn panel(self) -> Panel {
         match self {
-            View::Overview => Panel::Tree,
-            View::Navigate => Panel::List,
-            View::Inspect => Panel::Fields,
+            View::Summary => Panel::Summary,
+            View::Records => Panel::List,
             View::Raw => Panel::Raw,
         }
     }
+}
 
-    /// Panels column by column, each from the top: the order of Tab.
-    pub fn panels(self) -> &'static [Panel] {
+/// Tabs of the bottom panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tab {
+    /// The selected record: fields and hex.
+    #[default]
+    Details,
+    Matches,
+    Anomalies,
+    Changes,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 4] = [Tab::Details, Tab::Matches, Tab::Anomalies, Tab::Changes];
+
+    pub fn name(self) -> &'static str {
         match self {
-            View::Overview => &[Panel::Summary, Panel::Tree],
-            View::Navigate => &[Panel::Tree, Panel::List],
-            View::Inspect => &[Panel::List, Panel::Fields, Panel::Info, Panel::Hex],
-            View::Raw => &[Panel::Raw],
+            Tab::Details => "Details",
+            Tab::Matches => "Matches",
+            Tab::Anomalies => "Anomalies",
+            Tab::Changes => "Changes",
         }
     }
 
-    pub fn has(self, panel: Panel) -> bool {
+    /// The next tab, or the previous one, wrapping.
+    pub fn next(self, forward: bool) -> Tab {
+        let i = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
+        let step = if forward { 1 } else { Self::ALL.len() - 1 };
+        Self::ALL[(i + step) % Self::ALL.len()]
+    }
+
+    /// Its panels, from the left; the first takes the focus.
+    pub fn panels(self) -> &'static [Panel] {
+        match self {
+            Tab::Details => &[Panel::Fields, Panel::Hex],
+            Tab::Matches => &[Panel::Matches],
+            Tab::Anomalies => &[Panel::Anomalies],
+            Tab::Changes => &[Panel::Changes],
+        }
+    }
+
+    /// The tab holding `panel`.
+    fn of(panel: Panel) -> Option<Tab> {
+        Self::ALL.into_iter().find(|t| t.panels().contains(&panel))
+    }
+}
+
+/// Width below which the tree only shows while it has the focus.
+const NARROW: u16 = 70;
+/// Height below which the bottom panel does too, taking all of it.
+const LOW: u16 = 14;
+
+/// Width of the hex for rows of 16 bytes, borders included, and the least left to
+/// the fields for that.
+const HEX_16: u16 = 79;
+const MIN_FIELDS: u16 = 34;
+
+/// What is shown, kept as it was chosen even when the screen is too small for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Screen {
+    pub view: View,
+    pub tree: bool,
+    pub bottom: bool,
+    pub tab: Tab,
+}
+
+/// Areas of the panels shown, and of the line of tabs above the bottom panel.
+pub struct Areas {
+    pub panels: Vec<(Panel, Rect)>,
+    pub tabs: Option<Rect>,
+}
+
+impl Screen {
+    /// The summary is about no record: it has no details.
+    fn shows_bottom(&self) -> bool {
+        self.bottom && !(self.view == View::Summary && self.tab == Tab::Details)
+    }
+
+    /// Panels shown, in the order of Tab.
+    pub fn panels(&self) -> Vec<Panel> {
+        let tree = self.tree.then_some(Panel::Tree);
+        let bottom = self.shows_bottom().then(|| self.tab.panels());
+        let center = std::iter::once(self.view.panel());
+        let bottom = bottom.into_iter().flatten().copied();
+        tree.into_iter().chain(center).chain(bottom).collect()
+    }
+
+    pub fn has(&self, panel: Panel) -> bool {
         self.panels().contains(&panel)
     }
 
-    /// The nearest view showing `panel`, going down first.
-    pub fn showing(self, panel: Panel) -> View {
-        let i = self.number() - 1;
-        let down = Self::ALL[i..].iter();
-        let up = Self::ALL[..i].iter().rev();
-        down.chain(up)
-            .copied()
-            .find(|v| v.has(panel))
-            .unwrap_or(self)
+    /// Shows `panel`, hiding as little as possible.
+    pub fn reveal(&mut self, panel: Panel) {
+        match panel {
+            Panel::Tree => self.tree = true,
+            Panel::Summary => self.view = View::Summary,
+            Panel::List => self.view = View::Records,
+            Panel::Raw => self.view = View::Raw,
+            _ => {
+                self.bottom = true;
+                self.tab = Tab::of(panel).unwrap_or(self.tab);
+                if self.view == View::Summary && self.tab == Tab::Details {
+                    self.view = View::Records;
+                }
+            }
+        }
     }
 
-    /// Next panel of the view, column by column, or the previous one.
-    pub fn cycle(self, from: Panel, forward: bool) -> Panel {
+    /// The next panel shown, or the previous one.
+    pub fn cycle(&self, from: Panel, forward: bool) -> Panel {
         let panels = self.panels();
         let Some(i) = panels.iter().position(|&p| p == from) else {
-            return self.home();
+            return self.view.panel();
         };
         let step = if forward { 1 } else { panels.len() - 1 };
         panels[(i + step) % panels.len()]
     }
 
-    /// Areas of [`Self::panels`], in the same order.
-    pub fn layout(self, area: Rect) -> Vec<(Panel, Rect)> {
-        match self {
-            View::Overview => {
-                let [summary, tree] =
-                    Layout::horizontal([Constraint::Percentage(40), Constraint::Min(1)])
-                        .areas(area);
-                vec![(Panel::Summary, summary), (Panel::Tree, tree)]
+    pub fn layout(&self, area: Rect, focus: Panel) -> Areas {
+        let below = Tab::of(focus).is_some();
+        let low = area.height < LOW;
+        let bottom = self.shows_bottom() && (!low || below);
+        let (above, bottom) = match (bottom, low) {
+            (false, _) => (Some(area), None),
+            (true, true) => (None, Some(area)),
+            (true, false) => {
+                let [above, bottom] =
+                    Layout::vertical([Constraint::Min(1), Constraint::Percentage(48)]).areas(area);
+                (Some(above), Some(bottom))
             }
-            View::Navigate => {
-                let [tree, records] =
-                    Layout::horizontal([Constraint::Percentage(30), Constraint::Min(1)])
-                        .areas(area);
-                vec![(Panel::Tree, tree), (Panel::List, records)]
+        };
+        let mut panels = Vec::new();
+        if let Some(above) = above {
+            let tree = self.tree && (area.width >= NARROW || focus == Panel::Tree);
+            let width = if tree {
+                (above.width * 3 / 10).clamp(24, 44)
+            } else {
+                0
+            };
+            let [left, center] =
+                Layout::horizontal([Constraint::Length(width), Constraint::Min(1)]).areas(above);
+            if tree {
+                panels.push((Panel::Tree, left));
             }
-            View::Raw => vec![(Panel::Raw, area)],
-            View::Inspect => {
-                // The hex view takes the width: its rows hold a multiple of 8 bytes.
-                let [left, hex] =
-                    Layout::horizontal([Constraint::Percentage(30), Constraint::Min(1)])
-                        .areas(area);
-                let [records, fields, info] = Layout::vertical([
-                    Constraint::Percentage(30),
-                    Constraint::Min(3),
-                    Constraint::Length(9),
-                ])
-                .areas(left);
-                vec![
-                    (Panel::List, records),
-                    (Panel::Fields, fields),
-                    (Panel::Info, info),
-                    (Panel::Hex, hex),
-                ]
-            }
+            panels.push((self.view.panel(), center));
         }
+        let tabs = bottom.map(|bottom| {
+            let [tabs, body] =
+                Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(bottom);
+            match self.tab.panels() {
+                &[left, right] => {
+                    // The hex takes the width: for 16 bytes a row as soon as it can.
+                    let third = body.width * 36 / 100;
+                    let width = match body.width.saturating_sub(HEX_16) {
+                        rest if rest >= MIN_FIELDS => third.min(rest),
+                        _ => third,
+                    };
+                    let halves = [Constraint::Length(width), Constraint::Min(1)];
+                    let [a, b] = Layout::horizontal(halves).areas(body);
+                    panels.extend([(left, a), (right, b)]);
+                }
+                one => panels.extend(one.iter().map(|&p| (p, body))),
+            }
+            tabs
+        });
+        Areas { panels, tabs }
     }
 }
 
@@ -235,20 +323,6 @@ fn with_arrows<'a>(block: Block<'a>, up: bool, down: bool, text: &str) -> Block<
 mod tests {
     use super::*;
 
-    #[test]
-    fn layout_follows_the_panel_order() {
-        let area = Rect::new(0, 0, 120, 40);
-        for view in View::ALL {
-            let layout = view.layout(area);
-            let panels: Vec<Panel> = layout.iter().map(|&(p, _)| p).collect();
-            assert_eq!(panels, view.panels(), "{view:?}");
-            // Column by column: corners sorted by column, then row.
-            let corners: Vec<(u16, u16)> = layout.iter().map(|(_, r)| (r.x, r.y)).collect();
-            assert!(corners.is_sorted(), "{view:?} {corners:?}");
-            assert!(view.has(view.home()));
-        }
-    }
-
     fn bottom(block: Block) -> String {
         let area = Rect::new(0, 0, 30, 3);
         let mut buffer = ratatui::buffer::Buffer::empty(area);
@@ -267,33 +341,84 @@ mod tests {
         assert_eq!(bottom(scroll_arrows(b(), false, false)), bottom(b()));
     }
 
+    const ALL: Screen = Screen {
+        view: View::Records,
+        tree: true,
+        bottom: true,
+        tab: Tab::Details,
+    };
+
     #[test]
-    fn views_go_up_and_down() {
-        assert_eq!(View::Inspect.up(), Some(View::Navigate));
-        assert_eq!(View::Navigate.up(), Some(View::Overview));
-        assert_eq!(View::Overview.up(), None);
-        assert_eq!(View::Overview.showing(Panel::List), View::Navigate);
-        assert_eq!(View::Navigate.showing(Panel::Fields), View::Inspect);
-        assert_eq!(View::Inspect.showing(Panel::Tree), View::Navigate);
-        assert_eq!(View::Inspect.showing(Panel::Hex), View::Inspect);
-        assert_eq!(View::from_digit('2'), Some(View::Navigate));
-        assert_eq!(View::from_digit('0'), None);
-        assert_eq!(View::from_digit('4'), Some(View::Raw));
-        assert_eq!(View::from_digit('5'), None);
-        assert_eq!(View::Raw.up(), Some(View::Inspect));
-        assert_eq!(View::from_name("Inspect"), Some(View::Inspect));
+    fn names_of_views() {
+        for view in View::ALL {
+            assert_eq!(View::from_name(view.title()), Some(view));
+            let digit = char::from_digit(view.number() as u32, 10).unwrap();
+            assert_eq!(View::from_digit(digit), Some(view));
+        }
+        // Settings of version 1.0.
+        assert_eq!(View::from_name("Inspect"), Some(View::Records));
+        assert_eq!(View::from_name("overview"), Some(View::Summary));
+        assert_eq!(View::from_name("other"), None);
+        assert_eq!((View::from_digit('0'), View::from_digit('4')), (None, None));
     }
 
     #[test]
-    fn tab_goes_round_the_view() {
-        let v = View::Inspect;
-        assert_eq!(v.cycle(Panel::List, true), Panel::Fields);
-        assert_eq!(v.cycle(Panel::Fields, true), Panel::Info);
-        assert_eq!(v.cycle(Panel::Info, true), Panel::Hex);
-        assert_eq!(v.cycle(Panel::Hex, true), Panel::List);
-        assert_eq!(v.cycle(Panel::List, false), Panel::Hex);
-        assert_eq!(View::Overview.cycle(Panel::Tree, true), Panel::Summary);
-        // A panel the view does not show: back to its home.
-        assert_eq!(View::Overview.cycle(Panel::Hex, true), Panel::Tree);
+    fn tab_goes_round_what_is_shown() {
+        let order = [Panel::Tree, Panel::List, Panel::Fields, Panel::Hex];
+        assert_eq!(ALL.panels(), order);
+        for (i, &p) in order.iter().enumerate() {
+            let next = order[(i + 1) % order.len()];
+            assert_eq!(ALL.cycle(p, true), next);
+            assert_eq!(ALL.cycle(next, false), p);
+        }
+        // One not shown: to the center.
+        assert_eq!(ALL.cycle(Panel::Matches, true), Panel::List);
+        let summary = Screen {
+            view: View::Summary,
+            ..ALL
+        };
+        assert_eq!(summary.panels(), [Panel::Tree, Panel::Summary]);
+    }
+
+    #[test]
+    fn panels_are_revealed() {
+        let mut s = Screen {
+            view: View::Summary,
+            tree: false,
+            bottom: false,
+            tab: Tab::Details,
+        };
+        s.reveal(Panel::Anomalies);
+        assert_eq!(s.panels(), [Panel::Summary, Panel::Anomalies]);
+        s.reveal(Panel::Hex);
+        assert_eq!(s.panels(), [Panel::List, Panel::Fields, Panel::Hex]);
+        s.reveal(Panel::Raw);
+        s.reveal(Panel::Tree);
+        assert_eq!(
+            s.panels(),
+            [Panel::Tree, Panel::Raw, Panel::Fields, Panel::Hex]
+        );
+    }
+
+    #[test]
+    fn small_screens_keep_the_center_then_the_focus() {
+        let shown = |width, height, focus| -> Vec<Panel> {
+            let areas = ALL.layout(Rect::new(0, 0, width, height), focus);
+            assert!(
+                areas
+                    .panels
+                    .iter()
+                    .all(|(_, r)| r.width > 0 && r.height > 0)
+            );
+            areas.panels.iter().map(|&(p, _)| p).collect()
+        };
+        assert_eq!(shown(80, 21, Panel::List), ALL.panels());
+        assert_eq!(
+            shown(60, 21, Panel::List),
+            [Panel::List, Panel::Fields, Panel::Hex]
+        );
+        assert_eq!(shown(60, 21, Panel::Tree), ALL.panels());
+        assert_eq!(shown(80, 10, Panel::List), [Panel::Tree, Panel::List]);
+        assert_eq!(shown(80, 10, Panel::Hex), [Panel::Fields, Panel::Hex]);
     }
 }

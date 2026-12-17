@@ -1,7 +1,7 @@
-//! `afpeek <file.afp>`: the file in three views (overview, navigation in the
-//! tree and records, inspection of a record in hex and decoded), while it is
+//! `afpeek <file.afp>`: the file in a central view (summary, records or raw bytes)
+//! with its tree and a panel of details, matches, anomalies and changes, while it is
 //! indexed in the background; searches run in the UI loop, a slice at a time.
-//! Keys are listed by `?` ([`help_lines`]).
+//! Keys are listed by `?` ([`help_lines`]), commands by Space ([`palette`]).
 
 mod adder;
 mod complete;
@@ -12,6 +12,7 @@ mod export;
 mod field_edit;
 mod hex_edit;
 mod list;
+mod palette;
 mod raw_view;
 mod rows;
 mod tree_view;
@@ -46,7 +47,7 @@ use editor::{Action, Editor};
 use export::{Choice, Export, Menu};
 use field_edit::FieldEditor;
 use hex_edit::Draft;
-use list::ListTab;
+use palette::{Palette, Run};
 use ratatui::{
     DefaultTerminal, Frame,
     layout::{Constraint, Flex, Layout, Rect},
@@ -57,10 +58,7 @@ use ratatui::{
 use raw_view::RawView;
 use rows::{Row, Rows, layout_anomalies};
 use tree_view::TreeView;
-use view::{Panel, TextScroll, View, scroll_arrows};
-
-/// Shown in the status bar when no record is selected.
-const HINT: &str = "?: keys  1-4: views  /: search  p: page  q: quit";
+use view::{Panel, Screen, Tab, TextScroll, View, scroll_arrows};
 
 /// Bytes indexed between two updates sent to the UI.
 const CHUNK_BYTES: usize = 16 << 20;
@@ -104,15 +102,18 @@ fn main() -> Result<()> {
         app.warn(&warnings)
     });
     // A file just written, opened in place of the one it comes from.
-    while let Ok(Some(Reopen { path, view, cursor })) = result {
-        let config = Config {
-            view,
-            ..config.clone()
-        };
+    while let Ok(Some(Reopen {
+        path,
+        screen,
+        cursor,
+    })) = result
+    {
         result = AfpFile::open(&path)
             .with_context(|| format!("opening {path}"))
             .and_then(|file| {
-                explore(&mut terminal, file, path, config, |app| {
+                explore(&mut terminal, file, path, config.clone(), |app| {
+                    app.screen = screen;
+                    app.focus = screen.view.panel();
                     app.raw.go_to(cursor);
                     app.message = Some(format!("Opened {}", app.path));
                 })
@@ -166,7 +167,7 @@ fn index_in_background(
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Reopen {
     path: String,
-    view: View,
+    screen: Screen,
     /// Of the raw view.
     cursor: u64,
 }
@@ -240,23 +241,28 @@ struct App<'a> {
     /// How long indexing took, once complete.
     indexed_in: Option<Duration>,
     summary_scroll: TextScroll,
-    view: View,
-    /// Always a panel of `view`.
+    screen: Screen,
+    /// Always one of the panels shown.
     focus: Panel,
     /// The focused panel takes the whole screen (`z`).
     zoom: bool,
     /// Keys popup (`?`), closed by any key but those scrolling it.
     help: bool,
     help_scroll: TextScroll,
-    /// Selected row of the Records tab: the selected record.
+    /// What the references say about the selected field (Enter in the details).
+    info: bool,
+    palette: Option<Palette>,
+    /// Selected row of the records: the selected record.
     selected: usize,
-    /// First row shown in the Records tab.
+    /// First row shown of the records.
     top: usize,
-    list_tab: ListTab,
-    /// First row shown in the Matches and Anomalies tabs; their selection is
-    /// the current match and the anomaly at or above the selected row.
+    /// First row shown of the matches and anomalies; their selection is the
+    /// current match and the anomaly at or above the selected row.
     matches_top: usize,
     anomalies_top: usize,
+    /// Selected change, and first one shown.
+    change: usize,
+    changes_top: usize,
     tree_view: TreeView,
     /// The selected record, decoded when it changes.
     detail: Option<Detail>,
@@ -287,7 +293,12 @@ struct App<'a> {
 
 impl<'a> App<'a> {
     fn new(path: String, data: &'a [u8], envelope: Envelope, config: Config) -> Self {
-        let view = config.view;
+        let screen = Screen {
+            view: config.view,
+            tree: config.tree,
+            bottom: config.panel,
+            tab: Tab::Details,
+        };
         Self {
             path,
             data,
@@ -305,16 +316,19 @@ impl<'a> App<'a> {
             started: Instant::now(),
             indexed_in: None,
             summary_scroll: TextScroll::default(),
-            view,
-            focus: view.home(),
+            focus: screen.view.panel(),
+            screen,
             zoom: false,
             help: false,
             help_scroll: TextScroll::default(),
+            info: false,
+            palette: None,
             selected: 0,
             top: 0,
-            list_tab: ListTab::default(),
             matches_top: 0,
             anomalies_top: 0,
+            change: 0,
+            changes_top: 0,
             tree_view: TreeView::default(),
             detail: None,
             prompt: None,
@@ -428,7 +442,36 @@ impl<'a> App<'a> {
             self.draft_key(code);
             return true;
         }
-        if self.view == View::Raw && self.raw.typing {
+        if let Some(palette) = &mut self.palette {
+            let action = palette.key(code);
+            if action != palette::Action::None {
+                self.palette = None;
+            }
+            return match action {
+                palette::Action::Run(Run::Key(code)) => self.command(code),
+                palette::Action::Run(Run::Tab(tab)) => {
+                    self.show(tab.panels()[0]);
+                    true
+                }
+                _ => true,
+            };
+        }
+        if self.info {
+            let scrolls = matches!(
+                code,
+                KeyCode::Down
+                    | KeyCode::Up
+                    | KeyCode::PageDown
+                    | KeyCode::PageUp
+                    | KeyCode::Char('j' | 'k' | 'g' | 'G')
+            );
+            match &mut self.detail {
+                Some(detail) if scrolls => detail.info_scroll.key(code),
+                _ => self.info = false,
+            }
+            return true;
+        }
+        if self.screen.view == View::Raw && self.raw.typing {
             if let Err(e) = self.raw.type_key(code, self.data, self.text_column) {
                 self.message = Some(e);
             }
@@ -460,12 +503,12 @@ impl<'a> App<'a> {
             }
             KeyCode::Char('q') => return false,
             KeyCode::Char('x') => self.open_menu(),
-            KeyCode::Char('e' | 'E') if self.view == View::Raw => self.type_raw(),
+            KeyCode::Char('e' | 'E') if self.focus == Panel::Raw => self.type_raw(),
             KeyCode::Char('e' | 'E' | 'd' | 'U' | '+' | '-') if self.raw.edits.changes() > 0 => {
-                self.message = Some("Bytes were changed in Raw (4): w to save, u to undo".into());
+                self.message = Some("Bytes were changed in Raw (3): w to save, u to undo".into());
             }
-            KeyCode::Char('d' | 'U' | '+' | '-') if self.view == View::Raw => {
-                self.message = Some("This changes records: go back with Esc first".into());
+            KeyCode::Char('d' | 'U' | '+') if self.focus == Panel::Raw => {
+                self.message = Some("This changes records: go back to them with Esc first".into());
             }
             KeyCode::Char('e') => self.edit(),
             KeyCode::Char('E') => self.open_draft(),
@@ -487,8 +530,13 @@ impl<'a> App<'a> {
             KeyCode::Char(c) if View::from_digit(c).is_some() => {
                 self.set_view(View::from_digit(c).unwrap_or_default())
             }
-            KeyCode::Tab => self.focus = self.view.cycle(self.focus, true),
-            KeyCode::BackTab => self.focus = self.view.cycle(self.focus, false),
+            KeyCode::Tab => self.focus = self.screen.cycle(self.focus, true),
+            KeyCode::BackTab => self.focus = self.screen.cycle(self.focus, false),
+            KeyCode::Char(' ') => self.palette = Some(Palette::default()),
+            KeyCode::Char('T') => self.toggle_tree(),
+            KeyCode::Char('i') => self.toggle_bottom(),
+            KeyCode::Char('[') => self.next_tab(false),
+            KeyCode::Char(']') => self.next_tab(true),
             KeyCode::Char('p') => self.prompt = Some((PromptKind::Page, String::new())),
             KeyCode::Char('/') => self.prompt = Some((PromptKind::Search, String::new())),
             KeyCode::Char('*') => self.search_type(),
@@ -506,50 +554,94 @@ impl<'a> App<'a> {
 
     fn key(&mut self, code: KeyCode) {
         match self.focus {
+            Panel::Summary if code == KeyCode::Enter => self.show(Panel::List),
+            Panel::Summary => self.summary_scroll.key(code),
+            Panel::Raw if code == KeyCode::Enter => self.show(Panel::Fields),
             Panel::Raw => self.raw_key(code),
             Panel::List => self.list_key(code),
             Panel::Tree => self.tree_key(code),
-            Panel::Fields | Panel::Hex | Panel::Info => {
+            Panel::Fields | Panel::Hex => {
                 self.sync_detail();
-                if let Some(detail) = &mut self.detail {
-                    match self.focus {
-                        Panel::Hex => detail.hex_key(code),
-                        Panel::Info => detail.info_scroll.key(code),
-                        _ => detail.parts_key(code),
-                    }
+                let Some(detail) = &mut self.detail else {
+                    return;
+                };
+                match (code, self.focus) {
+                    (KeyCode::Enter, _) => self.info = true,
+                    (_, Panel::Hex) => detail.hex_key(code),
+                    _ => detail.parts_key(code),
                 }
             }
-            Panel::Summary => self.summary_scroll.key(code),
+            Panel::Matches => self.matches_key(code),
+            Panel::Anomalies => self.anomalies_key(code),
+            Panel::Changes => self.changes_key(code),
         }
     }
 
-    /// Keeps the focus if the view shows it, else focuses the view's home panel.
+    /// Changes the center, and goes there.
     fn set_view(&mut self, view: View) {
-        if view == View::Raw && self.view != View::Raw {
+        self.show(view.panel());
+    }
+
+    /// Shows `panel` and goes there.
+    fn show(&mut self, panel: Panel) {
+        if panel == Panel::Raw && self.screen.view != View::Raw {
             self.raw_from_selection();
         }
-        self.view = view;
+        self.screen.reveal(panel);
         self.zoom = false;
-        if !view.has(self.focus) {
-            self.focus = view.home();
-        }
-    }
-
-    /// Focuses `panel`, in the nearest view showing it (Enter).
-    fn show(&mut self, panel: Panel) {
-        let view = self.view.showing(panel);
-        if view != self.view {
-            self.set_view(view);
-        }
         self.focus = panel;
     }
 
-    /// Leaves the zoom, else goes up a view (Esc).
+    /// `T`: shows the tree and goes there, or hides it.
+    fn toggle_tree(&mut self) {
+        if self.screen.tree {
+            self.screen.tree = false;
+            self.refocus();
+        } else {
+            self.show(Panel::Tree);
+        }
+    }
+
+    /// `i`: shows the bottom panel, or hides it.
+    fn toggle_bottom(&mut self) {
+        self.screen.bottom = !self.screen.bottom;
+        self.refocus();
+    }
+
+    /// Goes to the center if what had the focus is hidden.
+    fn refocus(&mut self) {
+        self.zoom = false;
+        if !self.screen.has(self.focus) {
+            self.focus = self.screen.view.panel();
+        }
+    }
+
+    /// `[` `]`: another tab of the bottom panel, which keeps the focus if it has it.
+    fn next_tab(&mut self, forward: bool) {
+        let inside = self.screen.tab.panels().contains(&self.focus);
+        // The first time, the tab it was left on.
+        if self.screen.bottom {
+            self.screen.tab = self.screen.tab.next(forward);
+        }
+        self.screen.bottom = true;
+        if inside && self.screen.has(self.screen.tab.panels()[0]) {
+            self.focus = self.screen.tab.panels()[0];
+        }
+        self.refocus();
+    }
+
+    /// Esc: leaves the zoom, then the side panels, then the raw bytes, then hides the
+    /// bottom panel.
     fn back(&mut self) {
+        let center = self.screen.view.panel();
         if self.zoom {
             self.zoom = false;
-        } else if let Some(up) = self.view.up() {
-            self.set_view(up);
+        } else if self.focus != center {
+            self.focus = center;
+        } else if self.screen.view == View::Raw {
+            self.set_view(View::Records);
+        } else {
+            self.screen.bottom = false;
         }
     }
 
@@ -575,61 +667,82 @@ impl<'a> App<'a> {
         }
     }
 
-    /// `[` `]` switch tabs, Enter shows the record of the selected row.
+    /// Enter goes to the details.
     fn list_key(&mut self, code: KeyCode) {
-        match code {
-            KeyCode::Char('[') => self.list_tab = self.list_tab.next(false),
-            KeyCode::Char(']') => self.list_tab = self.list_tab.next(true),
-            KeyCode::Enter => {
-                // The tab's row, even if the record selection moved since.
-                match self.list_tab {
-                    ListTab::Records => {}
-                    ListTab::Matches => {
-                        if let Some(i) = self.search.as_ref().and_then(|s| s.current) {
-                            self.go_to_hit(i);
-                        }
-                    }
-                    ListTab::Anomalies => {
-                        if let Some(k) = self.rows.anomaly_up_to(self.selected) {
-                            self.select_anomaly(k);
-                        }
-                    }
-                }
-                self.show(Panel::Fields);
-            }
-            _ => match self.list_tab {
-                ListTab::Records => {
-                    let len = self.rows.len(&self.index);
-                    if let Some(row) = list::step(code, Some(self.selected), len) {
-                        self.selected = row;
-                        self.sync_tree();
-                    }
-                }
-                ListTab::Matches => {
-                    let Some(search) = &self.search else { return };
-                    if let Some(i) = list::step(code, search.current, search.hits.len()) {
-                        self.go_to_hit(i);
-                    }
-                }
-                ListTab::Anomalies => {
-                    let current = self.rows.anomaly_up_to(self.selected);
-                    if let Some(k) = list::step(code, current, self.index.anomalies.len()) {
-                        self.select_anomaly(k);
-                    }
-                }
-            },
+        if code == KeyCode::Enter {
+            self.show(Panel::Fields);
+            return;
+        }
+        let len = self.rows.len(&self.index);
+        if let Some(row) = list::step(code, Some(self.selected), len) {
+            self.selected = row;
+            self.sync_tree();
         }
     }
 
-    /// `m`: the List's Matches tab, or back to its Records once there.
-    fn toggle_matches(&mut self) {
-        let on_matches = self.focus == Panel::List && self.list_tab == ListTab::Matches;
-        self.show(Panel::List);
-        self.list_tab = if on_matches {
-            ListTab::Records
-        } else {
-            ListTab::Matches
+    /// Moves show the match in the center; Enter goes there.
+    fn matches_key(&mut self, code: KeyCode) {
+        let Some(search) = &self.search else { return };
+        let current = search.current;
+        let to = match code {
+            KeyCode::Enter => current,
+            _ => list::step(code, current, search.hits.len()),
         };
+        if let Some(i) = to {
+            self.go_to_hit(i);
+        }
+        self.enter_center(code);
+    }
+
+    fn anomalies_key(&mut self, code: KeyCode) {
+        let current = self.rows.anomaly_up_to(self.selected);
+        let to = match code {
+            KeyCode::Enter => current,
+            _ => list::step(code, current, self.index.anomalies.len()),
+        };
+        if let Some(k) = to {
+            self.select_anomaly(k);
+            self.raw_to_row();
+        }
+        self.enter_center(code);
+    }
+
+    fn changes_key(&mut self, code: KeyCode) {
+        let changes = self.edits.changes();
+        let current = self.change.min(changes.len().saturating_sub(1));
+        let to = match code {
+            KeyCode::Enter => Some(current),
+            _ => list::step(code, Some(current), changes.len()),
+        };
+        if let Some((i, change)) = to.and_then(|i| Some((i, changes.get(i)?))) {
+            self.change = i;
+            let rec = match change {
+                Change::Deleted(range) => range.start,
+                Change::Edited(rec) | Change::Added(rec) => *rec,
+            };
+            self.selected = self.rows.row_of_record(rec as usize);
+            self.sync_tree();
+            self.raw_to_row();
+        }
+        self.enter_center(code);
+    }
+
+    /// On Enter, goes to the center, on the records if it shows none.
+    fn enter_center(&mut self, code: KeyCode) {
+        if code == KeyCode::Enter {
+            match self.screen.view {
+                View::Raw => self.focus = Panel::Raw,
+                _ => self.show(Panel::List),
+            }
+        }
+    }
+
+    /// `m`: the matches, or back to the center once there.
+    fn toggle_matches(&mut self) {
+        match self.focus {
+            Panel::Matches => self.focus = self.screen.view.panel(),
+            _ => self.show(Panel::Matches),
+        }
     }
 
     fn select_anomaly(&mut self, k: usize) {
@@ -811,7 +924,7 @@ impl<'a> App<'a> {
         {
             detail.go_to(hit.range.start);
         }
-        if self.view == View::Raw {
+        if self.screen.view == View::Raw {
             self.raw.go_to_origin(hit.range.start);
         }
     }
@@ -831,7 +944,6 @@ impl<'a> App<'a> {
                     view.select(tree, last);
                 }
             }
-            KeyCode::Char(' ') => view.toggle(tree, selected),
             KeyCode::Right | KeyCode::Char('l') if view.is_folded(tree, selected) => {
                 view.toggle(tree, selected)
             }
@@ -900,11 +1012,10 @@ impl<'a> App<'a> {
         }
     }
 
-    /// The selected record, `None` on an anomaly, which is between records.
     fn selected_record(&self) -> Option<u32> {
-        let on_list = self.focus == Panel::List && self.list_tab != ListTab::Matches;
+        let on_rows = matches!(self.focus, Panel::List | Panel::Anomalies);
         match self.rows.get(self.selected) {
-            Row::Anomaly(_) if on_list => None,
+            Row::Anomaly(_) if on_rows => None,
             _ => self.current_record(),
         }
     }
@@ -948,7 +1059,7 @@ impl<'a> App<'a> {
             Some(Row::Record(i)) => self.edits.shown(&self.index, i as u32).offset,
             None => return,
         };
-        if self.view == View::Raw {
+        if self.screen.view == View::Raw {
             self.raw.go_to_origin(offset);
         }
     }
@@ -1024,7 +1135,7 @@ impl<'a> App<'a> {
         }
         self.reopen = Some(Reopen {
             path,
-            view: self.view,
+            screen: self.screen,
             cursor: self.raw.cursor(),
         });
     }
@@ -1037,7 +1148,7 @@ impl<'a> App<'a> {
             return;
         };
         self.sync_detail();
-        let in_detail = matches!(self.focus, Panel::Fields | Panel::Info | Panel::Hex);
+        let in_detail = matches!(self.focus, Panel::Fields | Panel::Hex);
         let is_text =
             |p: &Part| p.role == Role::Text || p.label == "TRNDATA" || !p.children.is_empty();
         let part = self.detail.as_ref().and_then(Detail::selected_part);
@@ -1208,7 +1319,7 @@ impl<'a> App<'a> {
             (true, 0) => "Changed (u: undo, w: save)".to_owned(),
             (true, n) => {
                 let anomalies = anomalies_text(n);
-                format!("Changed, with {anomalies}: see Info (u: undo, w: save)")
+                format!("Changed, with {anomalies}: Enter for details (u: undo, w: save)")
             }
         }
     }
@@ -1364,7 +1475,7 @@ impl<'a> App<'a> {
             self.message = Some("No record selected".into());
             return;
         };
-        if matches!(self.focus, Panel::Fields | Panel::Info | Panel::Hex) {
+        if matches!(self.focus, Panel::Fields | Panel::Hex) {
             self.sync_detail();
             let part = self.detail.as_ref().map_or(0, |d| d.selected);
             let edits = &self.edits;
@@ -1442,7 +1553,7 @@ impl<'a> App<'a> {
 
     /// `-`: removes the triplet or the group selected in the fields.
     fn remove_part(&mut self) {
-        let in_detail = matches!(self.focus, Panel::Fields | Panel::Info | Panel::Hex);
+        let in_detail = matches!(self.focus, Panel::Fields | Panel::Hex);
         let rec = self.selected_record().filter(|_| in_detail);
         let Some(rec) = rec else {
             self.message = Some("- removes a triplet in the fields, d a record".into());
@@ -1529,20 +1640,7 @@ impl<'a> App<'a> {
         let mut lines: Vec<Line> = changes
             .iter()
             .take(SHOWN)
-            .map(|c| match c {
-                Change::Deleted(range) => {
-                    let name = self.record_name(range.start);
-                    let count = match range.len() {
-                        1 => String::new(),
-                        n => format!(", {n} records"),
-                    };
-                    Line::from(format!(" - {name}{count} ")).fg(Color::Red)
-                }
-                Change::Edited(rec) => self.edited_line(*rec),
-                Change::Added(rec) => {
-                    Line::from(format!(" + {} ", self.record_name(*rec))).fg(Color::Green)
-                }
-            })
+            .map(|c| self.change_line(c))
             .collect();
         if changes.len() > SHOWN {
             lines.push(Line::from(format!(" … {} more ", changes.len() - SHOWN)));
@@ -1552,6 +1650,23 @@ impl<'a> App<'a> {
             lines.push(Line::from(warning).fg(Color::Yellow));
         }
         lines
+    }
+
+    fn change_line(&self, change: &Change) -> Line<'static> {
+        match change {
+            Change::Deleted(range) => {
+                let name = self.record_name(range.start);
+                let count = match range.len() {
+                    1 => String::new(),
+                    n => format!(", {n} records"),
+                };
+                Line::from(format!(" - {name}{count} ")).fg(Color::Red)
+            }
+            Change::Edited(rec) => self.edited_line(*rec),
+            Change::Added(rec) => {
+                Line::from(format!(" + {} ", self.record_name(*rec))).fg(Color::Green)
+            }
+        }
     }
 
     /// A changed record, and what no longer fits in it: bytes typed in hex may break
@@ -1657,7 +1772,10 @@ impl<'a> App<'a> {
                     // Other records, perhaps: nothing known of this file holds.
                     self.reopen = Some(Reopen {
                         path: path.clone(),
-                        view: View::Raw,
+                        screen: Screen {
+                            view: View::Raw,
+                            ..self.screen
+                        },
                         cursor: self.raw.cursor(),
                     });
                 }
@@ -1897,7 +2015,7 @@ impl<'a> App<'a> {
             };
             return Line::from(vec![Span::from("EDIT  ").fg(Color::Green).bold(), hint]);
         }
-        if self.view == View::Raw && self.raw.typing && self.message.is_none() {
+        if self.screen.view == View::Raw && self.raw.typing && self.message.is_none() {
             let typing = Span::from("EDIT RAW  ").fg(Color::Green).bold();
             return Line::from(vec![
                 typing,
@@ -1963,7 +2081,7 @@ impl<'a> App<'a> {
     fn breadcrumb(&self) -> Line<'static> {
         let tree = self.tree();
         let Some(node) = self.current_node() else {
-            return Line::from(HINT).fg(Color::DarkGray);
+            return Line::default();
         };
         let mut path: Vec<_> = tree.ancestors(node).collect();
         path.reverse();
@@ -1990,39 +2108,49 @@ impl<'a> App<'a> {
     fn draw(&mut self, frame: &mut Frame) {
         self.sync_detail();
         let indexing = !self.progress.is_complete();
-        let [bar_area, main, status_area, gauge_area] = Layout::vertical([
+        // On a small screen, the keys give way to what they act on.
+        let keys = u16::from(frame.area().height >= 16);
+        let [bar_area, main, status_area, gauge_area, keys_area] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(1),
             Constraint::Length(1),
             Constraint::Length(u16::from(indexing)),
+            Constraint::Length(keys),
         ])
         .areas(frame.area());
         self.draw_bar(frame, bar_area);
 
-        let layout = if self.zoom {
-            vec![(self.focus, main)]
-        } else {
-            self.view.layout(main)
+        let areas = match self.zoom {
+            true => view::Areas {
+                panels: vec![(self.focus, main)],
+                tabs: None,
+            },
+            false => self.screen.layout(main, self.focus),
         };
-        let area_of = |panel| layout.iter().find(|&&(p, _)| p == panel).map(|&(_, r)| r);
-        for &(panel, area) in &layout {
+        if let Some(area) = areas.tabs {
+            self.draw_tabs(frame, area);
+        }
+        for &(panel, area) in &areas.panels {
             match panel {
                 Panel::Summary => self.draw_summary(frame, area),
                 Panel::Tree => self.draw_tree(frame, area),
-                Panel::List => self.draw_list(frame, area),
+                Panel::List => self.draw_records(frame, area),
                 Panel::Raw => self.draw_raw(frame, area),
-                Panel::Fields | Panel::Info | Panel::Hex => {}
+                Panel::Matches => self.draw_matches(frame, area),
+                Panel::Anomalies => self.draw_anomalies(frame, area),
+                Panel::Changes => self.draw_changes_tab(frame, area),
+                Panel::Fields | Panel::Hex => {}
             }
         }
-        let (hex, fields, info) = (
-            area_of(Panel::Hex),
-            area_of(Panel::Fields),
-            area_of(Panel::Info),
-        );
-        if hex.is_some() || fields.is_some() || info.is_some() {
-            self.draw_detail(frame, hex, fields, info);
+        let area_of = |panel| areas.panels.iter().find(|a| a.0 == panel).map(|a| a.1);
+        let (hex, fields) = (area_of(Panel::Hex), area_of(Panel::Fields));
+        if hex.is_some() || fields.is_some() {
+            self.draw_detail(frame, hex, fields);
         }
         frame.render_widget(self.status(), status_area);
+        if keys > 0 {
+            frame.render_widget(self.keys_line(), keys_area);
+        }
 
         if indexing {
             let ratio = self.progress.ratio();
@@ -2057,17 +2185,143 @@ impl<'a> App<'a> {
         if matches!(self.prompt, Some((PromptKind::Save, _))) {
             self.draw_changes(frame, main);
         }
+        if self.info
+            && let Some(detail) = &mut self.detail
+        {
+            let [popup] = Layout::horizontal([Constraint::Max(76)])
+                .flex(Flex::Center)
+                .areas(main);
+            let [popup] = Layout::vertical([Constraint::Max(14)])
+                .flex(Flex::Center)
+                .areas(popup);
+            let block = Block::bordered()
+                .title(" Info ")
+                .title_bottom(" any key to close ")
+                .border_style(Style::new().fg(Color::Cyan));
+            frame.render_widget(Clear, popup);
+            detail.draw_info(frame, popup, block);
+        }
+        if let Some(palette) = &self.palette {
+            palette.draw(frame, main);
+        }
         if self.help {
             self.draw_help(frame, main);
         }
     }
 
-    /// The views, the current one highlighted, and the file.
+    /// The tabs of the bottom panel, with how much they hold.
+    fn draw_tabs(&self, frame: &mut Frame, area: Rect) {
+        let matches = self.search.as_ref().map(|s| (s.hits.len(), s));
+        let count = |tab| match tab {
+            Tab::Details => String::new(),
+            // Partial while the search runs, truncated at the maximum.
+            Tab::Matches => match matches {
+                Some((n, s)) if n >= s.max => format!(" {n}+"),
+                Some((n, s)) if !s.is_complete() => format!(" {n}…"),
+                Some((n, _)) => format!(" {n}"),
+                None => " 0".to_owned(),
+            },
+            Tab::Anomalies => format!(" {}", self.index.anomalies.len()),
+            Tab::Changes => format!(" {}", self.edits.len() + self.raw.edits.changes()),
+        };
+        let inside = self.screen.tab.panels().contains(&self.focus);
+        let mut line = Line::default();
+        for tab in Tab::ALL {
+            let label = Span::from(format!(" {}{} ", tab.name(), count(tab)));
+            line.push_span(match tab == self.screen.tab {
+                true if inside => label.fg(Color::Black).bg(Color::Cyan).bold(),
+                true => label.bold().underlined(),
+                false => label.fg(Color::DarkGray),
+            });
+        }
+        frame.render_widget(line, area);
+    }
+
+    /// The most useful keys where the focus is; nothing while typing, which says its
+    /// own.
+    fn keys_line(&self) -> Line<'static> {
+        let typing = self.prompt.is_some()
+            || self.confirm.is_some()
+            || self.draft.is_some()
+            || self.editor.is_some()
+            || self.field_editor.is_some()
+            || self.adder.is_some()
+            || self.menu.is_some()
+            || (self.screen.view == View::Raw && self.raw.typing);
+        if typing {
+            return Line::default();
+        }
+        let keys: &[(&str, &str)] = match self.focus {
+            Panel::Tree => &[
+                ("Enter", "records"),
+                ("←→", "fold"),
+                ("x", "extract"),
+                ("+", "add"),
+                ("T", "hide"),
+            ],
+            Panel::Summary => &[
+                ("Enter", "records"),
+                ("/", "search"),
+                ("p", "page"),
+                ("T", "tree"),
+            ],
+            Panel::List => &[
+                ("Enter", "details"),
+                ("e", "edit"),
+                ("d", "delete"),
+                ("+", "add"),
+                ("/", "search"),
+            ],
+            Panel::Raw => &[
+                ("e", "type"),
+                (":", "offset"),
+                ("t", "text"),
+                ("Esc", "records"),
+            ],
+            Panel::Fields => &[
+                ("Enter", "info"),
+                ("e", "edit"),
+                ("+-", "triplets"),
+                ("Esc", "back"),
+            ],
+            Panel::Hex => &[
+                ("E", "edit bytes"),
+                ("t", "text"),
+                ("b", "boxes"),
+                ("Esc", "back"),
+            ],
+            Panel::Matches => &[
+                ("Enter", "go"),
+                ("/", "search"),
+                ("[]", "tabs"),
+                ("Esc", "back"),
+            ],
+            Panel::Anomalies => &[("Enter", "go"), ("[]", "tabs"), ("Esc", "back")],
+            Panel::Changes => &[
+                ("Enter", "go"),
+                ("U", "restore"),
+                ("u", "undo"),
+                ("w", "save"),
+                ("[]", "tabs"),
+            ],
+        };
+        // First, for it to show on any width.
+        let first = [("Space", "commands")];
+        let last = [("Tab", "panel"), ("?", "keys")];
+        let mut line = Line::default();
+        for (key, what) in first.iter().chain(keys).chain(&last) {
+            line.push_span(Span::from(format!(" {key} ")).fg(Color::Cyan));
+            line.push_span(Span::from(format!("{what} ")).fg(Color::DarkGray));
+        }
+        line
+    }
+
+    /// What the center can show, highlighted, and the file.
     fn draw_bar(&self, frame: &mut Frame, area: Rect) {
         let mut views = Line::default();
         for view in View::ALL {
             let label = Span::from(format!(" {} {} ", view.number(), view.title()));
-            views.push_span(if view == self.view {
+            views.push_span(if view == self.screen.view {
                 label.fg(Color::Black).bg(Color::Cyan).bold()
             } else {
                 label.fg(Color::DarkGray)
@@ -2198,7 +2452,7 @@ impl<'a> App<'a> {
     }
 
     fn draw_help(&mut self, frame: &mut Frame, area: Rect) {
-        let lines = help_lines(self.view);
+        let lines = help_lines(&self.screen.panels());
         let width = lines.iter().map(Line::width).max().unwrap_or(0) as u16 + 4;
         let height = lines.len() as u16 + 2;
         let [popup] = Layout::horizontal([Constraint::Length(width)])
@@ -2208,7 +2462,7 @@ impl<'a> App<'a> {
             .flex(Flex::Center)
             .areas(popup);
         let block = Block::bordered()
-            .title(format!(" Keys — {} ", self.view.title()))
+            .title(" Keys ")
             .title_bottom(" any key to close ")
             .border_style(Style::new().fg(Color::Cyan));
         frame.render_widget(Clear, popup);
@@ -2221,7 +2475,6 @@ impl<'a> App<'a> {
         frame: &mut Frame,
         hex_area: Option<Rect>,
         fields_area: Option<Rect>,
-        info_area: Option<Rect>,
     ) {
         let column = self.text_column.name();
         let hex_title = match &self.draft {
@@ -2239,14 +2492,19 @@ impl<'a> App<'a> {
             Some(r) => format!(" Fields — {} ", registry::display_name(r.id)),
             None => " Fields ".to_owned(),
         };
-        let fields_block = self.block(fields_title, Panel::Fields);
-        let info_block = self.block(" Info ".to_owned(), Panel::Info);
+        let mut fields_block = self.block(fields_title, Panel::Fields);
+        // The info popup has them all.
+        let anomalies = self.detail.as_ref().map(|d| &d.decoded.anomalies[..]);
+        if let Some([first, others @ ..]) = anomalies {
+            let more = match others.len() {
+                0 => String::new(),
+                n => format!(" (+{n})"),
+            };
+            let text = Line::from(format!(" ! {}{more} ", first.kind)).fg(Color::Red);
+            fields_block = fields_block.title_bottom(text);
+        }
         let Some(detail) = &mut self.detail else {
-            for (area, block) in [
-                (hex_area, hex_block),
-                (fields_area, fields_block),
-                (info_area, info_block),
-            ] {
+            for (area, block) in [(hex_area, hex_block), (fields_area, fields_block)] {
                 if let Some(area) = area {
                     frame.render_widget(block, area);
                 }
@@ -2276,9 +2534,6 @@ impl<'a> App<'a> {
         }
         if let Some(area) = fields_area {
             detail.draw_parts(frame, area, fields_block);
-        }
-        if let Some(area) = info_area {
-            detail.draw_info(frame, area, info_block);
         }
     }
 
@@ -2310,100 +2565,106 @@ impl<'a> App<'a> {
         );
     }
 
-    /// The List: the current tab's rows, the visible ones only (the index may
-    /// hold millions of entries).
-    fn draw_list(&mut self, frame: &mut Frame, area: Rect) {
-        // Below this, the full line would show little more than the offset.
-        let compact = area.width < COMPACT;
-        let matches = self.search.as_ref().map_or(0, |s| s.hits.len());
-        // Partial while the search runs, truncated at the maximum.
-        let matches_count = match &self.search {
-            Some(s) if matches >= s.max => format!("{matches}+"),
-            Some(s) if !s.is_complete() => format!("{matches}…"),
-            _ => matches.to_string(),
-        };
-        let counts = [
-            self.index.records.len().to_string(),
-            matches_count,
-            self.index.anomalies.len().to_string(),
-        ];
-        let title = list::title(self.list_tab, counts, area.width);
+    /// Visible lines only: the index may hold millions of records.
+    fn draw_records(&mut self, frame: &mut Frame, area: Rect) {
+        let title = format!(" Records {} ", self.index.records.len());
         let block = self.block(title, Panel::List);
-        match self.list_tab {
-            ListTab::Records => {
-                let rows = list::Rows {
-                    len: self.rows.len(&self.index),
-                    selected: Some(self.selected),
-                    line: |row| self.record_line(row, area.width),
-                    header: None,
-                    empty: " No records yet",
-                };
-                self.top = list::draw(frame, area, block, self.top, rows);
+        let rows = list::Rows {
+            len: self.rows.len(&self.index),
+            selected: Some(self.selected),
+            line: |row| self.record_line(row, area.width),
+            header: None,
+            empty: " No records yet",
+        };
+        self.top = list::draw(frame, area, block, self.top, rows);
+    }
+
+    fn draw_matches(&mut self, frame: &mut Frame, area: Rect) {
+        let search = self.search.as_ref();
+        let title = search.map_or(" Matches ".to_owned(), |s| format!(" /{} ", s.input));
+        let block = self.block(title, Panel::Matches);
+        let empty = match search {
+            None => " No search: / to start one",
+            Some(s) if s.is_complete() => " No match",
+            Some(_) => " Searching…",
+        };
+        let header = search.filter(|s| !s.hits.is_empty()).map(|s| {
+            let mut types: Vec<String> = s
+                .counts
+                .most_first()
+                .into_iter()
+                .map(|(id, n)| format!("{n} {}", type_label(id)))
+                .collect();
+            if s.counts.outside > 0 {
+                types.push(format!("{} outside records", s.counts.outside));
             }
-            ListTab::Matches => {
-                let search = self.search.as_ref();
-                let empty = match search {
-                    None => " No search: / to start one",
-                    Some(s) if s.is_complete() => " No match",
-                    Some(_) => " Searching…",
-                };
-                let header = search.filter(|s| !s.hits.is_empty()).map(|s| {
-                    let mut types: Vec<String> = s
-                        .counts
-                        .most_first()
-                        .into_iter()
-                        .map(|(id, n)| format!("{n} {}", type_label(id)))
-                        .collect();
-                    if s.counts.outside > 0 {
-                        types.push(format!("{} outside records", s.counts.outside));
-                    }
-                    Line::from(format!(" {}", types.join(", ")))
-                });
-                let rows = list::Rows {
-                    len: matches,
-                    selected: search.and_then(|s| s.current),
-                    line: |i| self.match_line(i, compact),
-                    header,
-                    empty,
-                };
-                self.matches_top = list::draw(frame, area, block, self.matches_top, rows);
-            }
-            ListTab::Anomalies => {
-                let kinds: Vec<String> = self
-                    .index
-                    .summary
-                    .anomalies
-                    .iter()
-                    .map(|(kind, n)| format!("{n} {kind}"))
-                    .collect();
-                let rows = list::Rows {
-                    len: self.index.anomalies.len(),
-                    selected: self.rows.anomaly_up_to(self.selected),
-                    line: |k| self.anomaly_line(k, compact),
-                    header: (!kinds.is_empty())
-                        .then(|| Line::from(format!(" {}", kinds.join(", ")))),
-                    empty: " No anomalies in the index",
-                };
-                self.anomalies_top = list::draw(frame, area, block, self.anomalies_top, rows);
-            }
-        }
+            Line::from(format!(" {}", types.join(", ")))
+        });
+        let rows = list::Rows {
+            len: search.map_or(0, |s| s.hits.len()),
+            selected: search.and_then(|s| s.current),
+            line: |i| self.match_line(i, area.width < COMPACT),
+            header,
+            empty,
+        };
+        self.matches_top = list::draw(frame, area, block, self.matches_top, rows);
+    }
+
+    fn draw_anomalies(&mut self, frame: &mut Frame, area: Rect) {
+        let block = self.block(" Anomalies of the structure ", Panel::Anomalies);
+        let kinds: Vec<String> = self
+            .index
+            .summary
+            .anomalies
+            .iter()
+            .map(|(kind, n)| format!("{n} {kind}"))
+            .collect();
+        let rows = list::Rows {
+            len: self.index.anomalies.len(),
+            selected: self.rows.anomaly_up_to(self.selected),
+            line: |k| self.anomaly_line(k, area.width < COMPACT),
+            header: (!kinds.is_empty()).then(|| Line::from(format!(" {}", kinds.join(", ")))),
+            empty: " No anomalies in the index",
+        };
+        self.anomalies_top = list::draw(frame, area, block, self.anomalies_top, rows);
+    }
+
+    fn draw_changes_tab(&mut self, frame: &mut Frame, area: Rect) {
+        let block = self.block(" Changes to save ", Panel::Changes);
+        let changes = self.edits.changes();
+        self.change = self.change.min(changes.len().saturating_sub(1));
+        let empty = match self.raw.edits.changes() {
+            0 => " No change (e: edit, d: delete, +: add)",
+            _ => " Bytes changed in Raw (w: save, u: undo)",
+        };
+        let rows = list::Rows {
+            len: changes.len(),
+            selected: (!changes.is_empty()).then_some(self.change),
+            line: |i| self.change_line(&changes[i]),
+            header: None,
+            empty,
+        };
+        self.changes_top = list::draw(frame, area, block, self.changes_top, rows);
     }
 }
 
-/// Keys of the `?` popup: those valid anywhere, then those of the view's panels.
-fn help_lines(view: View) -> Vec<Line<'static>> {
-    const GLOBAL: [(&str, &str); 21] = [
-        ("1 2 3 4", "views: Overview, Navigate, Inspect, Raw"),
-        ("Enter Esc", "down, up a level"),
+/// Keys of the `?` popup: those valid anywhere, then those of the panels shown.
+fn help_lines(panels: &[Panel]) -> Vec<Line<'static>> {
+    const GLOBAL: [(&str, &str); 24] = [
+        ("Space", "commands by name"),
+        ("1 2 3", "center: Summary, Records, Raw"),
+        ("T i", "show or hide the tree, the bottom panel"),
+        ("[ ]", "bottom tabs: Details, Matches, Anomalies, Changes"),
         ("Tab S-Tab", "next, previous panel"),
+        ("Enter", "records, then details, then info on a field"),
+        ("Esc", "back to the center, then hide the bottom panel"),
         ("z", "zoom the panel (Esc to leave)"),
         ("/", "search; Tab completes sf: types"),
         ("*", "search the selected record's type"),
         ("n N", "next, previous match"),
-        ("m", "list the matches, back to the records"),
+        ("m", "to the matches, and back"),
         ("a A", "next, previous anomaly"),
-        ("p", "go to page"),
-        (":", "go to an offset in the raw view"),
+        ("p :", "go to a page, to an offset"),
         ("x", "extract a page, a resource, text…"),
         ("e E", "edit a PTX's text or a field, edit bytes"),
         ("d U", "delete a record, restore it as in the file"),
@@ -2417,24 +2678,19 @@ fn help_lines(view: View) -> Vec<Line<'static>> {
     ];
     let key = |k: &str, what: &str| Line::from(format!("  {k:<11}{what}"));
     let mut lines: Vec<Line> = GLOBAL.iter().map(|&(k, w)| key(k, w)).collect();
-    for &panel in view.panels() {
+    for &panel in panels {
         lines.push(Line::from(format!(" {}", panel.name())).bold());
         let keys: &[(&str, &str)] = match panel {
             Panel::Tree => &[
                 ("↑↓ j k", "move; g G: first, last"),
                 ("→ l ← h", "unfold, fold or go to parent"),
-                ("Space", "fold, unfold"),
             ],
             Panel::Hex => &[("←→↑↓ hjkl", "cursor; PgUp PgDn, g G")],
             Panel::Raw => &[
                 ("←→↑↓ hjkl", "cursor; PgUp PgDn, g G"),
                 ("e", "type bytes anywhere, nothing is recomputed"),
             ],
-            Panel::List => &[
-                ("↑↓ j k", "move; PgUp PgDn, g G"),
-                ("[ ]", "tabs: Records, Matches, Anomalies"),
-            ],
-            Panel::Info | Panel::Summary => &[("↑↓ j k", "scroll; PgUp PgDn, g G")],
+            Panel::Summary => &[("↑↓ j k", "scroll; PgUp PgDn, g G")],
             _ => &[("↑↓ j k", "move; PgUp PgDn, g G")],
         };
         lines.extend(keys.iter().map(|&(k, w)| key(k, w)));
@@ -2659,7 +2915,8 @@ mod tests {
         app.rows.update(&app.index, &app.edits);
         app.progress.done = app.progress.total;
         // Most tests look at a decoded record.
-        app.set_view(View::Inspect);
+        app.screen.tree = false;
+        app.show(Panel::Fields);
         app
     }
 
@@ -2685,7 +2942,8 @@ mod tests {
     fn go_to_page_selects_its_begin_and_shows_the_path() {
         let file = sample();
         let mut app = app(file.bytes());
-        app.set_view(View::Navigate);
+        app.screen.tree = true;
+        app.set_view(View::Records);
         app.prompt = Some((PromptKind::Page, String::new()));
         for c in [KeyCode::Char('4'), KeyCode::Enter] {
             app.prompt_key(c);
@@ -2710,7 +2968,7 @@ mod tests {
     fn tree_moves_the_record_list() {
         let file = sample();
         let mut app = app(file.bytes());
-        app.set_view(View::Navigate);
+        app.set_view(View::Records);
         app.focus = Panel::Tree;
         app.tree_key(KeyCode::Char('G'));
         // Last visible node: the folded page 4.
@@ -2743,6 +3001,12 @@ mod tests {
         AfpFile::open(path).unwrap()
     }
 
+    /// The info popup's text for the selected field.
+    fn sheet(app: &App) -> String {
+        let lines = detail(app).info();
+        lines.iter().map(|l| format!("{l}\n")).collect()
+    }
+
     fn detail<'a>(app: &'a App) -> &'a Detail {
         app.detail.as_ref().unwrap()
     }
@@ -2759,8 +3023,8 @@ mod tests {
         assert!(screen.contains("│DocName  \"DOC00001\""));
         assert!(screen.contains("│  GCSGID  X'FFFF' All characters in the "));
         // The info sheet describes the selected field.
-        assert!(screen.contains("│Offset 0–7, CHAR, mandatory"));
-        assert!(screen.contains("│MO:DCA Reference, p. 138"));
+        assert!(sheet(&app).contains("Offset 0–7, CHAR, mandatory"));
+        assert!(sheet(&app).contains("MO:DCA Reference, p. 138"));
     }
 
     #[test]
@@ -2788,9 +3052,8 @@ mod tests {
         assert_eq!(detail(&app).selected_part().unwrap().label, "FQName");
         app.key(KeyCode::Left);
         assert_eq!(detail(&app).selected_part().unwrap().label, "FQNFmt");
-        let screen = screen(&mut app);
-        assert!(screen.contains("│Specifies the GID format"));
-        assert!(screen.contains("│MO:DCA Reference, p. 365"));
+        assert!(sheet(&app).contains("Specifies the GID format"));
+        assert!(sheet(&app).contains("MO:DCA Reference, p. 365"));
     }
 
     #[test]
@@ -2823,70 +3086,150 @@ mod tests {
     }
 
     #[test]
-    fn tab_cycles_through_the_panels_of_the_view() {
+    fn tab_cycles_through_the_panels_shown() {
         let file = sample();
         let mut app = app(file.bytes());
-        app.focus = Panel::List;
-        let mut seen = vec![app.focus];
-        for _ in 0..3 {
-            app.handle_key(KeyCode::Tab);
-            seen.push(app.focus);
-        }
-        // Down the left column, then the hex view on the right.
-        assert_eq!(seen, [Panel::List, Panel::Fields, Panel::Info, Panel::Hex]);
-        app.handle_key(KeyCode::BackTab);
-        assert_eq!(app.focus, Panel::Info);
-    }
-
-    #[test]
-    fn enter_and_esc_move_between_views() {
-        let file = sample();
-        let mut app = app(file.bytes());
-        app.set_view(View::Overview);
+        app.set_view(View::Records);
+        let round = |app: &mut App| {
+            let first = app.focus;
+            let mut seen = vec![first];
+            loop {
+                app.handle_key(KeyCode::Tab);
+                if app.focus == first {
+                    return seen;
+                }
+                seen.push(app.focus);
+            }
+        };
+        assert_eq!(round(&mut app), [Panel::List, Panel::Fields, Panel::Hex]);
+        keys(&mut app, "T");
         assert_eq!(app.focus, Panel::Tree);
-        // Tree → records → fields, each in the view below.
-        app.handle_key(KeyCode::Enter);
-        assert_eq!((app.view, app.focus), (View::Navigate, Panel::List));
-        app.handle_key(KeyCode::Enter);
-        assert_eq!((app.view, app.focus), (View::Inspect, Panel::Fields));
-        app.handle_key(KeyCode::Esc);
-        assert_eq!((app.view, app.focus), (View::Navigate, Panel::List));
-        app.handle_key(KeyCode::Esc);
-        assert_eq!((app.view, app.focus), (View::Overview, Panel::Tree));
-        // Esc at the top does not quit.
-        assert!(app.handle_key(KeyCode::Esc));
-        assert!(!app.handle_key(KeyCode::Char('q')));
-        // Digits keep the focus when the view shows it.
-        app.handle_key(KeyCode::Char('2'));
-        assert_eq!((app.view, app.focus), (View::Navigate, Panel::Tree));
-        app.handle_key(KeyCode::Char('3'));
-        assert_eq!((app.view, app.focus), (View::Inspect, Panel::Fields));
+        let all = [Panel::Tree, Panel::List, Panel::Fields, Panel::Hex];
+        assert_eq!(round(&mut app), all);
+        app.handle_key(KeyCode::BackTab);
+        assert_eq!(app.focus, Panel::Hex);
     }
 
     #[test]
-    fn views_show_their_panels() {
+    fn enter_goes_into_details_and_esc_back() {
         let file = sample();
         let mut app = app(file.bytes());
+        app.screen.bottom = false;
+        app.set_view(View::Summary);
+        // Summary → records → details → info.
+        app.handle_key(KeyCode::Enter);
+        assert_eq!((app.screen.view, app.focus), (View::Records, Panel::List));
+        app.handle_key(KeyCode::Enter);
+        assert_eq!((app.screen.bottom, app.focus), (true, Panel::Fields));
+        app.handle_key(KeyCode::Enter);
+        assert!(app.info);
+        // Back: the popup, to the center, then the panel goes.
+        app.handle_key(KeyCode::Esc);
+        assert_eq!((app.info, app.focus), (false, Panel::Fields));
+        app.handle_key(KeyCode::Esc);
+        assert_eq!((app.screen.bottom, app.focus), (true, Panel::List));
+        app.handle_key(KeyCode::Esc);
+        assert!(!app.screen.bottom);
+        // Esc does not quit.
+        assert!(app.handle_key(KeyCode::Esc));
+        assert_eq!(app.screen.view, View::Records);
+        assert!(!app.handle_key(KeyCode::Char('q')));
+    }
+
+    #[test]
+    fn tree_and_bottom_panel_show_on_demand() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        app.set_view(View::Records);
         let titles = |app: &mut App| {
             let screen = screen(app);
-            ["Summary", "Tree", "Records", "Fields", "Info", "Hex"]
-                .into_iter()
+            let all = [
+                "Tree",
+                "Summary",
+                "Records",
+                "Raw",
+                "Fields",
+                "Hex",
+                "Changes to",
+            ];
+            all.into_iter()
                 .filter(|t| screen.contains(&format!("┌ {t}")))
                 .collect::<Vec<_>>()
         };
-        app.handle_key(KeyCode::Char('1'));
-        assert_eq!(titles(&mut app), ["Summary", "Tree"]);
-        app.handle_key(KeyCode::Char('2'));
+        assert_eq!(titles(&mut app), ["Records", "Fields", "Hex"]);
+        keys(&mut app, "i");
+        assert_eq!(titles(&mut app), ["Records"]);
+        keys(&mut app, "T");
         assert_eq!(titles(&mut app), ["Tree", "Records"]);
-        app.handle_key(KeyCode::Char('3'));
-        assert_eq!(titles(&mut app), ["Records", "Fields", "Info", "Hex"]);
-        // The bar names the views and the file.
+        // Hidden with the focus: back to the center.
+        keys(&mut app, "T");
+        assert_eq!(app.focus, Panel::List);
+        // Brackets show it, on the tab it was left on, then the others.
+        keys(&mut app, "]");
+        assert_eq!(titles(&mut app), ["Records", "Fields", "Hex"]);
+        assert_eq!(app.focus, Panel::List, "the focus stays in the center");
+        keys(&mut app, "[");
+        assert_eq!(titles(&mut app), ["Records", "Changes to"]);
+        // The summary is about no record: no details there.
+        keys(&mut app, "]1");
+        assert_eq!(app.screen.tab, Tab::Details);
+        assert_eq!(titles(&mut app), ["Summary"]);
+        keys(&mut app, "3");
+        assert_eq!(titles(&mut app), ["Raw", "Fields", "Hex"]);
+    }
+
+    #[test]
+    fn commands_run_by_name() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        app.set_view(View::Records);
+        keys(&mut app, " ");
+        let shown = screen_sized(&mut app, 80, 24);
+        assert!(shown.contains("Commands — ▏"), "{shown}");
+        keys(&mut app, "bottom");
+        let shown = screen_sized(&mut app, 80, 24);
+        assert!(shown.contains("Show or hide the bottom panel"), "{shown}");
+        app.handle_key(KeyCode::Enter);
+        assert!(app.palette.is_none() && !app.screen.bottom);
+        keys(&mut app, " show the anom");
+        app.handle_key(KeyCode::Enter);
+        assert_eq!(app.focus, Panel::Anomalies);
+        // On what has the focus, as its key would.
+        app.set_view(View::Records);
+        select(&mut app, "NOP");
+        keys(&mut app, " delete");
+        app.handle_key(KeyCode::Enter);
+        assert_eq!(app.edits.len(), 1);
+        keys(&mut app, " undo");
+        app.handle_key(KeyCode::Enter);
+        assert!(app.edits.is_empty());
+        keys(&mut app, " quit");
+        assert!(!app.handle_key(KeyCode::Enter));
+    }
+
+    #[test]
+    fn keys_follow_the_focus() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        let last = |app: &mut App| {
+            let shown = screen_sized(app, 80, 24);
+            shown.lines().last().unwrap_or_default().to_owned()
+        };
+        assert!(last(&mut app).starts_with(" Space commands  Enter info  e edit"));
+        app.set_view(View::Records);
+        assert!(last(&mut app).starts_with(" Space commands  Enter details"));
+        // While typing, the line above says what to do.
+        keys(&mut app, "/");
+        assert_eq!(last(&mut app), "");
+    }
+
+    #[test]
+    fn bar_names_the_center_and_the_file() {
+        let file = sample();
+        let mut app = app(file.bytes());
         let screen = screen(&mut app);
         let bar = screen.lines().next().unwrap();
-        assert!(
-            bar.starts_with(" 1 Overview  2 Navigate  3 Inspect  4 Raw"),
-            "{bar}"
-        );
+        assert!(bar.starts_with(" 1 Summary  2 Records  3 Raw"), "{bar}");
         assert!(bar.ends_with("sample.afp  ?: keys"), "{bar}");
     }
 
@@ -2896,9 +3239,13 @@ mod tests {
         let mut app = app(file.bytes());
         assert_eq!(size_text(512), "512 bytes");
         assert_eq!(size_text(3 << 30), "3.0 GiB");
-        // The records list in Inspect is narrow: acronym and name stay visible.
-        app.set_view(View::Inspect);
-        assert!(screen_sized(&mut app, 80, 24).contains("│         0  BRG  RG000"));
+        // Beside the tree, records are narrow: acronym and name stay visible.
+        app.show(Panel::Tree);
+        let shown = screen_sized(&mut app, 80, 24);
+        assert!(
+            shown.contains("│         0  BRG  Begin Resource Group  RG000"),
+            "{shown}"
+        );
     }
 
     #[test]
@@ -2919,32 +3266,30 @@ mod tests {
         );
         app.handle_key(KeyCode::Esc);
         assert!(!app.zoom);
-        assert_eq!(app.view, View::Inspect);
+        assert_eq!(app.focus, Panel::Hex);
     }
 
     #[test]
-    fn help_lists_the_keys_of_the_view() {
+    fn help_lists_the_keys_of_what_is_shown() {
         let file = sample();
         let mut app = app(file.bytes());
         app.handle_key(KeyCode::Char('?'));
-        let shown = screen(&mut app);
-        assert!(shown.contains("Keys — Inspect"), "{shown}");
-        assert!(shown.contains("  z          zoom the panel"));
-        assert!(shown.contains(" Hex"));
-        assert!(!shown.contains("Space      fold"));
+        let shown = screen_sized(&mut app, 140, 50);
+        assert!(shown.contains("  z          zoom the panel"), "{shown}");
+        assert!(shown.contains("│ Hex"), "{shown}");
+        assert!(!shown.contains("unfold, fold"), "{shown}");
         // Scrolls on a small screen, down to the last key.
-        for _ in 0..30 {
+        for _ in 0..40 {
             app.handle_key(KeyCode::Char('j'));
         }
         let small = screen_sized(&mut app, 80, 24);
         assert!(small.contains("cursor; PgUp PgDn, g G"), "{small}");
-        assert!(!small.contains("views: Overview"), "{small}");
+        assert!(!small.contains("center: Summary"), "{small}");
         // Any other key closes it, and does nothing else.
         app.handle_key(KeyCode::Char('q'));
         assert!(!app.help);
-        app.set_view(View::Navigate);
-        app.handle_key(KeyCode::Char('?'));
-        assert!(screen(&mut app).contains("Space      fold"));
+        keys(&mut app, "T?");
+        assert!(screen_sized(&mut app, 140, 50).contains("unfold, fold"));
     }
 
     #[test]
@@ -2953,8 +3298,11 @@ mod tests {
         let mut app = app(file.bytes());
         select(&mut app, "IMM");
         let screen = screen_sized(&mut app, 140, 45);
-        assert!(screen.contains("invalid extension length 212"));
-        assert!(screen.contains("MMPName missing or cut short"));
+        assert!(
+            screen.contains("invalid extension length 212 (+1)"),
+            "{screen}"
+        );
+        assert!(sheet(&app).contains("MMPName missing or cut short"));
     }
 
     fn type_search(app: &mut App, input: &str) {
@@ -2982,7 +3330,7 @@ mod tests {
         assert_eq!(detail(&app).selected_part().unwrap().label, "DocName");
         let screen = screen(&mut app);
         assert!(screen.contains("/DOC00001  match 1/2"));
-        assert!(screen.contains("│●    C2FE1  BDT  DOC00001"));
+        assert!(screen.contains("│●      C2FE1  D3A8A8  BDT "), "{screen}");
         app.next_hit(true);
         assert_eq!(acronym(&app), "EDT");
         app.next_hit(true);
@@ -3014,11 +3362,16 @@ mod tests {
 
     /// Text of the cells in inverted terminal colors in the right half: the cursor.
     fn inverted(buffer: &ratatui::buffer::Buffer) -> String {
-        let half = buffer.area.width / 2;
+        inverted_from(buffer, buffer.area.width / 2)
+    }
+
+    /// From column `left` on.
+    fn inverted_from(buffer: &ratatui::buffer::Buffer, left: u16) -> String {
         (0..buffer.area.height)
-            .flat_map(|y| (half..buffer.area.width).map(move |x| (x, y)))
+            .flat_map(|y| (left..buffer.area.width).map(move |x| (x, y)))
             .map(|at| &buffer[at])
-            .filter(|c| c.modifier.contains(Modifier::REVERSED))
+            // Bold too, unlike the selected row of a list.
+            .filter(|c| c.modifier.contains(Modifier::REVERSED | Modifier::BOLD))
             .filter(|c| c.fg == Color::Reset && c.bg == Color::Reset)
             .map(|c| c.symbol())
             .collect()
@@ -3065,9 +3418,8 @@ mod tests {
         while !duplex(detail(&app)) {
             app.handle_key(KeyCode::Down);
         }
-        let screen = screen_sized(&mut app, 160, 50);
-        assert!(screen.contains("│Keyword X'F4'"), "{screen}");
-        assert!(screen.contains("│MO:DCA Reference, p. 290"), "{screen}");
+        assert!(sheet(&app).contains("Keyword X'F4'"));
+        assert!(sheet(&app).contains("MO:DCA Reference, p. 290"));
         app.handle_key(KeyCode::Char('G'));
         let screen = screen_sized(&mut app, 160, 50);
         assert!(screen.contains("│  Value  X'02' Normal duplex"), "{screen}");
@@ -3084,20 +3436,22 @@ mod tests {
             let row = |i: u64| format!("│{:>10X}  ", start + 16 * i);
             (0..100).take_while(|&i| screen.contains(&row(i))).count()
         };
-        let with = screen_sized(&mut app, 130, 40);
+        // Alone on the screen, 16 bytes a row.
+        app.handle_key(KeyCode::Char('z'));
+        let with = screen_sized(&mut app, 80, 40);
         assert!(with.contains("└SFType┘"));
         app.handle_key(KeyCode::Char('b'));
-        let without = screen_sized(&mut app, 130, 40);
+        let without = screen_sized(&mut app, 80, 40);
         assert!(!without.contains("└SFType┘"), "{without}");
-        assert_eq!((rows(&with), rows(&without)), (18, 36), "{without}");
+        assert_eq!((rows(&with), rows(&without)), (17, 35), "{without}");
 
         // Colors, selected part, matches and cursor stay; the cursor stays in sight.
         app.handle_key(KeyCode::Char('G'));
-        let mut terminal = Terminal::new(TestBackend::new(130, 40)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(80, 40)).unwrap();
         for boxes in [false, true] {
             app.boxes = boxes;
             terminal.draw(|frame| app.draw(frame)).unwrap();
-            let cursor = inverted(terminal.backend().buffer());
+            let cursor = inverted_from(terminal.backend().buffer(), 0);
             let byte = file.bytes()[detail(&app).cursor as usize];
             assert!(cursor.starts_with(&format!("{byte:02X}")), "{cursor}");
         }
@@ -3139,7 +3493,7 @@ mod tests {
     fn text_is_edited_then_saved() {
         let file = sample();
         let mut app = app(file.bytes());
-        app.set_view(View::Navigate);
+        app.set_view(View::Records);
         app.handle_key(KeyCode::Char('w'));
         assert!(app.message.as_deref().unwrap().starts_with("No change"));
         // Straight on the text found.
@@ -3172,7 +3526,7 @@ mod tests {
         );
         assert!(shown.contains("1 change, w: save"), "{shown}");
         // Seen decoded, at its offset in the file.
-        app.set_view(View::Inspect);
+        app.show(Panel::Fields);
         app.focus = Panel::Hex;
         let shown = screen_sized(&mut app, 140, 40);
         assert!(shown.contains("│     C32AA  5A"), "{shown}");
@@ -3210,7 +3564,7 @@ mod tests {
     fn records_and_elements_are_deleted_and_undone() {
         let file = sample_named("sample-index.afp");
         let mut app = app(file.bytes());
-        app.set_view(View::Navigate);
+        app.set_view(View::Records);
         // A record: at once.
         select(&mut app, "NOP");
         app.focus = Panel::List;
@@ -3268,7 +3622,7 @@ mod tests {
     fn one_change_is_restored() {
         let file = sample();
         let mut app = app(file.bytes());
-        app.set_view(View::Navigate);
+        app.set_view(View::Records);
         app.focus = Panel::List;
         app.go_to_page(2);
         keys(&mut app, "dy");
@@ -3296,11 +3650,11 @@ mod tests {
     fn bytes_are_edited_in_hex() {
         let file = sample();
         let mut app = app(file.bytes());
-        app.set_view(View::Navigate);
+        app.set_view(View::Records);
         select(&mut app, "TLE");
         let length = app.index.records[app.current_record().unwrap() as usize].length;
         keys(&mut app, "E");
-        assert_eq!((app.view, app.focus), (View::Inspect, Panel::Hex));
+        assert_eq!((app.screen.view, app.focus), (View::Records, Panel::Hex));
         // The value's last digit, "0001" to "0002": keys of the view are typed.
         app.handle_key(KeyCode::End);
         keys(&mut app, "f2");
@@ -3352,11 +3706,11 @@ mod tests {
     fn fields_are_edited_by_type() {
         let file = sample_named("sample-formmap.afp");
         let mut app = app(file.bytes());
-        app.set_view(View::Navigate);
+        app.set_view(View::Records);
         // From the list: to the fields first.
         select(&mut app, "TLE");
         keys(&mut app, "e");
-        assert_eq!((app.view, app.focus), (View::Inspect, Panel::Fields));
+        assert_eq!((app.screen.view, app.focus), (View::Records, Panel::Fields));
         // Text, with the length of its triplet.
         select_part(&mut app, "AttVal");
         keys(&mut app, "e");
@@ -3419,8 +3773,8 @@ mod tests {
         // Where the hex cursor is.
         select(&mut app, "BPG");
         let at = detail(&app).position();
-        keys(&mut app, "4");
-        assert_eq!((app.view, app.focus), (View::Raw, Panel::Raw));
+        keys(&mut app, "3");
+        assert_eq!((app.screen.view, app.focus), (View::Raw, Panel::Raw));
         assert_eq!(app.raw.cursor(), at);
         let shown = screen_sized(&mut app, 120, 30);
         assert!(
@@ -3451,7 +3805,7 @@ mod tests {
         app.handle_key(KeyCode::Enter);
         assert_eq!(app.raw.cursor(), 0x1A);
         app.handle_key(KeyCode::Esc);
-        assert_eq!(app.view, View::Inspect);
+        assert_eq!(app.screen.view, View::Records);
         assert_eq!(app.current_record(), Some(1));
         assert_eq!(detail(&app).position(), 0x1A);
 
@@ -3480,7 +3834,7 @@ mod tests {
         let mut app = app(file.bytes());
         // Not with changes to records pending.
         select(&mut app, "NOP");
-        keys(&mut app, "d4e");
+        keys(&mut app, "d3e");
         assert!(!app.raw.typing);
         assert!(
             app.message
@@ -3489,7 +3843,7 @@ mod tests {
                 .starts_with("Records were changed")
         );
         app.handle_key(KeyCode::Esc);
-        keys(&mut app, "u4");
+        keys(&mut app, "u3");
         app.go_to_page(1);
         let at = app.raw.cursor();
         // The length of the BPG, wrong on purpose: not refused, nor fixed.
@@ -3531,7 +3885,7 @@ mod tests {
         // Opened next, at the same place.
         let reopen = app.reopen.clone().unwrap();
         assert_eq!(reopen.path, path.to_str().unwrap());
-        assert_eq!(reopen.view, View::Raw);
+        assert_eq!(reopen.screen.view, View::Raw);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3557,7 +3911,7 @@ mod tests {
         assert!(app.message.as_deref().unwrap().ends_with("o: open it"));
         assert!(app.reopen.is_none());
         keys(&mut app, "o");
-        assert_eq!(app.reopen.as_ref().unwrap().view, View::Inspect);
+        assert_eq!(app.reopen.as_ref().unwrap().screen.view, View::Records);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3613,7 +3967,7 @@ mod tests {
     fn records_are_added_filled_in_and_saved() {
         let file = sample();
         let mut app = app(file.bytes());
-        app.set_view(View::Navigate);
+        app.set_view(View::Records);
         app.focus = Panel::List;
         app.go_to_page(2);
         let rows = app.rows.len(&app.index);
@@ -3652,12 +4006,12 @@ mod tests {
         app.handle_key(KeyCode::Enter);
         app.handle_key(KeyCode::Esc);
         // Each key elsewhere works on it too.
-        for key in ["j", "k", "*", "3", "4", "2", "a"] {
+        for key in ["j", "k", "*", "i", "3", "2", "1", "a"] {
             app.selected = app.rows.row_of_record(begin as usize);
             keys(&mut app, key);
             screen_sized(&mut app, 160, 30);
         }
-        app.set_view(View::Navigate);
+        app.set_view(View::Records);
         app.focus = Panel::List;
 
         keys(&mut app, "w");
@@ -3709,7 +4063,7 @@ mod tests {
         let message = app.message.clone().unwrap();
         assert!(message.starts_with("Renamed, but MMO at "), "{message}");
         assert_eq!(app.edits.len(), 2, "the EMO too");
-        app.set_view(View::Navigate);
+        app.set_view(View::Records);
         let node = app.tree().node_of(app.current_record().unwrap()).unwrap();
         assert_eq!(app.name(node), "BMO O1SAMPL");
         keys(&mut app, "u");
@@ -3766,7 +4120,7 @@ mod tests {
         // Not on an anomaly: the record after it is not selected.
         let file = damaged();
         let mut app = app_with(file.bytes());
-        app.set_view(View::Navigate);
+        app.set_view(View::Records);
         app.select_anomaly(0);
         app.handle_key(KeyCode::Char('d'));
         assert!(app.edits.is_empty() && app.confirm.is_none());
@@ -3776,7 +4130,7 @@ mod tests {
     fn page_is_extracted() {
         let file = sample();
         let mut app = app(file.bytes());
-        app.set_view(View::Navigate);
+        app.set_view(View::Records);
         app.go_to_page(4);
         app.handle_key(KeyCode::Char('x'));
         let shown = screen_sized(&mut app, 80, 24);
@@ -3847,7 +4201,7 @@ mod tests {
     fn records_show_what_they_hold() {
         let file = sample();
         let mut app = app(file.bytes());
-        app.set_view(View::Navigate);
+        app.set_view(View::Records);
         select(&mut app, "PTX");
         let shown = screen_sized(&mut app, 160, 40);
         assert!(
@@ -3856,8 +4210,8 @@ mod tests {
         );
         assert!(shown.contains("DocumentType = Letter"), "{shown}");
         // No room for both the name and the content.
-        app.set_view(View::Inspect);
-        let shown = screen_sized(&mut app, 120, 40);
+        app.screen.tree = true;
+        let shown = screen_sized(&mut app, 72, 40);
         assert!(shown.contains("PTX  afpeek sample"), "{shown}");
     }
 
@@ -3916,13 +4270,12 @@ mod tests {
     fn text_is_found_as_shown() {
         let file = sample();
         let mut app = app(file.bytes());
-        app.set_view(View::Navigate);
+        app.set_view(View::Records);
         // Page 4 places each letter of this font on its own, in UTF-16BE.
         type_search(&mut app, "ptx:truetype font");
         assert_eq!(acronym(&app), "PTX");
         assert_eq!(app.text_column, TextColumn::Ascii);
-        app.focus = Panel::List;
-        app.list_tab = ListTab::Matches;
+        app.show(Panel::Matches);
         let shown = screen_sized(&mut app, 160, 20);
         assert!(
             shown.contains("PTX  #4   Embedded TrueType font: DejaVu"),
@@ -4008,12 +4361,19 @@ mod tests {
         let mut app = app(file.bytes());
         // Stray bytes before BDT, then the IMM extension, then the NOP padding,
         // whatever the focus.
-        let panels = View::ALL
-            .into_iter()
-            .flat_map(|v| v.panels().iter().map(move |&p| (v, p)));
-        for (view, focus) in panels {
-            app.set_view(view);
-            app.focus = focus;
+        let panels = [
+            Panel::Tree,
+            Panel::Summary,
+            Panel::List,
+            Panel::Raw,
+            Panel::Fields,
+            Panel::Hex,
+            Panel::Matches,
+            Panel::Anomalies,
+            Panel::Changes,
+        ];
+        for focus in panels {
+            app.show(focus);
             app.handle_key(KeyCode::Char('g'));
             app.selected = 0;
             app.handle_key(KeyCode::Char('a'));
@@ -4055,7 +4415,9 @@ mod tests {
             code_page: CodePage::Cp037,
             ascii: true,
             boxes: false,
-            view: View::Inspect,
+            view: View::Records,
+            tree: false,
+            panel: true,
         };
         let mut app = App::new("sample.afp".into(), data, Envelope::Sf, config);
         app.index = Index::build(data);
@@ -4101,7 +4463,7 @@ mod tests {
         let screen = screen_sized(&mut app, 160, 50);
         assert!(screen.contains("│  TRN Transparent Data  \"Lorem"));
         assert!(screen.contains("│    TYPE  X'DB' Transparent Data"));
-        assert!(screen.contains("│PTOCA Reference, p. 115"));
+        assert!(sheet(&app).contains("PTOCA Reference, p. 115"));
         assert!(screen.contains("└TRNDATA─"));
     }
 
@@ -4127,8 +4489,8 @@ mod tests {
             screen.contains("│    DATA (continued)  8192 bytes"),
             "{screen}"
         );
-        assert!(screen.contains("│Self-defining field, extended format"));
-        assert!(screen.contains("│IOCA Reference, p. 73"));
+        assert!(sheet(&app).contains("Self-defining field, extended format"));
+        assert!(sheet(&app).contains("IOCA Reference, p. 73"));
     }
 
     #[test]
@@ -4153,8 +4515,8 @@ mod tests {
         let screen = screen_sized(&mut app, 160, 50);
         assert!(screen.contains("│  Segment 1"), "{screen}");
         assert!(screen.contains("│    GBOX Box at Given Position"));
-        assert!(screen.contains("│Drawing order X'C0', long format"));
-        assert!(screen.contains("│GOCA for AFP Reference, p. 90"));
+        assert!(sheet(&app).contains("Drawing order X'C0', long format"));
+        assert!(sheet(&app).contains("GOCA for AFP Reference, p. 90"));
     }
 
     #[test]
@@ -4179,11 +4541,8 @@ mod tests {
         }
         let screen = screen_sized(&mut app, 160, 50);
         assert!(screen.contains("│  BSA Bar Code Symbol Data"), "{screen}");
-        assert!(
-            screen.contains("│Special functions, bar code type X'20'"),
-            "{screen}"
-        );
-        assert!(screen.contains("│BCOCA Reference, p. 131"));
+        assert!(sheet(&app).contains("Special functions, bar code type X'20'"));
+        assert!(sheet(&app).contains("BCOCA Reference, p. 131"));
     }
 
     #[test]
@@ -4203,24 +4562,14 @@ mod tests {
         let screen = screen_sized(&mut app, 160, 50);
         assert!(screen.contains("│Repeating group 1"), "{screen}");
         assert!(screen.contains("│  CodePoint  193"), "{screen}");
-        assert!(screen.contains("│FOCA Reference, p. 140"), "{screen}");
-    }
-
-    /// Bottom border of the panel in the bottom-left corner (Info in Inspect).
-    fn info_bottom(screen: &str) -> &str {
-        let line = screen
-            .lines()
-            .rev()
-            .find(|l| l.starts_with('└'))
-            .unwrap_or_default();
-        line.find('┘').map_or(line, |end| &line[..end])
+        assert!(sheet(&app).contains("FOCA Reference, p. 140"));
     }
 
     #[test]
-    fn info_scrolls_when_it_does_not_fit() {
+    fn info_opens_on_a_field() {
         let file = sample();
         let mut app = app(file.bytes());
-        // A part whose sheet is longer than the panel of an 80×24 terminal.
+        // A part whose sheet is longer than a small popup.
         let (row, part) = (0..app.rows.len(&app.index))
             .find_map(|row| {
                 app.selected = row;
@@ -4235,60 +4584,32 @@ mod tests {
         app.selected = row;
         app.sync_detail();
         app.detail.as_mut().unwrap().select(part);
-        app.focus = Panel::Info;
-        let screen = screen_sized(&mut app, 80, 24);
-        let bottom = info_bottom(&screen);
-        assert!(bottom.contains(" ▼ 1–7/"), "{screen}");
-
-        app.handle_key(KeyCode::Char('j'));
-        let screen = screen_sized(&mut app, 80, 24);
-        assert!(info_bottom(&screen).contains("▲▼ 2–8/"), "{screen}");
-
-        // G stops on the last screenful.
-        app.handle_key(KeyCode::Char('G'));
-        let screen = screen_sized(&mut app, 80, 24);
-        let bottom = info_bottom(&screen);
-        let (shown, total) = bottom
-            .split_once('–')
-            .and_then(|(_, rest)| rest.split_once('/'))
-            .unwrap();
-        let total = total.trim_end_matches(|c: char| !c.is_ascii_digit());
-        assert_eq!(shown, total, "{screen}");
-        assert!(bottom.contains(" ▲  "), "{screen}");
-        app.handle_key(KeyCode::Char('k'));
-        let screen = screen_sized(&mut app, 80, 24);
-        assert!(info_bottom(&screen).contains("▲▼"), "{screen}");
-
-        // Another part: back to the top.
         app.focus = Panel::Fields;
-        app.handle_key(KeyCode::Char('j'));
-        let screen = screen_sized(&mut app, 80, 24);
-        let bottom = info_bottom(&screen);
-        assert!(!bottom.contains('▲'), "{screen}");
-    }
-
-    #[test]
-    fn info_without_overflow_has_no_indicator() {
-        let file = sample();
-        let mut app = app(file.bytes());
-        app.focus = Panel::Info;
-        app.handle_key(KeyCode::Char('j'));
-        let shown = screen(&mut app);
-        assert!(!info_bottom(&shown).contains('/'), "{shown}");
-        // The help lists the keys of Info.
-        app.handle_key(KeyCode::Char('?'));
-        let help = screen(&mut app);
-        assert!(help.contains("scroll; PgUp PgDn, g G"), "{help}");
+        assert!(!screen_sized(&mut app, 80, 24).contains(" Info "));
+        app.handle_key(KeyCode::Enter);
+        let label = detail(&app).selected_part().unwrap().label.to_string();
+        let shown = screen_sized(&mut app, 80, 24);
+        assert!(shown.contains("┌ Info ─"), "{shown}");
+        assert!(shown.contains(&format!("│{label}  ")), "{shown}");
+        // Scrolls when it does not fit.
+        let shown = screen_sized(&mut app, 80, 10);
+        assert!(shown.contains(" ▼ 1–"), "{shown}");
+        app.handle_key(KeyCode::Char('G'));
+        assert!(screen_sized(&mut app, 80, 10).contains(" ▲  "));
+        // Any other key closes it, on the same field.
+        app.handle_key(KeyCode::Char('x'));
+        assert!(!app.info && app.menu.is_none());
+        assert_eq!(detail(&app).selected, part);
     }
 
     #[test]
     fn lists_show_what_they_hide() {
         let file = sample();
         let mut app = app(file.bytes());
-        app.set_view(View::Navigate);
-        app.focus = Panel::List;
+        app.show(Panel::Tree);
+        app.set_view(View::Records);
         let len = app.rows.len(&app.index);
-        // Navigate: the tree's border ends before the records'.
+        // Too low for the details; the tree's border ends before the records'.
         let borders = |app: &mut App| {
             let screen = screen_sized(app, 100, 10);
             let line = screen.lines().rev().find(|l| l.starts_with('└')).unwrap();
@@ -4315,7 +4636,7 @@ mod tests {
     fn summary_counts_what_the_file_holds() {
         let file = sample_named("sample-font.afp");
         let mut app = app(file.bytes());
-        app.set_view(View::Overview);
+        app.set_view(View::Summary);
         app.indexed_in = Some(Duration::from_millis(200));
         let screen = screen(&mut app);
         for expected in [
@@ -4336,7 +4657,7 @@ mod tests {
         assert!(!screen.contains("Objects"), "{screen}");
         let file = damaged();
         let mut damaged = app_with(file.bytes());
-        damaged.set_view(View::Overview);
+        damaged.set_view(View::Summary);
         let shown = screen_sized(&mut damaged, 140, 60);
         assert!(shown.contains("│ Anomalies   5"), "{shown}");
         assert!(shown.contains("│      2  missing End"), "{shown}");
@@ -4346,8 +4667,7 @@ mod tests {
     fn summary_scrolls_on_a_small_screen() {
         let file = sample();
         let mut app = app(file.bytes());
-        app.set_view(View::Overview);
-        app.handle_key(KeyCode::Tab);
+        app.set_view(View::Summary);
         assert_eq!(app.focus, Panel::Summary);
         let bottom = |app: &mut App| {
             let screen = screen_sized(app, 80, 24);
@@ -4387,60 +4707,38 @@ mod tests {
         assert_eq!(duration_text(12.4), "12 s");
     }
 
-    /// Title of the List panel, from its top border.
-    fn list_title(app: &mut App, width: u16, height: u16) -> String {
-        let screen = screen_sized(app, width, height);
-        let top = screen.lines().nth(1).unwrap();
-        let panel = top
-            .split('┐')
-            .map(|p| p.trim_start_matches(|c| c != '┌'))
-            .find(|p| {
-                ListTab::ALL
-                    .iter()
-                    .any(|t| p.starts_with(&format!("┌ {}", t.name())))
-            })
-            .unwrap();
-        panel.trim_end_matches('─').to_owned()
-    }
-
     #[test]
-    fn list_tabs_switch_with_brackets() {
+    fn tabs_switch_with_brackets() {
         let file = damaged();
         let mut app = app_with(file.bytes());
-        app.set_view(View::Navigate);
-        app.focus = Panel::List;
-        assert_eq!(
-            list_title(&mut app, 120, 20),
-            "┌ Records 203 │ Matches 0 │ Anomalies 5 "
-        );
-        app.handle_key(KeyCode::Char(']'));
-        assert_eq!(app.list_tab, ListTab::Matches);
-        assert!(screen_sized(&mut app, 120, 20).contains("│ No search: / to start one"));
-        app.handle_key(KeyCode::Char(']'));
-        assert_eq!(app.list_tab, ListTab::Anomalies);
-        app.handle_key(KeyCode::Char(']'));
-        assert_eq!(app.list_tab, ListTab::Records);
-        app.handle_key(KeyCode::Char('['));
-        assert_eq!(app.list_tab, ListTab::Anomalies);
-        // Narrow: the current tab only.
-        app.set_view(View::Inspect);
-        assert_eq!(list_title(&mut app, 80, 24), "┌ Anomalies 5 3/3 ");
-        app.handle_key(KeyCode::Char('?'));
-        assert!(screen(&mut app).contains("tabs: Records, Matches, Anomalies"));
+        let shown = screen_sized(&mut app, 120, 30);
+        let tabs = " Details  Matches 0  Anomalies 5  Changes 0";
+        assert!(shown.lines().any(|l| l == tabs), "{shown}");
+        // The focus follows when it is in the panel.
+        for (tab, focus) in [
+            (Tab::Matches, Panel::Matches),
+            (Tab::Anomalies, Panel::Anomalies),
+            (Tab::Changes, Panel::Changes),
+            (Tab::Details, Panel::Fields),
+        ] {
+            keys(&mut app, "]");
+            assert_eq!((app.screen.tab, app.focus), (tab, focus));
+        }
+        keys(&mut app, "[[[");
+        assert_eq!(app.focus, Panel::Matches);
+        assert!(screen_sized(&mut app, 120, 30).contains("│ No search: / to start one"));
     }
 
     #[test]
     fn matches_tab_goes_through_the_matches() {
         let file = sample();
         let mut app = app(file.bytes());
-        app.set_view(View::Navigate);
-        app.focus = Panel::List;
         type_search(&mut app, "sf:PTX");
-        app.handle_key(KeyCode::Char(']'));
+        app.show(Panel::Matches);
         let hits = app.search.as_ref().unwrap().hits.clone();
-        let screen = screen_sized(&mut app, 120, 20);
+        let screen = screen_sized(&mut app, 120, 24);
         assert!(
-            screen.contains("┌ Records 205 │ Matches 6 │ Anomalies 0 "),
+            screen.contains(" Details  Matches 6  Anomalies 0 "),
             "{screen}"
         );
         assert!(
@@ -4456,12 +4754,12 @@ mod tests {
         assert_eq!(app.current_record(), hits[1].rec);
         app.handle_key(KeyCode::Char('G'));
         assert_eq!(app.search.as_ref().unwrap().current, Some(5));
-        // Enter shows the match's record, even after the records moved.
-        app.list_tab = ListTab::Records;
+        // Enter goes to the match, even after the records moved.
+        app.focus = Panel::List;
         app.handle_key(KeyCode::Char('g'));
-        app.list_tab = ListTab::Matches;
+        app.focus = Panel::Matches;
         app.handle_key(KeyCode::Enter);
-        assert_eq!((app.view, app.focus), (View::Inspect, Panel::Fields));
+        assert_eq!((app.screen.view, app.focus), (View::Records, Panel::List));
         assert_eq!(app.current_record(), hits[5].rec);
         assert_eq!(detail(&app).cursor, hits[5].range.start);
     }
@@ -4470,10 +4768,8 @@ mod tests {
     fn anomalies_tab_lists_index_anomalies() {
         let file = damaged();
         let mut app = app_with(file.bytes());
-        app.set_view(View::Navigate);
-        app.focus = Panel::List;
-        app.list_tab = ListTab::Anomalies;
-        let screen = screen_sized(&mut app, 120, 20);
+        app.show(Panel::Anomalies);
+        let screen = screen_sized(&mut app, 120, 24);
         assert!(
             screen.contains("│ 1 invalid length, 2 missing End, 2 unrecognized bytes"),
             "{screen}"
@@ -4489,9 +4785,9 @@ mod tests {
         app.handle_key(KeyCode::Char('j'));
         assert_eq!(app.selected, app.rows.row_of_anomaly(1));
         assert_eq!(app.rows.anomaly_up_to(app.selected), Some(1));
-        // Enter shows the record after it, in Inspect.
+        // Enter goes to it, the record after it being the one shown.
         app.handle_key(KeyCode::Enter);
-        assert_eq!((app.view, app.focus), (View::Inspect, Panel::Fields));
+        assert_eq!(app.focus, Panel::List);
         let rec = app.current_record().unwrap() as usize;
         assert_eq!(rec, app.rows.record_at(app.rows.row_of_anomaly(1)));
     }
@@ -4500,7 +4796,7 @@ mod tests {
     fn star_searches_the_type_of_the_selected_record() {
         let file = sample();
         let mut app = app(file.bytes());
-        app.set_view(View::Navigate);
+        app.set_view(View::Records);
         app.focus = Panel::List;
         let nop = registry::sf_by_acronym("NOP").unwrap().id;
         let nops: Vec<u32> = (0..app.index.records.len() as u32)
@@ -4545,46 +4841,69 @@ mod tests {
     }
 
     #[test]
-    fn m_lists_the_matches() {
+    fn m_goes_to_the_matches_and_back() {
         let file = sample();
         let mut app = app(file.bytes());
         type_search(&mut app, "sf:PTX");
-        // From Overview: down to Navigate, whose List shows the matches.
-        app.set_view(View::Overview);
+        // Over any center.
+        app.set_view(View::Summary);
         app.handle_key(KeyCode::Char('m'));
-        assert_eq!((app.view, app.focus), (View::Navigate, Panel::List));
-        assert_eq!(app.list_tab, ListTab::Matches);
-        // From Inspect: its own List, focused.
-        app.list_tab = ListTab::Records;
-        app.set_view(View::Inspect);
-        app.focus = Panel::Hex;
+        assert_eq!(
+            (app.screen.view, app.focus),
+            (View::Summary, Panel::Matches)
+        );
+        app.show(Panel::Hex);
         app.handle_key(KeyCode::Char('m'));
-        assert_eq!((app.view, app.focus), (View::Inspect, Panel::List));
-        assert_eq!(app.list_tab, ListTab::Matches);
-        // Again: back to the records, on the current match's record.
+        assert_eq!(
+            (app.screen.view, app.focus),
+            (View::Records, Panel::Matches)
+        );
+        // The center follows; m goes back to it, the matches still shown.
         app.handle_key(KeyCode::Char('j'));
         let rec = app.current_record();
         app.handle_key(KeyCode::Char('m'));
-        assert_eq!((app.focus, app.list_tab), (Panel::List, ListTab::Records));
+        assert_eq!((app.focus, app.screen.tab), (Panel::List, Tab::Matches));
         assert_eq!(app.current_record(), rec);
         assert_eq!(rec, app.search.as_ref().unwrap().hits[1].rec);
-        // From another panel, m goes to the matches even if the tab shows them.
-        app.list_tab = ListTab::Matches;
-        app.focus = Panel::Hex;
-        app.handle_key(KeyCode::Char('m'));
-        assert_eq!((app.focus, app.list_tab), (Panel::List, ListTab::Matches));
+    }
+
+    #[test]
+    fn changes_are_listed_and_restored() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        app.set_view(View::Records);
+        for acronym in ["TLE", "NOP"] {
+            select(&mut app, acronym);
+            keys(&mut app, "d");
+        }
+        app.show(Panel::Changes);
+        let shown = screen_sized(&mut app, 120, 30);
+        assert!(shown.contains("Changes 2"), "{shown}");
+        assert!(shown.contains("│ - TLE CustomerId = 0001"), "{shown}");
+        // The center follows, and U takes back the one selected.
+        keys(&mut app, "gj");
+        assert_eq!(acronym(&app), "NOP");
+        keys(&mut app, "k");
+        assert_eq!(acronym(&app), "TLE");
+        keys(&mut app, "U");
+        assert_eq!(app.edits.len(), 1);
+        app.handle_key(KeyCode::Enter);
+        assert_eq!((app.focus, acronym(&app)), (Panel::List, "NOP"));
+        app.show(Panel::Changes);
+        keys(&mut app, "U");
+        assert!(screen(&mut app).contains("No change (e: edit"));
     }
 
     #[test]
     fn matches_show_page_context_and_counts() {
         let file = sample();
         let mut app = app(file.bytes());
-        app.set_view(View::Navigate);
+        app.set_view(View::Records);
         type_search(&mut app, "sample");
         app.handle_key(KeyCode::Char('m'));
-        let screen = screen_sized(&mut app, 120, 14);
+        let screen = screen_sized(&mut app, 120, 46);
         for expected in [
-            "┌ Records 205 │ Matches 15 │ Anomalies 0 ",
+            " Details  Matches 15  Anomalies 0  Changes 0",
             // Counts by type, most first.
             "│ 3 PTX, 2 MPO, 2 IPO, 2 NOP, 1 BPS,",
             // Resources have no page; the match in its text, introducer left out.
@@ -4595,16 +4914,16 @@ mod tests {
         }
         // Record queries show the type's name; hex shows the bytes around.
         type_search(&mut app, "x:D3A8AF");
-        let screen = screen_sized(&mut app, 120, 14);
+        let screen = screen_sized(&mut app, 120, 46);
         assert!(
             screen.contains("│●      C41BF  BPG  #2   5A 00 10 D3 A8 AF 00 00 00 D7"),
             "{screen}"
         );
         // Partial while searching, truncated at the maximum.
         app.search.as_mut().unwrap().progress.done = 0;
-        assert!(screen_sized(&mut app, 120, 14).contains("│ Matches 4… │"));
+        assert!(screen_sized(&mut app, 120, 46).contains("  Matches 4…  "));
         app.config.max_matches = 2;
         type_search(&mut app, "sample");
-        assert!(screen_sized(&mut app, 120, 14).contains("│ Matches 2+ │"));
+        assert!(screen_sized(&mut app, 120, 46).contains("  Matches 2+  "));
     }
 }

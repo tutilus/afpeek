@@ -22,8 +22,11 @@ pub struct Config {
     pub ascii: bool,
     /// Labeled boxes under the bytes of the hex view at startup.
     pub boxes: bool,
-    /// View at startup.
+    /// Center at startup.
     pub view: View,
+    /// The tree and the bottom panel, shown at startup.
+    pub tree: bool,
+    pub panel: bool,
 }
 
 impl Default for Config {
@@ -34,7 +37,9 @@ impl Default for Config {
             code_page: CodePage::Cp500,
             ascii: false,
             boxes: true,
-            view: View::Overview,
+            view: View::Summary,
+            tree: true,
+            panel: true,
         }
     }
 }
@@ -56,8 +61,11 @@ code_page = "cp500"
 text_column = "ebcdic"
 # Labeled boxes under the bytes of the hex view at startup: true, false.
 boxes = true
-# View at startup: overview, navigate, inspect, raw.
-view = "overview"
+# Center of the screen at startup: summary, records, raw.
+view = "summary"
+# The tree beside it, the panel of details below it, at startup: true, false.
+tree = true
+panel = true
 "#;
 
 impl Config {
@@ -120,6 +128,8 @@ impl Config {
                         .and_then(parse_text_column)
                         .map(|ascii| self.ascii = ascii),
                     ("display", "boxes") => value.as_bool().map(|b| self.boxes = b),
+                    ("display", "tree") => value.as_bool().map(|b| self.tree = b),
+                    ("display", "panel") => value.as_bool().map(|b| self.panel = b),
                     ("display", "view") => text.and_then(View::from_name).map(|v| self.view = v),
                     _ => {
                         warnings.push(format!("unknown setting {name}"));
@@ -182,7 +192,9 @@ options:
   --code-page <name>     cp500 or cp037
   --text <encoding>      hex view text column: ebcdic or ascii
   --boxes <on|off>       labeled boxes under the bytes of the hex view
-  --view <name>          view at startup: overview, navigate, inspect or raw
+  --view <name>          center at startup: summary, records or raw
+  --tree <on|off>        show the tree at startup
+  --panel <on|off>       show the panel of details at startup
   --max-matches <n>      matches kept per search
   -V, --version          print the version and exit
   -h, --help             this help";
@@ -222,9 +234,8 @@ impl Args {
                 "--print-config" => out.print_config = true,
                 "--no-config" => out.config = Some(None),
                 "--config" => out.config = Some(Some(PathBuf::from(value()?))),
-                "--case" | "--code-page" | "--text" | "--boxes" | "--max-matches" | "--view" => {
-                    out.overrides.push((name.clone(), value()?))
-                }
+                "--case" | "--code-page" | "--text" | "--boxes" | "--max-matches" | "--view"
+                | "--tree" | "--panel" => out.overrides.push((name.clone(), value()?)),
                 s if s.starts_with('-') && s.len() > 1 => {
                     return Err(format!("unknown option {s}"));
                 }
@@ -244,6 +255,8 @@ impl Args {
                 "--code-page" => config.code_page = CodePage::from_name(value).ok_or_else(bad)?,
                 "--text" => config.ascii = parse_text_column(value).ok_or_else(bad)?,
                 "--boxes" => config.boxes = parse_switch(value).ok_or_else(bad)?,
+                "--tree" => config.tree = parse_switch(value).ok_or_else(bad)?,
+                "--panel" => config.panel = parse_switch(value).ok_or_else(bad)?,
                 "--view" => config.view = View::from_name(value).ok_or_else(bad)?,
                 "--max-matches" => {
                     config.max_matches = value.parse().ok().filter(|&n| n > 0).ok_or_else(bad)?
@@ -288,7 +301,7 @@ mod tests {
         let mut config = Config::default();
         let warnings = config.apply(
             "[search]\ncase = \"Sensitive\"\nmax_matches = 50\n\
-             [display]\ncode_page = \"cp037\"\ntext_column = \"ascii\"\nboxes = false\nview = \"inspect\"\n",
+             [display]\ncode_page = \"cp037\"\ntext_column = \"ascii\"\nboxes = false\nview = \"raw\"\ntree = false\npanel = false\n",
         );
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(
@@ -299,7 +312,9 @@ mod tests {
                 code_page: CodePage::Cp037,
                 ascii: true,
                 boxes: false,
-                view: View::Inspect,
+                view: View::Raw,
+                tree: false,
+                panel: false,
             }
         );
         assert_eq!(config.text_column(), TextColumn::Ascii);
@@ -391,6 +406,7 @@ mod tests {
             "--max-matches=10",
             "--boxes=off",
             "--view=navigate",
+            "--tree=off",
             "f.afp",
         ])
         .unwrap();
@@ -400,7 +416,8 @@ mod tests {
         assert!(config.ascii);
         assert!(!config.boxes);
         assert_eq!(config.max_matches, 10);
-        assert_eq!(config.view, View::Navigate);
+        assert_eq!(config.view, View::Records);
+        assert!(!config.tree && config.panel);
 
         assert_eq!(args(&["--case"]), Err("--case needs a value".into()));
         assert_eq!(
