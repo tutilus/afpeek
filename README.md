@@ -15,7 +15,7 @@ afpeek statement.afp
 - **List of records.** Each record with its type and what it holds: the text of a PTX, the name and value of a TLE, resource and page names, page and medium size, medium map settings (copies, duplex, media), comments.
 - **Search.** Text in EBCDIC and ASCII (vim-like smart case), text as PTX records show it, hex bytes, structured field type, Begin name or page number; results listed with their page and context, counted by record type. The search runs while the file is still being indexed.
 - **Extraction.** A page or page group as a document of its own with its resources, a resource, the font, PDF or image an object container holds, or the text of pages in UTF-8. The file itself is never modified.
-- **Editing.** Change the text of a PTX, delete records, pages or resources; changes wait, can be undone, and are saved to a new file with every length recomputed.
+- **Editing.** Change the text of a PTX, the value of a field or the bytes of any record, delete records, pages or resources; changes wait, can be undone, and are saved to a new file with every length recomputed.
 - **Tolerance.** A damaged file never stops afpeek: unrecognized bytes, bad lengths, missing Ends and badly formed triplets are reported as anomalies, listed and reachable with `a`/`A`.
 - **Envelopes.** `0x5A` streams and RDW-prefixed records (mainframe transfers), including line data in mixed documents.
 
@@ -73,8 +73,10 @@ The List has three tabs: **Records** (the structured fields and line records, wi
 | `a` `A` | next, previous anomaly |
 | `p` | go to page |
 | `x` | extract the selected page, resource, text… |
-| `e` | edit the text of the selected PTX |
+| `e` | edit the text of the selected PTX, or the selected field |
+| `E` | edit the bytes of the selected record in the hex view |
 | `d` | delete the selected record, or the element it begins |
+| `U` | restore the selected record as it is in the file |
 | `u` | undo the last change |
 | `w` | save the changes to a new file |
 | `t` | hex text column: EBCDIC or ASCII |
@@ -118,13 +120,26 @@ Bytes are copied as they are, in the same envelope. All the inline resources are
 
 ### Editing
 
-Changes are kept apart until saved, and the file opened is never modified: `w` lists them and writes a new file. Changed records are marked `~` and deleted ones `-` in the list; `u` undoes the last change; quitting with unsaved changes asks first. Search and extraction work on the file as it was opened.
+Changes are kept apart until saved, and the file opened is never modified: `w` lists them and writes a new file. Changed records are marked `~` and deleted ones `-` in the list; `u` undoes the last change, `U` takes back what was done to the selected record whatever was done since (a deleted page comes back whole); quitting with unsaved changes asks first. Search and extraction work on the file as it was opened.
 
 `e` lists the pieces of text of a PTX, starting on the one under the hex cursor, so that `/ptx:` then `e` goes straight to a text to change. Enter changes a piece, Enter again applies it. Text stays in its encoding (press `t` first if it is ASCII rather than EBCDIC), and lengths are recomputed, over several control sequences if needed.
 
 - Text is placed piece by piece: what follows on the line does not move, so a longer text may run into it, and text aligned on the right no longer is.
 - A character the encoding lacks is refused, but nothing tells whether the font has it: embedded fonts often hold only the characters of the original text.
 - Text described by glyph IDs (glyph layout chains) is not what the printer presents: it cannot be edited.
+
+In the Fields panel, `e` changes the selected field as its type calls for: a line of text, a number, a code picked among the documented ones or typed in hex, flags gone through with Space. Text keeps its encoding, and the lengths of what holds it follow: triplet, repeating group, control sequence, record. Renaming a Begin renames its End, as they must match; a message tells when a reference still has the old name of a resource (its BRS has a name of its own, to change too). Lengths, and fields saying what a triplet or a control sequence is, are not edited this way. Values are checked against the size and type of the field, not against the ranges the references give.
+
+`E` edits the bytes of any record in the hex view, decoded as they are typed: the fields, the info sheet and anomalies follow. Nothing changes until Enter applies it; Esc gives up.
+
+| Key | Action |
+|---|---|
+| `0`–`9`, `a`–`f` | replace the byte under the cursor, two digits each |
+| `i`, `o` | insert a zero byte before, after the cursor |
+| `x` | remove the byte |
+| Tab | type in the text column instead (Ins and Del insert and remove) |
+
+The length of the record (and its RDW) follows; it cannot be typed. The lengths its data holds do not: after inserting a byte in a triplet or a control sequence, its length is to be changed too, as the anomalies shown then remind.
 
 `d` deletes a record at once. On a Begin or an End, it deletes the whole element, after a confirmation telling whether a reference to a deleted resource remains. Document indexes are not updated: a warning tells when their offsets become wrong.
 
@@ -134,7 +149,7 @@ Settings are read from `~/.config/afpeek/config.toml` (or `$XDG_CONFIG_HOME/afpe
 
 ## Roadmap
 
-After 1.0, in order: editing the other fields within the constraints of their definition, a CLI, then visualizing blocks (images, graphics, bar codes, font characters). Also planned: a Resources tab linking each reference to its resource, rendering whole pages, and an MCP server for AI-driven AFP handling.
+After 1.0, in order: adding triplets and structured fields, a raw hex view and editor of the whole file, a CLI, then visualizing blocks (images, graphics, bar codes, font characters). Also planned: a Resources tab linking each reference to its resource, rendering whole pages, and an MCP server for AI-driven AFP handling.
 
 ## Development
 

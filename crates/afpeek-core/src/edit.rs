@@ -10,10 +10,15 @@ use std::{
 
 use memchr::memmem;
 
+use crate::decode::{Part, PartDef, Role, Value, decode_in};
+use crate::ebcdic::CodePage;
 use crate::envelope::RDW_LEN;
 use crate::index::{Index, Progress, Record};
-use crate::introducer::{SfId, SfLayout};
-use crate::registry::{self, syntax::Content};
+use crate::introducer::{CARRIAGE_CONTROL, INTRODUCER_LEN, SfId, SfLayout};
+use crate::registry::{
+    self, SfType, SpecDoc,
+    syntax::{BitDef, Content, FieldDef, FieldType, GroupDef, GroupLength, Len, Tail},
+};
 use crate::search::TextEncoding;
 use crate::summary::REFERENCES;
 use crate::text::{self, ESCAPE, Holder, Runs};
@@ -28,6 +33,10 @@ const IMM: SfId = SfId([0xD3, 0xAB, 0xCC]);
 
 /// Most data a structured field holds: lengths go up to 32,767 (MO:DCA p. 20).
 const MAX_LENGTH: usize = 32_767;
+/// Bytes read around a record changed to decode it.
+const MAX_CONTEXT: u64 = 256 << 10;
+/// First byte of every structured field ID.
+const SF_CLASS: u8 = 0xD3;
 /// Most data a control sequence holds after LENGTH and TYPE (PTOCA p. 115).
 const MAX_SEQUENCE: usize = 253;
 
@@ -58,6 +67,27 @@ pub enum EditError {
     Ambiguous,
     /// The end of the element is not indexed yet.
     NotIndexed,
+    /// Bytes set from the record itself: its prefix and its length.
+    Computed,
+    /// The record would no longer be recognized as what it is.
+    Unrecognizable,
+    /// A length, which follows what it counts.
+    Length,
+    /// A field saying what the rest is: another value would make it misread.
+    Identifier,
+    /// No field here, or one without a typed value: only its bytes can change.
+    Untyped,
+    /// The value does not fit in its field.
+    OutOfRange {
+        min: i128,
+        max: i128,
+    },
+    /// More bytes than the field holds.
+    TextTooLong {
+        max: usize,
+    },
+    /// What holds the field has a fixed size, or a length that cannot follow.
+    FixedSize,
 }
 
 impl fmt::Display for EditError {
@@ -79,6 +109,14 @@ impl fmt::Display for EditError {
             EditError::Undecodable => write!(f, "not valid UTF-16 text"),
             EditError::ControlSequence => write!(f, "this text would read as a control sequence"),
             EditError::Ambiguous => write!(f, "this text would not be read back as typed"),
+            EditError::Computed => write!(f, "prefix and length are set from the record"),
+            EditError::Unrecognizable => write!(f, "the record would no longer be recognized"),
+            EditError::Length => write!(f, "a length, set from what it counts"),
+            EditError::Identifier => write!(f, "this field says what the rest is"),
+            EditError::Untyped => write!(f, "no typed value here"),
+            EditError::OutOfRange { min, max } => write!(f, "from {min} to {max}"),
+            EditError::TextTooLong { max } => write!(f, "{max} bytes at most"),
+            EditError::FixedSize => write!(f, "what holds this field cannot change size"),
             EditError::NotIndexed => write!(f, "its end is not indexed yet, try again later"),
         }
     }
@@ -93,6 +131,73 @@ pub struct Edited {
     pub record: Record,
 }
 
+impl Edited {
+    fn check(&self, at: usize) -> Result<(), EditError> {
+        let prefix = usize::from(self.record.prefix);
+        // SFLength, its first two bytes.
+        let computed = prefix + if self.record.is_line_data() { 0 } else { 2 };
+        if at < computed || at >= self.bytes.len() {
+            return Err(EditError::Computed);
+        }
+        Ok(())
+    }
+
+    /// Takes `bytes` if they still make a record of the same kind.
+    fn set(&mut self, bytes: Vec<u8>) -> Result<(), EditError> {
+        let edited = with_lengths(bytes, &self.record)?;
+        let body = &edited.bytes[usize::from(self.record.prefix)..];
+        let recognized = match self.record.is_line_data() {
+            // A line starting as a structured field would be read as one.
+            true => body.first() != Some(&CARRIAGE_CONTROL),
+            false => body.get(2) == Some(&SF_CLASS),
+        };
+        if !recognized {
+            return Err(EditError::Unrecognizable);
+        }
+        *self = edited;
+        Ok(())
+    }
+
+    /// Replaces the byte at `at`. Lengths held by the data, such as that of a
+    /// triplet, are left as they are: decoding tells when they no longer fit.
+    pub fn set_byte(&mut self, at: usize, byte: u8) -> Result<(), EditError> {
+        self.check(at)?;
+        let mut bytes = self.bytes.clone();
+        bytes[at] = byte;
+        self.set(bytes)
+    }
+
+    /// Inserts a byte before the one at `at`, or at the end; the record's length
+    /// follows.
+    pub fn insert(&mut self, at: usize, byte: u8) -> Result<(), EditError> {
+        if at < self.data_start() || at > self.bytes.len() {
+            return Err(EditError::Computed);
+        }
+        let mut bytes = self.bytes.clone();
+        bytes.insert(at, byte);
+        self.set(bytes)
+    }
+
+    /// Removes the byte at `at`; the record's length follows.
+    pub fn remove(&mut self, at: usize) -> Result<(), EditError> {
+        if at < self.data_start() || at >= self.bytes.len() {
+            return Err(EditError::Computed);
+        }
+        let mut bytes = self.bytes.clone();
+        bytes.remove(at);
+        self.set(bytes)
+    }
+
+    /// After the introducer, whose size is fixed.
+    fn data_start(&self) -> usize {
+        let introducer = match self.record.is_line_data() {
+            true => 0,
+            false => INTRODUCER_LEN,
+        };
+        usize::from(self.record.prefix) + introducer
+    }
+}
+
 /// A piece of text of a PTX, placed as a whole.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fragment {
@@ -104,10 +209,53 @@ pub struct Fragment {
     pub limit: Option<EditError>,
 }
 
+/// A field to be changed, with what its definition allows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Field {
+    pub def: &'static FieldDef,
+    pub value: FieldValue,
+    pub kind: FieldKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FieldKind {
+    /// Up to `max` bytes, padded with spaces if `fixed`.
+    Text {
+        max: usize,
+        fixed: bool,
+    },
+    Number {
+        min: i128,
+        max: i128,
+    },
+    /// One of the documented codes, if any, or another of `size` bytes.
+    Code {
+        codes: &'static [(u32, &'static str)],
+        size: usize,
+    },
+    Bits {
+        bits: &'static [BitDef],
+        size: usize,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FieldValue {
+    Text(String),
+    Number(i128),
+    /// A code or bits.
+    Raw(u32),
+}
+
 #[derive(Debug, Clone)]
 enum Step {
     Delete(Range<RecIdx>),
-    Replace(RecIdx, Edited),
+    /// Several records when they change together.
+    Replace(Vec<(RecIdx, Edited)>),
+    /// Gives back deleted records, with the changes they had.
+    Restore(Range<RecIdx>),
+    /// Gives a record back as it is in the file.
+    Revert(RecIdx),
 }
 
 /// A pending change, for a summary.
@@ -130,13 +278,13 @@ pub struct Edits {
 }
 
 impl Edits {
-    /// Steps that can be undone.
+    /// Differences with the file: deletions, and records changed.
     pub fn len(&self) -> usize {
-        self.steps.len()
+        self.changes().len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.steps.is_empty()
+        self.deleted.is_empty() && self.replaced.is_empty()
     }
 
     /// Whether changes were made since the last save.
@@ -184,9 +332,7 @@ impl Edits {
 
     fn apply(&mut self, step: &Step) {
         match step {
-            Step::Replace(rec, edited) => {
-                self.replaced.insert(*rec, edited.clone());
-            }
+            Step::Replace(records) => self.replaced.extend(records.iter().cloned()),
             Step::Delete(range) => {
                 let mut range = range.clone();
                 self.deleted.retain(|r| {
@@ -198,6 +344,15 @@ impl Edits {
                 });
                 let at = self.deleted.partition_point(|r| r.start < range.start);
                 self.deleted.insert(at, range);
+            }
+            Step::Restore(range) => {
+                let left = |r: &Range<RecIdx>| r.start..r.end.min(range.start);
+                let right = |r: &Range<RecIdx>| r.start.max(range.end)..r.end;
+                let parts = self.deleted.iter().flat_map(|r| [left(r), right(r)]);
+                self.deleted = parts.filter(|r| !r.is_empty()).collect();
+            }
+            Step::Revert(rec) => {
+                self.replaced.remove(rec);
             }
         }
     }
@@ -213,9 +368,98 @@ impl Edits {
             self.steps.push(step);
         }
         Some(match last {
-            Step::Delete(range) => range.start,
-            Step::Replace(rec, _) => rec,
+            Step::Delete(range) | Step::Restore(range) => range.start,
+            Step::Replace(records) => records.first()?.0,
+            Step::Revert(rec) => rec,
         })
+    }
+
+    /// Takes back what was done to `rec`, whatever was done since: its deletion,
+    /// with all that was deleted along, else its changes. Returns the records given
+    /// back, `None` if it is as in the file. Can be undone too.
+    pub fn restore(&mut self, rec: RecIdx) -> Option<Range<RecIdx>> {
+        if self.is_deleted(rec) {
+            let range = self.steps.iter().rev().find_map(|s| match s {
+                Step::Delete(range) if range.contains(&rec) => Some(range.clone()),
+                _ => None,
+            })?;
+            self.push(Step::Restore(range.clone()));
+            return Some(range);
+        }
+        self.edited(rec)?;
+        self.push(Step::Revert(rec));
+        Some(rec..rec + 1)
+    }
+
+    /// The record as it is now, to be changed byte by byte then given to
+    /// [`replace`](Self::replace).
+    pub fn record(&self, data: &[u8], index: &Index, rec: RecIdx) -> Result<Edited, EditError> {
+        match self.is_deleted(rec) {
+            true => Err(EditError::Deleted),
+            false => Ok(self.current(data, index, rec)),
+        }
+    }
+
+    /// Returns whether anything changed.
+    pub fn replace(&mut self, data: &[u8], index: &Index, rec: RecIdx, edited: Edited) -> bool {
+        let changed = self.current(data, index, rec) != edited;
+        if changed {
+            self.push(Step::Replace(vec![(rec, edited)]));
+        }
+        changed
+    }
+
+    /// Bytes and records to decode `edited`, standing for `rec`, and its position
+    /// among them: alone, or with the records of its object when decoding needs
+    /// them, as changed too.
+    pub fn in_context(
+        &self,
+        data: &[u8],
+        index: &Index,
+        rec: RecIdx,
+        edited: &Edited,
+    ) -> (Vec<u8>, Vec<Record>, usize) {
+        let syntax = registry::sf_syntax(edited.record.id);
+        let needed = syntax.is_some_and(|s| {
+            matches!(s.tail, Tail::Controlled(_)) || s.content.is_some_and(|c| c != Content::Ptoca)
+        });
+        let (mut first, mut end) = (rec, rec + 1);
+        if needed {
+            let id = |r: RecIdx| index.records[r as usize].id;
+            let mut left = MAX_CONTEXT;
+            let mut take = |r: RecIdx| {
+                let span = index.records[r as usize].span();
+                let fits = span <= left;
+                left = left.saturating_sub(span);
+                fits
+            };
+            // Back to the Begin, and on through the data it is part of.
+            while first > 0 && SfType::of(id(first)) != SfType::Begin && take(first - 1) {
+                first -= 1;
+            }
+            while (end as usize) < index.records.len() && id(end) == id(rec) && take(end) {
+                end += 1;
+            }
+        }
+        let (mut bytes, mut records, mut at) = (Vec::new(), Vec::new(), 0);
+        for r in first..end {
+            if r != rec && self.is_deleted(r) {
+                continue;
+            }
+            let part = match r == rec {
+                true => edited.clone(),
+                false => self.current(data, index, r),
+            };
+            if r == rec {
+                at = records.len();
+            }
+            records.push(Record {
+                offset: bytes.len() as u64,
+                ..part.record
+            });
+            bytes.extend(part.bytes);
+        }
+        (bytes, records, at)
     }
 
     /// Records to delete along with `rec`: the whole element if it begins or ends
@@ -373,12 +617,156 @@ impl Edits {
         if read(&edited.bytes, &edited.record)? != expected.collect::<String>() {
             return Err(EditError::Ambiguous);
         }
-        self.push(Step::Replace(rec, edited));
+        self.push(Step::Replace(vec![(rec, edited)]));
         Ok(true)
     }
 
-    /// A record kept that still names a resource, or a medium map, deleted with
-    /// `range`.
+    /// Part `n` of a record, counted as in [`Decoded::flatten`], if its value can be
+    /// changed.
+    pub fn field(
+        &self,
+        data: &[u8],
+        index: &Index,
+        rec: RecIdx,
+        n: usize,
+        cp: CodePage,
+    ) -> Result<Field, EditError> {
+        let edited = self.record(data, index, rec)?;
+        let (bytes, records, at) = self.in_context(data, index, rec, &edited);
+        let decoded = decode_in(&bytes, &records, at, cp);
+        let flat = decoded.flatten();
+        let &(_, part) = flat.get(n).ok_or(EditError::Untyped)?;
+        typed(&bytes, part, ancestors(&flat, n), cp)
+    }
+
+    /// Changes the value of part `n`, with the lengths of what holds it: triplet,
+    /// repeating group, PTOCA control sequence, record. The name of a Begin and
+    /// that of its End change together, as they must match (MO:DCA p. 34). Returns
+    /// whether anything changed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_field(
+        &mut self,
+        data: &[u8],
+        index: &Index,
+        rec: RecIdx,
+        n: usize,
+        value: &FieldValue,
+        cp: CodePage,
+    ) -> Result<bool, EditError> {
+        let edited = self.record(data, index, rec)?;
+        let (bytes, records, at) = self.in_context(data, index, rec, &edited);
+        let decoded = decode_in(&bytes, &records, at, cp);
+        let flat = decoded.flatten();
+        let &(_, part) = flat.get(n).ok_or(EditError::Untyped)?;
+        let held_by = ancestors(&flat, n);
+        let field = typed(&bytes, part, held_by.clone(), cp)?;
+        if field.value == *value {
+            return Ok(false);
+        }
+        let old = &bytes[part.range.start as usize..part.range.end as usize];
+        let new = field_bytes(&field, value, old, &part.value, cp)?;
+
+        // In the record rather than in what surrounds it.
+        let base = records[at].offset;
+        let place = |offset: u64| (offset - base) as usize;
+        let mut out = edited.bytes.clone();
+        let delta = new.len() as i64 - old.len() as i64;
+        if delta != 0 {
+            // Its length is in a field beside it (MO:DCA p. 495).
+            if field.def.name == "AltText" {
+                return Err(EditError::FixedSize);
+            }
+            for holder in &held_by {
+                let Some((length_at, size, max)) = length_of(holder, edited.record.id)? else {
+                    continue;
+                };
+                let length_at = place(length_at);
+                let length = &mut out[length_at..length_at + size];
+                let now = length.iter().fold(0, |n, &b| n << 8 | i64::from(b)) + delta;
+                if now > max {
+                    let room = new.len() as i64 - (now - max);
+                    let max = usize::try_from(room).unwrap_or(0);
+                    return Err(EditError::TextTooLong { max });
+                }
+                length.copy_from_slice(&now.to_be_bytes()[8 - size..]);
+            }
+        }
+        out.splice(
+            place(part.range.start)..place(part.range.end),
+            new.iter().copied(),
+        );
+        let changed = with_lengths(out, &edited.record)?;
+
+        // Read again: the encoding of text is told from its bytes.
+        let (bytes, records, at) = self.in_context(data, index, rec, &changed);
+        let again = decode_in(&bytes, &records, at, cp);
+        let flat = again.flatten();
+        let read = flat
+            .get(n)
+            .map(|&(_, p)| typed(&bytes, p, ancestors(&flat, n), cp));
+        let same = match (read, value) {
+            (Some(Ok(read)), FieldValue::Text(text)) => {
+                read.value == FieldValue::Text(text.trim_end().to_owned())
+            }
+            (Some(Ok(read)), value) => read.value == *value,
+            _ => false,
+        };
+        if !same {
+            return Err(EditError::Ambiguous);
+        }
+        let mut step = vec![(rec, changed)];
+        step.extend(self.partner(data, index, rec, &step[0].1));
+        self.push(Step::Replace(step));
+        Ok(true)
+    }
+
+    /// The other end of an element, renamed as `changed` if it had the same name.
+    fn partner(
+        &self,
+        data: &[u8],
+        index: &Index,
+        rec: RecIdx,
+        changed: &Edited,
+    ) -> Option<(RecIdx, Edited)> {
+        let node = index.tree.node(index.tree.node_of(rec)?);
+        let other = match node.last.filter(|_| node.has_end)? {
+            last if node.begin == rec => last,
+            last if last == rec => node.begin,
+            _ => return None,
+        };
+        if self.is_deleted(other) {
+            return None;
+        }
+        let name_at = |e: &Edited| {
+            let start = SfLayout::compute(&e.bytes, &e.record).0.data.start as usize;
+            (start + 8 <= e.bytes.len()).then_some(start..start + 8)
+        };
+        let before = self.current(data, index, rec);
+        let mut edited = self.current(data, index, other);
+        let (old, new) = (name_at(&before)?, name_at(changed)?);
+        let there = name_at(&edited)?;
+        if before.bytes[old.clone()] == changed.bytes[new.clone()]
+            || before.bytes[old] != edited.bytes[there.clone()]
+        {
+            return None;
+        }
+        edited.bytes[there].copy_from_slice(&changed.bytes[new]);
+        Some((other, edited))
+    }
+
+    /// Token name of a node, as changed.
+    pub fn name(&self, data: &[u8], index: &Index, node: NodeId) -> Option<[u8; 8]> {
+        let node = index.tree.node(node);
+        if self.edited(node.begin).is_none() {
+            return node.name;
+        }
+        let e = self.current(data, index, node.begin);
+        let start = SfLayout::compute(&e.bytes, &e.record).0.data.start as usize;
+        e.bytes.get(start..start + 8)?.try_into().ok()
+    }
+
+    /// A record kept that still names a resource, or a medium map, which begins in
+    /// `range`: when it is deleted, or renamed. Names are those of the file.
     pub fn reference_to(
         &self,
         data: &[u8],
@@ -403,15 +791,18 @@ impl Edits {
         if names.is_empty() {
             return None;
         }
-        let names_it = |rec: &Record| {
-            let bytes = &data[rec.offset as usize..rec.end() as usize];
+        let names_it = |i: usize, rec: &Record| {
+            let bytes = match self.edited(i as RecIdx) {
+                Some(edited) => &edited.bytes[..],
+                None => &data[rec.offset as usize..rec.end() as usize],
+            };
             names.iter().any(|n| n.find(bytes).is_some())
         };
         let records = index.records.iter().enumerate();
         records
             .filter(|(_, r)| r.id == IMM || REFERENCES.contains(&r.id))
             .filter(|&(i, _)| !range.contains(&(i as RecIdx)) && !self.is_deleted(i as RecIdx))
-            .find(|(_, r)| names_it(r))
+            .find(|&(i, r)| names_it(i, r))
             .map(|(i, _)| i as RecIdx)
     }
 
@@ -510,6 +901,177 @@ impl Save {
     }
 }
 
+/// What holds part `n`, innermost first.
+fn ancestors<'a>(flat: &[(usize, &'a Part)], n: usize) -> Vec<&'a Part> {
+    let mut depth = flat[n].0;
+    let mut out = Vec::new();
+    for &(d, part) in flat[..n].iter().rev() {
+        if d < depth {
+            depth = d;
+            out.push(part);
+        }
+    }
+    out
+}
+
+/// Where the length of `holder` is, its size and its maximum; `None` if it has none,
+/// as the data of a record holding control sequences.
+fn length_of(holder: &Part, id: SfId) -> Result<Option<(u64, usize, i64)>, EditError> {
+    let first = holder.range.start;
+    match (holder.role, holder.def) {
+        // MO:DCA p. 360.
+        (Role::Triplet, _) => Ok(Some((first, 1, 254))),
+        (Role::Group, _) => match registry::sf_syntax(id).map(|s| &s.tail) {
+            Some(Tail::Groups(GroupDef {
+                length: GroupLength::Leading(size),
+                ..
+            })) => {
+                let size = usize::from(*size);
+                Ok(Some((first, size, (1 << (8 * size)) - 1)))
+            }
+            _ => Err(EditError::FixedSize),
+        },
+        (Role::Sequence, PartDef::Sequence(def)) if def.spec.doc == SpecDoc::Ptoca => {
+            let length = holder.children.iter().find(|p| p.label == "LENGTH");
+            let length = length.ok_or(EditError::FixedSize)?;
+            Ok(Some((length.range.start, 1, 255)))
+        }
+        (Role::Field, _) => Ok(None),
+        _ => Err(EditError::FixedSize),
+    }
+}
+
+/// Fields counting bytes, set when what they count changes.
+static LENGTHS: &[&str] = &[
+    "Tlength",
+    "RGLength",
+    "RGLgth",
+    "LENGTH",
+    "SEGL",
+    "CTLNGTH",
+    "AltTxtLen",
+];
+/// Fields naming a kind of triplet, control sequence or order.
+static IDENTIFIERS: &[&str] = &["Tid", "PREFIX", "CLASS", "TYPE", "CODE", "Keyword"];
+
+/// The value of a part and what it can be, if it is a field with a type.
+fn typed(bytes: &[u8], part: &Part, held_by: Vec<&Part>, cp: CodePage) -> Result<Field, EditError> {
+    let outer = held_by.last().copied().unwrap_or(part);
+    if matches!(
+        outer.role,
+        Role::Prefix | Role::Introducer | Role::Extension | Role::Padding
+    ) {
+        return Err(EditError::Untyped);
+    }
+    let PartDef::Field(def) = part.def else {
+        return Err(EditError::Untyped);
+    };
+    if LENGTHS.contains(&def.name) {
+        return Err(EditError::Length);
+    }
+    if IDENTIFIERS.contains(&def.name) {
+        return Err(EditError::Identifier);
+    }
+    let size = part.len() as usize;
+    let (value, kind) = match (&part.value, &def.ty) {
+        (Value::Text(text), _) => {
+            let raw = &bytes[part.range.start as usize..part.range.end as usize];
+            // Control characters would be lost: the new text replaces them all.
+            let shown = match encoding_of(raw, text, cp) {
+                Some(_) => text.clone(),
+                None => String::new(),
+            };
+            let fixed = matches!(def.len, Len::Fixed(_));
+            let max = if fixed { size } else { MAX_LENGTH };
+            (FieldValue::Text(shown), FieldKind::Text { max, fixed })
+        }
+        (Value::Unsigned(v), _) => {
+            let max = (1i128 << (8 * size)) - 1;
+            (
+                FieldValue::Number((*v).into()),
+                FieldKind::Number { min: 0, max },
+            )
+        }
+        (Value::Signed(v), _) => {
+            let half = 1i128 << (8 * size - 1);
+            let kind = FieldKind::Number {
+                min: -half,
+                max: half - 1,
+            };
+            (FieldValue::Number((*v).into()), kind)
+        }
+        (Value::Code { raw, .. }, FieldType::Code(codes)) => {
+            (FieldValue::Raw(*raw), FieldKind::Code { codes, size })
+        }
+        (Value::Bits { raw, .. }, FieldType::Bits(bits)) => {
+            (FieldValue::Raw(*raw), FieldKind::Bits { bits, size })
+        }
+        _ => return Err(EditError::Untyped),
+    };
+    Ok(Field { def, value, kind })
+}
+
+/// The encoding in which `raw` reads as `text`, as decoding found; `None` if it
+/// holds control characters, shown as dots.
+fn encoding_of(raw: &[u8], text: &str, cp: CodePage) -> Option<TextEncoding> {
+    let plain = |encoding: TextEncoding| {
+        let wide = encoding == TextEncoding::Utf16;
+        let chars = text::chars(raw, wide, |b| single_char(b, encoding)).map(|(c, _)| c);
+        chars.collect::<String>().trim_end() == text.trim_end()
+    };
+    let wide = text::is_wide(raw, false).then_some(TextEncoding::Utf16);
+    let single = [TextEncoding::Ebcdic(cp), TextEncoding::Ascii];
+    wide.into_iter().chain(single).find(|&e| plain(e))
+}
+
+/// The bytes of a new value, in place of `old` which read as `shown`.
+fn field_bytes(
+    field: &Field,
+    value: &FieldValue,
+    old: &[u8],
+    shown: &Value,
+    cp: CodePage,
+) -> Result<Vec<u8>, EditError> {
+    let sized = |n: i128, size: usize| n.to_be_bytes()[16 - size..].to_vec();
+    match (&field.kind, value) {
+        (&FieldKind::Text { max, fixed }, FieldValue::Text(text)) => {
+            let encoding = match shown {
+                Value::Text(shown) => encoding_of(old, shown, cp),
+                _ => None,
+            };
+            let encoding = encoding.unwrap_or(TextEncoding::Ebcdic(cp));
+            let wide = encoding == TextEncoding::Utf16;
+            let code = |c| encode(c, wide, encoding).ok_or(EditError::Unencodable(c));
+            let mut out = Vec::new();
+            for c in text.trim_end().chars() {
+                out.extend(code(c)?);
+            }
+            if out.len() > max {
+                return Err(EditError::TextTooLong { max });
+            }
+            let space = code(' ')?;
+            while fixed && out.len() + space.len() <= max {
+                out.extend(&space);
+            }
+            Ok(out)
+        }
+        (&FieldKind::Number { min, max }, &FieldValue::Number(n)) => {
+            if n < min || n > max {
+                return Err(EditError::OutOfRange { min, max });
+            }
+            Ok(sized(n, old.len()))
+        }
+        (&FieldKind::Code { size, .. } | &FieldKind::Bits { size, .. }, &FieldValue::Raw(raw)) => {
+            let max = (1i128 << (8 * size)) - 1;
+            if i128::from(raw) > max {
+                return Err(EditError::OutOfRange { min: 0, max });
+            }
+            Ok(sized(raw.into(), size))
+        }
+        _ => Err(EditError::Untyped),
+    }
+}
+
 /// Runs of text of a PTX on its own.
 fn runs<'a>(bytes: &'a [u8], record: &Record) -> Result<Runs<'a>, EditError> {
     let content = registry::sf_syntax(record.id).and_then(|s| s.content);
@@ -519,23 +1081,28 @@ fn runs<'a>(bytes: &'a [u8], record: &Record) -> Result<Runs<'a>, EditError> {
     Ok(Runs::new(bytes, SfLayout::compute(bytes, record).0.data))
 }
 
-/// Sets the length of the introducer (MO:DCA p. 20), and of the RDW if any, for a
-/// record whose data changed.
+/// Sets the length of the introducer (MO:DCA p. 20), and of the RDW if any, and
+/// reads the rest of the introducer, for a record whose bytes changed.
 fn with_lengths(mut bytes: Vec<u8>, record: &Record) -> Result<Edited, EditError> {
     let prefix = usize::from(record.prefix);
     let length = bytes.len() - prefix;
     if length > MAX_LENGTH {
         return Err(EditError::TooLong { length });
     }
-    bytes[prefix..prefix + 2].copy_from_slice(&(length as u16).to_be_bytes());
-    if prefix > RDW_LEN {
+    if prefix >= RDW_LEN {
         let total = bytes.len() as u16;
         bytes[..2].copy_from_slice(&total.to_be_bytes());
     }
-    let record = Record {
+    let mut record = Record {
         length: length as u16,
         ..*record
     };
+    if !record.is_line_data() {
+        bytes[prefix..prefix + 2].copy_from_slice(&(length as u16).to_be_bytes());
+        let introducer = &bytes[prefix..];
+        record.id = SfId([introducer[2], introducer[3], introducer[4]]);
+        record.flags = introducer[5];
+    }
     Ok(Edited { bytes, record })
 }
 
@@ -564,10 +1131,9 @@ fn encode(c: char, wide: bool, encoding: TextEncoding) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ebcdic::CodePage;
     use crate::testutil::{BDT as DOC, BPG, EDT, EPG, NOP, Padding, SfBuilder, ebcdic, rdw};
     use crate::text::tests::{AMI, cs, trn, trn_wide};
-    use crate::{AnomalyKind, decode_in, describe};
+    use crate::{AnomalyKind, describe};
 
     const CP: TextEncoding = TextEncoding::Ebcdic(CodePage::Cp500);
     const PTX: [u8; 3] = [0xD3, 0xEE, 0x9B];
@@ -782,6 +1348,203 @@ mod tests {
         assert_eq!(edits.undo(), None);
         assert!(edits.is_empty() && !edits.is_unsaved());
         assert_eq!(saved(&edits, &data, &index, 100), data);
+    }
+
+    #[test]
+    fn one_change_is_taken_back() {
+        let data = document();
+        let index = Index::build(&data);
+        let mut edits = Edits::default();
+        edits.set_text(&data, &index, 2, 0, "One", CP).unwrap();
+        edits.delete(1..4);
+        edits.set_text(&data, &index, 5, 0, "Two", CP).unwrap();
+        edits.delete(7..8);
+        assert_eq!(edits.len(), 3);
+        // Any record of the page brings it all back, with its text as changed.
+        assert_eq!(edits.restore(3), Some(1..4));
+        assert_eq!(
+            edits.changes(),
+            [Change::Edited(2), Change::Edited(5), Change::Deleted(7..8)]
+        );
+        assert_eq!(edits.restore(2), Some(2..3));
+        assert_eq!(edits.restore(2), None, "as in the file");
+        assert_eq!(edits.changes(), [Change::Edited(5), Change::Deleted(7..8)]);
+        // Undone like any other step.
+        assert_eq!(edits.undo(), Some(2));
+        assert_eq!(edits.undo(), Some(1));
+        assert!(edits.is_deleted(1) && edits.is_deleted(3));
+        edits.restore(2);
+        edits.restore(2);
+        edits.restore(5);
+        edits.restore(7);
+        assert!(edits.is_empty() && !edits.is_unsaved());
+        assert_eq!(saved(&edits, &data, &index, 100), data);
+        // Neighbours deleted apart come back apart.
+        edits.delete(2..3);
+        edits.delete(3..4);
+        assert_eq!(edits.changes(), [Change::Deleted(2..4)]);
+        edits.restore(3);
+        assert_eq!(edits.changes(), [Change::Deleted(2..3)]);
+    }
+
+    #[test]
+    fn bytes_change_with_the_record_length() {
+        let data = document();
+        let index = Index::build(&data);
+        let mut edits = Edits::default();
+        let mut record = edits.record(&data, &index, 2).unwrap();
+        let last = record.bytes.len();
+        // "P1" becomes "X1Y", its TRN one byte longer.
+        record.set_byte(last - 2, 0xE7).unwrap();
+        record.insert(last, 0xE8).unwrap();
+        record.set_byte(9 + 2, 5).unwrap();
+        assert_eq!(usize::from(record.record.length), last);
+        assert!(edits.replace(&data, &index, 2, record.clone()));
+        assert!(!edits.replace(&data, &index, 2, record.clone()), "same");
+        let out = saved(&edits, &data, &index, 10);
+        let copy = Index::build(&out);
+        assert!(copy.anomalies.is_empty());
+        let text = describe(&out, &copy.records, 2, CodePage::Cp500, 9);
+        assert_eq!(text.as_deref(), Some("X1Y"));
+        record.remove(last).unwrap();
+        assert_eq!(usize::from(record.record.length), last - 1);
+
+        // Computed, or needed to recognize the record.
+        for at in [0, 1, 2] {
+            assert_eq!(record.set_byte(at, 0), Err(EditError::Computed));
+        }
+        assert_eq!(record.set_byte(3, 0), Err(EditError::Unrecognizable));
+        assert_eq!(record.set_byte(last, 0), Err(EditError::Computed));
+        assert_eq!(record.insert(8, 0), Err(EditError::Computed));
+        assert_eq!(record.remove(8), Err(EditError::Computed));
+        // The type follows its bytes.
+        record.set_byte(4, 0xEE).unwrap();
+        record.set_byte(5, 0xEE).unwrap();
+        assert_eq!(record.record.id, SfId(NOP));
+    }
+
+    #[test]
+    fn lines_change_with_their_rdw() {
+        let mut data = rdw(&ebcdic("LINE 1"));
+        data.extend(rdw(&ebcdic("LINE 2")));
+        let index = Index::build_with(&data, crate::Envelope::Rdw);
+        let mut edits = Edits::default();
+        let mut line = edits.record(&data, &index, 0).unwrap();
+        line.insert(4, 0xC1).unwrap();
+        assert_eq!(line.bytes[..5], [0, 13, 0, 0, 0xC1]);
+        assert_eq!(line.set_byte(1, 9), Err(EditError::Computed));
+        assert_eq!(line.set_byte(4, 0x5A), Err(EditError::Unrecognizable));
+        edits.replace(&data, &index, 0, line);
+        let copy = Index::build_with(&saved(&edits, &data, &index, 9), crate::Envelope::Rdw);
+        assert!(copy.anomalies.is_empty());
+        assert_eq!(copy.records.len(), 2);
+    }
+
+    const CP500: CodePage = CodePage::Cp500;
+
+    /// Number of the part with this label in record `rec`.
+    fn part(data: &[u8], index: &Index, rec: usize, label: &str) -> usize {
+        let decoded = decode_in(data, &index.records, rec, CP500);
+        let flat = decoded.flatten();
+        flat.iter().position(|(_, p)| p.label == label).unwrap()
+    }
+
+    fn set_one(data: &[u8], label: &str, value: FieldValue) -> Result<Edits, EditError> {
+        let index = Index::build(data);
+        let mut edits = Edits::default();
+        let n = part(data, &index, 0, label);
+        edits.set_field(data, &index, 0, n, &value, CP500)?;
+        Ok(edits)
+    }
+
+    fn text(value: &str) -> FieldValue {
+        FieldValue::Text(value.to_owned())
+    }
+
+    #[test]
+    fn values_fit_their_fields() {
+        // IPS: a name, two signed offsets of 3 bytes.
+        let mut data = ebcdic("SEG1").to_vec();
+        data.extend([0, 0, 1, 0xFF, 0xFF, 0xFF]);
+        let data = SfBuilder::new([0xD3, 0xAF, 0x5F]).data(&data).build();
+        let index = Index::build(&data);
+        let edits = set_one(&data, "YpsOset", FieldValue::Number(-300)).unwrap();
+        assert_eq!(edits.edited(0).unwrap().bytes[20..], [0xFF, 0xFE, 0xD4]);
+        let range = EditError::OutOfRange {
+            min: -(1 << 23),
+            max: (1 << 23) - 1,
+        };
+        let too_far = set_one(&data, "YpsOset", FieldValue::Number(1 << 23));
+        assert_eq!(too_far.unwrap_err(), range);
+        let edits = set_one(&data, "PsegName", text("S2")).unwrap();
+        assert_eq!(edits.edited(0).unwrap().bytes[9..17], ebcdic("S2"));
+        let error = set_one(&data, "PsegName", text("TOO LONG 1")).unwrap_err();
+        assert_eq!(error, EditError::TextTooLong { max: 8 });
+        assert_eq!(
+            set_one(&data, "PsegName", text("€")).unwrap_err(),
+            EditError::Unencodable('€')
+        );
+        // The introducer is set from the record.
+        let field = Edits::default().field(&data, &index, 0, 2, CP500);
+        assert_eq!(field, Err(EditError::Untyped));
+    }
+
+    #[test]
+    fn lengths_follow_in_triplets_and_groups() {
+        // MCF: a group of an FQN and a local ID.
+        let mut triplet = vec![12, 0x02, 0x84, 0];
+        triplet.extend(ebcdic("C0H200"));
+        let mut group = vec![0, 2 + 12 + 4];
+        group.extend(triplet);
+        group.extend([4, 0x24, 5, 1]);
+        let data = SfBuilder::new([0xD3, 0xAB, 0x8A]).data(&group).build();
+        let edits = set_one(&data, "FQName", text("LONGERNAME")).unwrap();
+        let bytes = &edits.edited(0).unwrap().bytes;
+        assert_eq!(bytes[9..13], [0, 20, 14, 0x02]);
+        assert_eq!(bytes.len(), data.len() + 2);
+        assert_eq!(bytes[1..3], [0, (data.len() + 1) as u8]);
+        let error = set_one(&data, "FQName", text(&"A".repeat(300))).unwrap_err();
+        assert_eq!(error, EditError::TextTooLong { max: 250 });
+        for (label, error) in [
+            ("Tlength", EditError::Length),
+            ("RGLength", EditError::Length),
+            ("Tid", EditError::Identifier),
+        ] {
+            let index = Index::build(&data);
+            let n = part(&data, &index, 0, label);
+            let field = Edits::default().field(&data, &index, 0, n, CP500);
+            assert_eq!(field, Err(error));
+        }
+    }
+
+    #[test]
+    fn begin_and_end_are_renamed_together() {
+        let data = document();
+        let index = Index::build(&data);
+        let mut edits = Edits::default();
+        let n = part(&data, &index, 1, "PageName");
+        // From the End as well as from the Begin.
+        for (rec, name) in [(1, "NEW"), (3, "NEWER")] {
+            assert_eq!(
+                edits.set_field(&data, &index, rec, n, &text(name), CP500),
+                Ok(true)
+            );
+            assert_eq!(edits.name(&data, &index, 1), Some(ebcdic(name)));
+            assert_eq!(edits.edited(3).unwrap().bytes[9..17], ebcdic(name));
+        }
+        assert_eq!(edits.len(), 2);
+        edits.undo();
+        assert_eq!(edits.name(&data, &index, 1), Some(ebcdic("NEW")));
+        edits.undo();
+        assert!(edits.is_empty());
+        // An End named otherwise is left as it is.
+        let mut data = SfBuilder::new(BPG).data(&ebcdic("P1")).build();
+        data.extend(SfBuilder::new(EPG).data(&[0xFF; 8]).build());
+        let index = Index::build(&data);
+        edits
+            .set_field(&data, &index, 0, n, &text("P2"), CP500)
+            .unwrap();
+        assert!(edits.edited(1).is_none());
     }
 
     #[test]

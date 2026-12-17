@@ -6,7 +6,6 @@ use std::{borrow::Cow, ops::Range};
 use crate::view::{TextScroll, scroll_indicator};
 use afpeek_core::{
     CodePage, Decoded, Part, PartDef, Record, Role, Value, decode_in,
-    edit::Edited,
     registry::{
         Spec, SpecDoc, goca,
         syntax::{INTRODUCER_SPEC, PADDING_SPEC},
@@ -51,6 +50,14 @@ impl TextColumn {
         }
     }
 
+    /// The byte reading as `c`, if any.
+    pub fn encode(self, c: char) -> Option<u8> {
+        match self {
+            TextColumn::Ebcdic(cp) => cp.encode(c),
+            TextColumn::Ascii => u8::try_from(c).ok().filter(u8::is_ascii),
+        }
+    }
+
     /// Printable character for `byte`, `·` otherwise.
     fn char(self, byte: u8) -> char {
         let c = match self {
@@ -76,8 +83,9 @@ pub struct Detail {
     pub seen: usize,
     pub decoded: Decoded,
     range: Range<u64>,
-    /// The record as changed, when it was: what is decoded is then at offset 0 of
-    /// these bytes, and shown from `base`, where the record is in the file.
+    /// The record as changed, when it was, and what decoding it needs: offsets are
+    /// then in these bytes, and shown from `base` (which wraps below 0) so that the
+    /// record is where it is in the file.
     edited: Option<Vec<u8>>,
     base: u64,
     leaves: Vec<Leaf>,
@@ -96,20 +104,23 @@ pub struct Detail {
 
 impl Detail {
     /// Decodes `records[rec]`, with its neighbours for data split over records.
-    /// `edited` replaces the record, if it was changed.
+    /// `edited` stands for the record, if it was changed: bytes, the records in
+    /// them, and which one it is ([`Edits::in_context`](afpeek_core::Edits)).
     pub fn new(
         data: &[u8],
         records: &[Record],
         rec: usize,
-        edited: Option<&Edited>,
+        edited: Option<(Vec<u8>, Vec<Record>, usize)>,
         cp: CodePage,
     ) -> Self {
         let seen = records.len();
-        let base = edited.map_or(0, |_| records[rec].offset);
         let index = rec;
-        let (data, records, rec) = match edited {
-            Some(e) => (&e.bytes[..], std::slice::from_ref(&e.record), 0),
-            None => (data, records, rec),
+        let (data, records, rec, base) = match &edited {
+            Some((bytes, around, at)) => {
+                let base = records[rec].offset.wrapping_sub(around[*at].offset);
+                (&bytes[..], &around[..], *at, base)
+            }
+            None => (data, records, rec, 0),
         };
         let record = &records[rec];
         let decoded = decode_in(data, records, rec, cp);
@@ -128,7 +139,7 @@ impl Detail {
             seen,
             decoded,
             range,
-            edited: edited.map(|e| e.bytes.clone()),
+            edited: edited.map(|(bytes, ..)| bytes),
             base,
             leaves,
             selected: 0,
@@ -145,7 +156,7 @@ impl Detail {
 
     /// The cursor's offset in the file.
     pub fn position(&self) -> u64 {
-        self.base + self.cursor
+        self.base.wrapping_add(self.cursor)
     }
 
     /// The cursor's offset in the record.
@@ -155,7 +166,12 @@ impl Detail {
 
     /// Moves the cursor to an offset in the file.
     pub fn go_to(&mut self, offset: u64) {
-        self.set_cursor(offset.saturating_sub(self.base));
+        self.set_cursor(offset.wrapping_sub(self.base));
+    }
+
+    /// Moves the cursor to an offset in the record.
+    pub fn go_to_byte(&mut self, at: u64) {
+        self.set_cursor(self.range.start + at);
     }
 
     fn len(&self) -> usize {
@@ -283,8 +299,9 @@ impl Detail {
         row: Range<u64>,
         selected: &Range<u64>,
     ) -> Line<'static> {
-        let mut spans =
-            vec![Span::from(format!("{:>10X}  ", self.base + row.start)).fg(Color::DarkGray)];
+        let mut spans = vec![
+            Span::from(format!("{:>10X}  ", self.base.wrapping_add(row.start))).fg(Color::DarkGray),
+        ];
         let mut text = Vec::new();
         for off in row.clone() {
             let byte = data[off as usize];
@@ -412,8 +429,8 @@ impl Detail {
             Span::from(part.label.to_string()).bold(),
             Span::from(format!(
                 "  {:X}–{:X}, {size}",
-                self.base + part.range.start,
-                self.base + part.range.end.saturating_sub(1)
+                self.base.wrapping_add(part.range.start),
+                self.base.wrapping_add(part.range.end.saturating_sub(1))
             ))
             .fg(Color::DarkGray),
         ])];
@@ -502,7 +519,12 @@ impl Detail {
         }
         for a in &self.decoded.anomalies {
             lines.push(
-                Line::from(format!("! {:X} {}", self.base + a.offset, a.kind)).fg(Color::Red),
+                Line::from(format!(
+                    "! {:X} {}",
+                    self.base.wrapping_add(a.offset),
+                    a.kind
+                ))
+                .fg(Color::Red),
             );
         }
         lines

@@ -53,7 +53,7 @@ impl Input {
     }
 
     /// The part around the cursor fitting in `width`, the cursor inverted.
-    fn line(&self, width: usize) -> Line<'static> {
+    pub fn line(&self, width: usize) -> Line<'static> {
         let start = (self.cursor + 1).saturating_sub(width.max(1));
         let shown = |range: &[char]| range.iter().map(|&c| printable(c)).collect::<String>();
         let end = (start + width).min(self.chars.len());
