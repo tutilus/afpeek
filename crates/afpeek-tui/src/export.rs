@@ -1,12 +1,14 @@
-//! Extraction from the UI: the menu of what can be written, and the copy in
-//! progress, a slice per loop iteration.
+//! Files written from the UI, a slice per loop iteration: an extraction, with the
+//! menu of what can be extracted, or the file with its pending changes.
 
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
 };
 
-use afpeek_core::{CodePage, Extraction, Format, Index, NodeId, Progress, extract::base_name};
+use afpeek_core::{
+    CodePage, Edits, Extraction, Format, Index, NodeId, Progress, edit::Save, extract::base_name,
+};
 use anyhow::{Context, Result, bail};
 
 /// A node and the format it can be written in.
@@ -69,38 +71,67 @@ pub fn proposed_path(
 pub struct Export {
     pub path: PathBuf,
     file: File,
-    extraction: Extraction,
+    work: Work,
+}
+
+#[derive(Debug)]
+enum Work {
+    Extraction(Extraction),
+    Save(Save),
+}
+
+/// Creates the file; never over an existing one, which may be the source.
+fn create(path: &str) -> Result<(PathBuf, File)> {
+    if path.trim().is_empty() {
+        bail!("no file name");
+    }
+    let path = PathBuf::from(path.trim());
+    let file = File::create_new(&path).with_context(|| path.display().to_string())?;
+    Ok((path, file))
 }
 
 impl Export {
-    /// Creates the file; never over an existing one, which may be the source.
     pub fn new(path: &str, index: &Index, (node, format): Choice, cp: CodePage) -> Result<Self> {
-        if path.trim().is_empty() {
-            bail!("no file name");
-        }
         let extraction = Extraction::new(index, node, format, cp)
             .context("its end is not indexed yet, try again later")?;
-        let path = PathBuf::from(path.trim());
-        let file = File::create_new(&path).with_context(|| path.display().to_string())?;
-        Ok(Self {
-            path,
-            file,
-            extraction,
-        })
+        let (path, file) = create(path)?;
+        let work = Work::Extraction(extraction);
+        Ok(Self { path, file, work })
+    }
+
+    /// The whole file, with the changes made so far.
+    pub fn save(path: &str, data: &[u8], index: &Index, edits: &Edits) -> Result<Self> {
+        let (path, file) = create(path)?;
+        let work = Work::Save(edits.save(data, index));
+        Ok(Self { path, file, work })
+    }
+
+    /// What was saved, as an [`Edits::revision`].
+    pub fn revision(&self) -> Option<u64> {
+        match &self.work {
+            Work::Save(save) => Some(save.revision),
+            Work::Extraction(_) => None,
+        }
     }
 
     pub fn progress(&self) -> Progress {
-        self.extraction.progress()
+        match &self.work {
+            Work::Extraction(e) => e.progress(),
+            Work::Save(s) => s.progress(),
+        }
     }
 
     pub fn missing_end(&self) -> bool {
-        self.extraction.missing_end
+        matches!(&self.work, Work::Extraction(e) if e.missing_end)
     }
 
     /// Writes one more slice.
     pub fn advance(&mut self, data: &[u8], index: &Index, budget: usize) -> Result<Progress> {
         let mut out = std::io::BufWriter::new(&self.file);
-        let progress = self.extraction.advance(data, index, budget, &mut out)?;
+        let progress = match &mut self.work {
+            Work::Extraction(e) => e.advance(data, index, budget, &mut out)?,
+            Work::Save(s) => s.advance(data, budget, &mut out)?,
+        };
         std::io::Write::flush(&mut out)?;
         Ok(progress)
     }

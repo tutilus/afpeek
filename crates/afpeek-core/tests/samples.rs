@@ -3,9 +3,9 @@
 use std::path::PathBuf;
 
 use afpeek_core::{
-    AfpFile, AnomalyKind, CodePage, Counts, Decoded, Envelope, Extraction, Format, Hit, Index,
-    IndexBuilder, Query, Role, Searcher, SfId, SfLayout, Tree, decode_in, describe, ebcdic,
-    envelope,
+    AfpFile, AnomalyKind, CodePage, Counts, Decoded, Edits, Envelope, Extraction, Format, Hit,
+    Index, IndexBuilder, Query, Role, Searcher, SfId, SfLayout, TextEncoding, Tree, decode_in,
+    describe, ebcdic, envelope,
     registry::{self, SfType},
     search::SearchOptions,
 };
@@ -968,4 +968,101 @@ fn text_extracts_by_page() {
     let document = text(node(&index.tree, "BDT", "DOC00001"));
     let expected: Vec<_> = pages.iter().map(|&p| text(p)).collect();
     assert_eq!(document, expected.join("\n"));
+}
+
+#[test]
+fn every_text_of_the_sample_can_be_replaced() {
+    let encoding = TextEncoding::Ebcdic(CodePage::Cp500);
+    for sample_name in ["sample.afp", "sample-rdw.afp"] {
+        let file = sample(sample_name);
+        let data = file.bytes();
+        let index = Index::build(data);
+        let mut edits = Edits::default();
+        let mut expected = Vec::new();
+        for rec in 0..index.records.len() as u32 {
+            let Ok(fragments) = edits.fragments(data, &index, rec, encoding) else {
+                continue;
+            };
+            // One character more in each, the last first as one may become several.
+            for (n, f) in fragments.iter().enumerate().rev() {
+                assert_eq!(f.limit, None, "{}", f.text);
+                let text = format!("{}x", f.text);
+                assert_eq!(
+                    edits.set_text(data, &index, rec, n, &text, encoding),
+                    Ok(true)
+                );
+            }
+            expected.push(
+                fragments
+                    .iter()
+                    .map(|f| format!("{}x", f.text))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let mut save = edits.save(data, &index);
+        let mut out = Vec::new();
+        while !save.advance(data, 50_000, &mut out).unwrap().is_complete() {}
+        let copy = Index::build(&out);
+        assert!(copy.anomalies.is_empty(), "{:?}", copy.anomalies);
+        assert_eq!(copy.records.len(), index.records.len());
+        assert!(
+            decode_all(&out, &copy)
+                .iter()
+                .all(|d| d.anomalies.is_empty())
+        );
+        let none = Edits::default();
+        let texts: Vec<Vec<String>> = (0..copy.records.len() as u32)
+            .filter_map(|r| none.fragments(&out, &copy, r, encoding).ok())
+            .map(|f| f.into_iter().map(|f| f.text).collect())
+            .collect();
+        assert_eq!(texts, expected);
+    }
+}
+
+#[test]
+fn deleting_warns_about_references_and_the_index() {
+    let file = sample("sample-formmap.afp");
+    let data = file.bytes();
+    let index = Index::build(data);
+    let mut edits = Edits::default();
+    let begin = |index: &Index, acronym: &str, name: &str| {
+        index.tree.node(node(&index.tree, acronym, name)).begin
+    };
+    let overlay = edits
+        .deletion(&index, begin(&index, "BRS", "O1SAMPLE"))
+        .unwrap();
+    let by = edits.reference_to(data, &index, &overlay).unwrap();
+    assert_eq!(
+        registry::sf(index.records[by as usize].id).unwrap().acronym,
+        "MMO"
+    );
+    // Medium maps are named by IMMs.
+    let medium_map = edits
+        .deletion(&index, begin(&index, "BMM", "M1INVOIC"))
+        .unwrap();
+    let by = edits.reference_to(data, &index, &medium_map).unwrap();
+    assert_eq!(
+        registry::sf(index.records[by as usize].id).unwrap().acronym,
+        "IMM"
+    );
+    let page = edits
+        .deletion(&index, begin(&index, "BPG", "PGN00002"))
+        .unwrap();
+    assert_eq!(edits.reference_to(data, &index, &page), None);
+    edits.delete(page);
+    assert!(!edits.breaks_index(&index), "no index in this file");
+
+    let file = sample("sample-index.afp");
+    let index = Index::build(file.bytes());
+    let mut edits = Edits::default();
+    let page = edits
+        .deletion(&index, begin(&index, "BPG", "PGN00002"))
+        .unwrap();
+    edits.delete(page);
+    assert!(edits.breaks_index(&index));
+    let document_index = edits
+        .deletion(&index, begin(&index, "BDI", "INDEX001"))
+        .unwrap();
+    edits.delete(document_index);
+    assert!(!edits.breaks_index(&index));
 }

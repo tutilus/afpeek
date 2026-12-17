@@ -30,6 +30,7 @@ afpeek-core
 │   ├── goca    GOCA segments and drawing orders, across GADs; GDD parameters
 │   └── bcoca   BCOCA symbol descriptor and symbol data, with special functions
 ├── describe    describe(): one line saying what a record holds
+├── edit        Edits, Save: pending changes and writing the file with them
 ├── extract     Extraction, Format: writing a part of the file on its own
 ├── search      Query, Searcher, Hit, TextEncoding
 ├── summary     Summary, Counts: what the file holds, counted while indexing
@@ -288,6 +289,14 @@ impl Decoded { pub fn flatten(&self); pub fn leaves(&self); }
 
 A page as a `Document` takes the resource groups before its BDT, then, in its document and page groups, what comes before it except other pages, groups and links; of the Invoke Medium Maps, only the one in effect, even when an earlier group holds it. The document index is dropped, its offsets being those of the whole document. Resources are all kept, used or not.
 
+### edit: pending changes
+
+`Edits` holds steps (a range of records deleted, a record replaced by new bytes), undone one by one, and the result: disjoint deleted ranges and replaced records. The file is never modified. `edited(rec)` gives a changed record on its own (its bytes, and a `Record` at offset 0), which `decode` and `describe` read like a one-record file. `save` lists patches by offset, and `Save::advance(data, budget, out)` copies the file with them, bytes outside records included.
+
+- `deletion(index, rec)` widens a Begin or an End to its whole element; `reference_to` finds a reference kept to a resource or medium map deleted; `breaks_index` tells when a document index no longer holds.
+- `fragments` gives the runs of characters of a PTX (`text::Runs`, whose `Holder` tells what holds each), `set_text` replaces one: a TRN is cut in chained ones past 253 bytes (PTOCA p. 115), then the introducer and RDW lengths are set. Text of a glyph layout chain is refused, as glyph IDs are presented instead (p. 122), and that following a lone UCT keeps its length.
+- Since encodings are guessed from bytes, the record is read again after a change, which is refused if the text is not the one typed.
+
 ### search: incremental search
 
 ```rust
@@ -363,7 +372,7 @@ view = "overview"       # overview, navigate, inspect: view at startup
 - **Segmented fields** (flag bit 2, MO:DCA ch. 3 p. 24): one parameter spread over consecutive structured fields. The index flags them; reassembly comes with the OCA decoders that need it.
 - **More OCA decoders** (after PTOCA, IOCA, GOCA and BCOCA; FOCA fonts are structured fields): submodules of `decode`, selected by `SfSyntax::content`. They also produce `Part`s, so they show up as boxes with no extra UI code. The descriptors (PTD, IDD, GDD) carry OCA data too.
 - **Text encoding from fonts**: PTOCA code points follow the active coded font (SCFL local ID, mapped by the MCF to a code page, possibly double-byte or Unicode). Resolving it needs the page's environment, so it waits until the decoder can see beyond the record.
-- **Editing** (step 13): the mmap is never modified. Changes will be a list of replacements overlaid on the file, checked against each field's constraints, and a writer will recompute the lengths that enclose them.
+- **Editing other fields** (step 13): values checked against each field's constraints, through the same `Edits`.
 - **Rendering**: a separate crate, `afpeek-render`, because of its heavy dependencies: blocks first (step 15), whole pages later.
 
 ## Tests
@@ -413,7 +422,9 @@ Versions follow [Semantic Versioning](https://semver.org) and are driven by [rel
    4. ~~**Line Data**: page definitions, data maps (LND, RCD, XMD), conditional processing, and their triplets (`registry::linedata`); `sample-pagedef.afp`.~~ Done. The content of FNG and the name map of FNN stay raw: they belong with showing characters (step 15).
 13. **Extraction and editing** (before the CLI, which will use them):
    1. ~~**Extraction**: a page, page group or resource, the content of an object container, text (`extract`); `x` in the TUI.~~ Done. All inline resources are kept: keeping only those used waits for the Resources tab.
-   2. **Editing**: edits go through the decoded structure, never as blind bytes. Each field is edited according to its definition and the constraints the references give it: type, length, range of values, documented codes and bits, reserved fields kept at zero, mandatory fields kept; triplets and repeating groups according to their syntax. A value breaking a constraint is refused, or kept as an anomaly when the user forces it. Adding or removing data (a triplet, a group, text) changes the sizes that hold it: the writer recomputes the record's length in its introducer, and the lengths and counts that enclose the change (triplet length, repeating group length, control sequence and self-defining field lengths, RDW), within the maximum the references set. Edits are replacements overlaid on the file, which is never modified: the result is written to a new file. Prerequisite: the registry carries each field's range (the Range column of the syntax tables, not transcribed yet) and which field holds the length or count of which part.
+   2. ~~**Pending changes**: deletion of records and elements, undo, saving to a new file, with warnings on dangling references and document indexes (`edit`).~~ Done.
+   3. ~~**Text of PTX records**: `e` in the TUI lists the pieces of text and changes one at a time.~~ Done. Moving what follows, or keeping a right alignment, needs the font metrics.
+   4. **Other fields**: edits go through the decoded structure, never as blind bytes. Each field is edited according to its definition and the constraints the references give it: type, length, range of values, documented codes and bits, reserved fields kept at zero, mandatory fields kept; triplets and repeating groups according to their syntax. A value breaking a constraint is refused, or kept as an anomaly when the user forces it. Adding or removing data (a triplet, a group, text) changes the sizes that hold it: the writer recomputes the record's length in its introducer, and the lengths and counts that enclose the change (triplet length, repeating group length, control sequence and self-defining field lengths, RDW), within the maximum the references set. Edits are replacements overlaid on the file, which is never modified: the result is written to a new file. Prerequisite: the registry carries each field's range (the Range column of the syntax tables, not transcribed yet) and which field holds the length or count of which part.
 14. **CLI** (`afpeek-cli`): index, tree, decode, search and extract from the command line, with the shared query syntax and configuration.
 15. **Visualizing blocks**: some blocks shown as what they draw, rather than as bytes: images (IOCA), graphics (GOCA), bar codes (BCOCA), font characters (FOCA), in a panel or exported to a file. In `afpeek-render`, because of its dependencies.
 
