@@ -3,8 +3,9 @@
 use std::path::PathBuf;
 
 use afpeek_core::{
-    AfpFile, AnomalyKind, CodePage, Counts, Decoded, Envelope, Hit, Index, IndexBuilder, Query,
-    Role, Searcher, SfId, SfLayout, Tree, decode_in, describe, ebcdic, envelope,
+    AfpFile, AnomalyKind, CodePage, Counts, Decoded, Envelope, Extraction, Format, Hit, Index,
+    IndexBuilder, Query, Role, Searcher, SfId, SfLayout, Tree, decode_in, describe, ebcdic,
+    envelope,
     registry::{self, SfType},
     search::SearchOptions,
 };
@@ -866,4 +867,105 @@ fn index_sample_points_at_its_pages() {
         let record = tree.node(node).begin - tree.node(document).begin;
         assert_eq!(number(d, "SFOff"), u64::from(record));
     }
+}
+
+/// The first node with this acronym and name.
+fn node(tree: &Tree, wanted: &str, named: &str) -> u32 {
+    let mut ids = 0..tree.len() as u32;
+    ids.find(|&id| acronym(tree, id) == wanted && name(tree, id) == named)
+        .unwrap()
+}
+
+fn extract(data: &[u8], index: &Index, node: u32, format: Format) -> Vec<u8> {
+    let mut extraction = Extraction::new(index, node, format, CodePage::Cp500).unwrap();
+    assert!(!extraction.missing_end);
+    let mut out = Vec::new();
+    while !extraction
+        .advance(data, index, 10_000, &mut out)
+        .unwrap()
+        .is_complete()
+    {}
+    out
+}
+
+#[test]
+fn pages_extract_as_documents() {
+    for sample_name in ["sample.afp", "sample-rdw.afp", "sample-index.afp"] {
+        let file = sample(sample_name);
+        let data = file.bytes();
+        let index = Index::build(data);
+        for &page in index.tree.pages() {
+            let out = extract(data, &index, page, Format::Document);
+            // A clean file in the same envelope, holding the resources and this page.
+            assert_eq!(envelope::detect(&out), envelope::detect(data));
+            let copy = Index::build(&out);
+            assert!(copy.anomalies.is_empty(), "{:?}", copy.anomalies);
+            assert_eq!(page_names(&copy.tree), [name(&index.tree, page)]);
+            assert_eq!(count(&copy, "BRG"), 1);
+            assert_eq!(count(&copy, "BDI"), 0);
+            assert_eq!(count(&copy, "IMM"), 1);
+            let bytes = |index: &Index, data: &[u8], node: u32| {
+                let n = index.tree.node(node);
+                let start = index.records[n.begin as usize].offset as usize;
+                let end = index.records[n.last.unwrap() as usize].end() as usize;
+                data[start..end].to_vec()
+            };
+            let copied = copy.tree.pages()[0];
+            assert_eq!(bytes(&copy, &out, copied), bytes(&index, data, page));
+        }
+    }
+}
+
+#[test]
+fn resources_and_contents_extract() {
+    let file = sample("sample-formmap.afp");
+    let data = file.bytes();
+    let index = Index::build(data);
+    let tree = &index.tree;
+    let form_map = node(tree, "BRS", "F1SAMPLE");
+    assert_eq!(
+        Format::of(&index, form_map),
+        [Format::Resource, Format::Records]
+    );
+    let out = extract(data, &index, form_map, Format::Resource);
+    let copy = Index::build(&out);
+    assert!(copy.anomalies.is_empty());
+    let ends = [copy.records[0], *copy.records.last().unwrap()];
+    let ends = ends.map(|r| registry::sf(r.id).unwrap().acronym);
+    assert_eq!(ends, ["BFM", "EFM"]);
+
+    // The embedded font, whole: as long as its table directory says.
+    let font = node(tree, "BRS", "RES00002");
+    assert_eq!(Format::of(&index, font)[0], Format::Content);
+    assert_eq!(Format::Content.extension(data, &index, font), "ttf");
+    let ttf = extract(data, &index, font, Format::Content);
+    let u32_at = |at: usize| u32::from_be_bytes(ttf[at..at + 4].try_into().unwrap()) as usize;
+    let tables = usize::from(u16::from_be_bytes([ttf[4], ttf[5]]));
+    let end = (0..tables).map(|t| u32_at(12 + 16 * t + 8) + u32_at(12 + 16 * t + 12));
+    let end = end.max().unwrap();
+    assert!((end..end + 4).contains(&ttf.len()), "{end} {}", ttf.len());
+
+    // A BRS without a container has no content.
+    let overlay = node(tree, "BRS", "O1SAMPLE");
+    assert!(!Format::of(&index, overlay).contains(&Format::Content));
+}
+
+#[test]
+fn text_extracts_by_page() {
+    let file = sample("sample.afp");
+    let data = file.bytes();
+    let index = Index::build(data);
+    let text = |node| String::from_utf8(extract(data, &index, node, Format::Text)).unwrap();
+    let pages = index.tree.pages();
+    let first = text(pages[0]);
+    assert!(
+        first.contains("Jane Doe\n12 Example Street\n75000 Paris\n"),
+        "{first}"
+    );
+    // UTF-16BE, letter by letter.
+    assert!(text(pages[3]).contains("Embedded TrueType font: DejaVu Sans — àéîõü €\n"));
+    // Pages follow each other, a blank line between them.
+    let document = text(node(&index.tree, "BDT", "DOC00001"));
+    let expected: Vec<_> = pages.iter().map(|&p| text(p)).collect();
+    assert_eq!(document, expected.join("\n"));
 }

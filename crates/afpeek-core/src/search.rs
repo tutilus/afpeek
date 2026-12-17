@@ -436,7 +436,7 @@ impl Hit {
                 let from = first.saturating_sub(around as usize);
                 let to = (last + around as usize).min(glyphs.len());
                 // Drawn in one go, so that gaps at the match's ends show.
-                let upto = |end: usize| text::line(&glyphs[from..end]);
+                let upto = |end: usize| text::line(&glyphs[from..end], text::ON_ONE_LINE);
                 let (before, matched, after) = (upto(first), upto(last), upto(to));
                 Some(Context {
                     matched: matched[before.len()..].to_owned(),

@@ -6,6 +6,7 @@
 mod complete;
 mod config;
 mod detail;
+mod export;
 mod list;
 mod rows;
 mod tree_view;
@@ -30,6 +31,7 @@ use complete::Completion;
 use config::{Args, Config};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use detail::{Detail, TextColumn};
+use export::{Choice, Export, Menu};
 use list::ListTab;
 use ratatui::{
     DefaultTerminal, Frame,
@@ -51,6 +53,8 @@ const CHUNK_BYTES: usize = 16 << 20;
 const MATCH_CONTEXT: usize = 16;
 /// List width below which lines hold less.
 const COMPACT: u16 = 80;
+/// Bytes extracted per UI loop iteration.
+const EXPORT_BYTES: usize = 16 << 20;
 /// Bytes searched per UI loop iteration: a few milliseconds.
 const SEARCH_BYTES: usize = 32 << 20;
 
@@ -119,6 +123,8 @@ fn index_in_background(
 enum PromptKind {
     Page,
     Search,
+    /// File to extract this to.
+    Extract(Choice),
 }
 
 struct Search<'a> {
@@ -188,6 +194,9 @@ struct App<'a> {
     prompt: Option<(PromptKind, String)>,
     /// Type shown in the search prompt by Tab.
     completion: Option<Completion>,
+    /// What to extract (`x`).
+    menu: Option<Menu>,
+    export: Option<Export>,
     search: Option<Search<'a>>,
     message: Option<String>,
 }
@@ -225,6 +234,8 @@ impl<'a> App<'a> {
             detail: None,
             prompt: None,
             completion: None,
+            menu: None,
+            export: None,
             search: None,
             message: None,
         }
@@ -250,11 +261,14 @@ impl<'a> App<'a> {
                 }
             }
             self.advance_search();
+            self.advance_export();
             terminal.draw(|frame| self.draw(frame))?;
 
             // Poll often while indexing or searching, to refresh the screen.
             let searching = self.search.as_ref().is_some_and(|s| !s.is_complete());
-            let ms = if self.progress.is_complete() && !searching {
+            let ms = if self.export.is_some() {
+                0
+            } else if self.progress.is_complete() && !searching {
                 1000
             } else {
                 50
@@ -285,8 +299,20 @@ impl<'a> App<'a> {
             self.prompt_key(code);
             return true;
         }
+        if self.menu.is_some() {
+            self.menu_key(code);
+            return true;
+        }
+        if self.export.is_some() && matches!(code, KeyCode::Esc | KeyCode::Char('q')) {
+            // `q` stops the extraction before quitting, not to leave half a file.
+            let path = self.export.take().map(Export::cancel);
+            let path = path.unwrap_or_default();
+            self.message = Some(format!("Canceled, {} removed", path.display()));
+            return true;
+        }
         match code {
             KeyCode::Char('q') => return false,
+            KeyCode::Char('x') => self.open_menu(),
             KeyCode::Esc => self.back(),
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char('z') => self.zoom = !self.zoom,
@@ -665,6 +691,7 @@ impl<'a> App<'a> {
                 input.push(c)
             }
             (KeyCode::Char(c), PromptKind::Search) if input.len() < 256 => input.push(c),
+            (KeyCode::Char(c), PromptKind::Extract(_)) if input.len() < 4096 => input.push(c),
             (KeyCode::Backspace, _) => {
                 input.pop();
             }
@@ -674,11 +701,83 @@ impl<'a> App<'a> {
                 match kind {
                     PromptKind::Page => self.go_to_page(input.parse().unwrap_or(0)),
                     PromptKind::Search => self.start_search(input),
+                    PromptKind::Extract(choice) => self.start_export(input, choice),
                 }
             }
             (KeyCode::Esc, _) => self.prompt = None,
             _ => {}
         }
+    }
+
+    /// `x`: what can be extracted from the selected node and those holding it.
+    fn open_menu(&mut self) {
+        if self.export.is_some() {
+            self.message = Some("Already extracting (Esc to cancel)".into());
+            return;
+        }
+        let node = self.current_record().and_then(|r| self.tree().node_of(r));
+        self.menu = node.and_then(|n| Menu::new(&self.index, n));
+        if self.menu.is_none() {
+            self.message = Some("Nothing to extract here".into());
+        }
+    }
+
+    fn menu_key(&mut self, code: KeyCode) {
+        let Some(menu) = &mut self.menu else { return };
+        match code {
+            KeyCode::Enter => {
+                let choice = menu.current();
+                let path =
+                    export::proposed_path(&self.path, self.data, &self.index, choice, self.cp);
+                self.menu = None;
+                self.prompt = Some((PromptKind::Extract(choice), path));
+            }
+            KeyCode::Esc | KeyCode::Char('x' | 'q') => self.menu = None,
+            code => {
+                if let Some(i) = list::step(code, Some(menu.selected), menu.choices.len()) {
+                    menu.selected = i;
+                }
+            }
+        }
+    }
+
+    fn start_export(&mut self, path: String, choice: Choice) {
+        match Export::new(&path, &self.index, choice, self.cp) {
+            Ok(export) => self.export = Some(export),
+            Err(e) => {
+                // The prompt stays, to change the name.
+                self.message = Some(format!("{e:#}"));
+                self.prompt = Some((PromptKind::Extract(choice), path));
+            }
+        }
+    }
+
+    /// Writes one more slice of the extraction.
+    fn advance_export(&mut self) {
+        let Some(export) = &mut self.export else {
+            return;
+        };
+        let done = export.advance(self.data, &self.index, EXPORT_BYTES);
+        let Some(export) = self
+            .export
+            .take_if(|_| !matches!(&done, Ok(p) if !p.is_complete()))
+        else {
+            return;
+        };
+        self.message = Some(match done {
+            Ok(_) => {
+                let note = match export.missing_end() {
+                    true => "; an End is missing, as in this file",
+                    false => "",
+                };
+                let size = size_text(export.written());
+                format!("Wrote {} ({size}){note}", export.path.display())
+            }
+            Err(e) => {
+                let path = export.cancel();
+                format!("Not extracted: {}: {e:#}", path.display())
+            }
+        });
     }
 
     /// Puts the next type fitting the `sf:` search in the prompt, or the previous one.
@@ -867,7 +966,21 @@ impl<'a> App<'a> {
                     Span::from(format!("  {hint}")).fg(Color::DarkGray),
                 ]);
             }
+            Some((PromptKind::Extract(_), input)) => {
+                let hint = match &self.message {
+                    Some(error) => Span::from(format!("  {error}")).fg(Color::Red),
+                    None => Span::from("  Enter: write  Esc: cancel").fg(Color::DarkGray),
+                };
+                let prompt = Span::from(format!("Extract to: {input}▏")).bold();
+                return Line::from(vec![prompt, hint]);
+            }
             None => {}
+        }
+        if let Some(export) = &self.export {
+            let done = export.progress().ratio() * 100.0;
+            let path = export.path.display();
+            return Line::from(format!("Extracting {done:.0}% to {path}  (Esc to cancel)"))
+                .fg(Color::Yellow);
         }
         if let Some(message) = &self.message {
             return Line::from(message.clone()).fg(Color::Yellow);
@@ -963,6 +1076,9 @@ impl<'a> App<'a> {
             let records = &self.index.summary.records;
             complete::draw(frame, main, &self.candidates(), selected, records);
         }
+        if let Some(menu) = &self.menu {
+            self.draw_menu(frame, main, menu);
+        }
         if self.help {
             self.draw_help(frame, main);
         }
@@ -1001,6 +1117,47 @@ impl<'a> App<'a> {
         let block = self.block(" Summary ".to_owned(), Panel::Summary);
         let text = Paragraph::new(lines).wrap(Wrap { trim: false });
         self.summary_scroll.render(frame, area, block, text);
+    }
+
+    fn draw_menu(&self, frame: &mut Frame, area: Rect, menu: &Menu) {
+        let lines: Vec<Line> = menu
+            .choices
+            .iter()
+            .enumerate()
+            .map(|(i, &(node, format))| {
+                // Named once per node.
+                let first = i == 0 || menu.choices[i - 1].0 != node;
+                let name = if first {
+                    self.name(node)
+                } else {
+                    String::new()
+                };
+                let extension = format.extension(self.data, &self.index, node);
+                Line::from(vec![
+                    Span::from(format!(" {name:<14}")).bold(),
+                    Span::from(format!("{} ", export::describe(format, extension))),
+                ])
+            })
+            .collect();
+        let width = lines.iter().map(Line::width).max().unwrap_or(0) as u16 + 2;
+        let height = (lines.len() as u16 + 2).min(area.height);
+        let [popup] = Layout::horizontal([Constraint::Length(width)])
+            .flex(Flex::Center)
+            .areas(area);
+        let [popup] = Layout::vertical([Constraint::Length(height)])
+            .flex(Flex::Center)
+            .areas(popup);
+        let list = List::new(lines)
+            .block(
+                Block::bordered()
+                    .title(" Extract ")
+                    .title_bottom(" Enter: choose  Esc: cancel ")
+                    .border_style(Style::new().fg(Color::Cyan)),
+            )
+            .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+        frame.render_widget(Clear, popup);
+        let mut state = ListState::default().with_selected(Some(menu.selected));
+        frame.render_stateful_widget(list, popup, &mut state);
     }
 
     fn draw_help(&self, frame: &mut Frame, area: Rect) {
@@ -1183,7 +1340,7 @@ impl<'a> App<'a> {
 
 /// Keys of the `?` popup: those valid anywhere, then those of the view's panels.
 fn help_lines(view: View) -> Vec<Line<'static>> {
-    const GLOBAL: [(&str, &str); 14] = [
+    const GLOBAL: [(&str, &str); 15] = [
         ("1 2 3", "views: Overview, Navigate, Inspect"),
         ("Enter Esc", "down, up a level"),
         ("Tab S-Tab", "next, previous panel"),
@@ -1194,6 +1351,7 @@ fn help_lines(view: View) -> Vec<Line<'static>> {
         ("m", "list the matches, back to the records"),
         ("a A", "next, previous anomaly"),
         ("p", "go to page"),
+        ("x", "extract a page, a resource, text…"),
         ("t", "hex text: EBCDIC, ASCII"),
         ("b", "hex: show, hide the boxes"),
         ("?", "these keys"),
@@ -1860,6 +2018,96 @@ mod tests {
         let buffer = terminal.backend().buffer();
         assert!(buffer.content().iter().any(|c| c.bg == Color::Yellow));
         assert!(buffer.content().iter().any(|c| c.fg == Color::Blue));
+    }
+
+    /// An empty directory of its own for a test writing files.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("afpeek-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Replaces what the prompt proposes.
+    fn type_path(app: &mut App, path: &std::path::Path) {
+        while !app.prompt.as_ref().unwrap().1.is_empty() {
+            app.handle_key(KeyCode::Backspace);
+        }
+        for c in path.to_str().unwrap().chars() {
+            app.handle_key(KeyCode::Char(c));
+        }
+        app.handle_key(KeyCode::Enter);
+    }
+
+    #[test]
+    fn page_is_extracted() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        app.set_view(View::Navigate);
+        app.go_to_page(4);
+        app.handle_key(KeyCode::Char('x'));
+        let shown = screen_sized(&mut app, 80, 24);
+        for expected in [
+            "BPG PGN00004  as a document, with the resources",
+            "its records only, Begin to End",
+            "its text (UTF-8)",
+            "BDT DOC00001  as a document",
+        ] {
+            assert!(shown.contains(expected), "{expected}\n{shown}");
+        }
+        app.handle_key(KeyCode::Enter);
+        let shown = screen_sized(&mut app, 80, 24);
+        assert!(shown.contains("Extract to: sample-page-4.afp"), "{shown}");
+
+        let dir = scratch("extract");
+        let path = dir.join("page.afp");
+        type_path(&mut app, &path);
+        assert!(app.export.is_some());
+        while app.export.is_some() {
+            app.advance_export();
+        }
+        let message = app.message.clone().unwrap();
+        assert!(
+            message.starts_with("Wrote ") && !message.contains("missing"),
+            "{message}"
+        );
+        let written = std::fs::read(&path).unwrap();
+        assert_eq!(Index::build(&written).tree.pages().len(), 1);
+
+        // Never over a file: the prompt stays to change the name.
+        app.handle_key(KeyCode::Char('x'));
+        app.handle_key(KeyCode::Enter);
+        type_path(&mut app, &path);
+        assert!(app.export.is_none());
+        assert!(matches!(app.prompt, Some((PromptKind::Extract(_), _))));
+        assert!(app.message.is_some());
+        assert_eq!(std::fs::read(&path).unwrap(), written);
+
+        // Canceled: nothing is left.
+        let other = dir.join("other.afp");
+        type_path(&mut app, &other);
+        assert!(other.exists());
+        assert!(app.handle_key(KeyCode::Char('q')), "only cancels");
+        assert!(!other.exists() && app.export.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn embedded_font_is_extracted() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        select(&mut app, "OCD");
+        app.handle_key(KeyCode::Char('x'));
+        let shown = screen_sized(&mut app, 80, 24);
+        assert!(
+            shown.contains("BOC OC000001  the object it contains (.ttf)"),
+            "{shown}"
+        );
+        app.handle_key(KeyCode::Enter);
+        let (_, proposed) = app.prompt.clone().unwrap();
+        assert_eq!(proposed, "sample-OC000001.ttf");
+        app.handle_key(KeyCode::Esc);
+        assert!(app.prompt.is_none() && app.export.is_none());
     }
 
     #[test]
