@@ -29,8 +29,10 @@ afpeek-core
 │   ├── ioca    IOCA self-defining fields, across IPDs
 │   ├── goca    GOCA segments and drawing orders, across GADs; GDD parameters
 │   └── bcoca   BCOCA symbol descriptor and symbol data, with special functions
+├── describe    describe(): one line saying what a record holds
 ├── search      Query, Searcher, Hit, TextEncoding
 ├── summary     Summary, Counts: what the file holds, counted while indexing
+├── text        (private) the text of PTX records, for describe, search and decode
 └── anomaly     Anomaly, AnomalyKind
 ```
 
@@ -273,12 +275,19 @@ impl Decoded { pub fn flatten(&self); pub fn leaves(&self); }
 - GOCA (`decode::goca`): GADs may carry partial segments (GOCA p. 188), so their data is one stream, as for IOCA, read a few bytes past the record to see the next segment's flags. Each segment is a `Group` part holding its Begin Segment and orders. An order may end in an appended segment (APP = B'11', p. 76): the data of a segment and of the segments appended to it form a second stream, whose orders are walked by their format; an order split between segments appears in each, labeled "(continued)" or "(continues)". An order left incomplete when no appended segment follows, a segment that the last GAD cuts short, or data that is not a Begin Segment yield anomalies; an unknown order code `UnknownSequence`, and is skipped by its format. The GDD's parameters are long-format units.
 - BCOCA (`decode::bcoca`): a BDD holds the BSD, then triplets (BCOCA p. 176); each BDA holds one symbol (p. 175). The BSA's special functions depend on the bar code type and modifier of the object's BDD, which `decode_in` finds by looking back from the BDA, stopping at the object's Begin: without a BDD, everything after the offsets is the symbol's data. A counted field longer than the data yields `ShortField`.
 
+### text and describe: what records say
+
+`text` (private) reads the characters of a PTX without building parts. `Runs` yields the runs of characters of TRN, RPS and free-standing code points, each with the `Gap` before it: none, a move along the line (AMI, RMI), or another line (AMB to another baseline, RMB, BLN, STO). Code points are in the encoding of the active font, which takes the page's font map (MCF, MDR) to know; until that is read, a run is taken as UTF-16BE when its high bytes are control characters in EBCDIC and ASCII (`is_wide`), else as the default code page. The decoder reads PTOCA text and FQN names the same way.
+
+`describe(data, records, i, cp, max) -> Option<String>` gives the line lists show for a record: PTX text (lines separated by ` | `), `name = value` of a TLE, page size of a PGD, text of a NOP or of line data, else the names found in its fields, by repeating group after their local ID (MCF, MDR, MPO), and the position of an include. It stops at `max` characters and decodes nothing beyond 8 KB, since frontends call it for each visible row at each redraw.
+
 ### search: incremental search
 
 ```rust
 pub enum Query {
     SfType(SfId), Name(String), Page(u32), Bytes(Vec<u8>),
-    Text { text: String, encoding: TextEncoding, ignore_case: bool },   // Ebcdic(CodePage) | Ascii | Any(CodePage)
+    Text { text: String, encoding: TextEncoding, ignore_case: bool },   // Ebcdic(CodePage) | Ascii | Utf16 | Any(CodePage)
+    Shown { text: String, cp: CodePage, ignore_case: bool },            // text of PTX records
 }
 pub struct SearchOptions { pub cp: CodePage, pub case: Case }   // Case: Smart | Sensitive | Insensitive
 impl Query { pub fn parse(input: &str, options: &SearchOptions) -> Result<Query, QueryError>; }
@@ -291,7 +300,7 @@ impl<'a> Searcher<'a> {
 pub struct Hit {
     pub rec: Option<RecIdx>,                 // None: bytes between records
     pub range: Range<u64>,
-    pub encoding: Option<TextEncoding>,      // text: Ebcdic or Ascii, as found
+    pub encoding: Option<TextEncoding>,      // text: Ebcdic, Ascii or Utf16, as found
 }
 impl Hit {
     /// The match and up to `around` bytes each side; None for sf: and page:.
@@ -306,6 +315,7 @@ impl MatchCounts {
 ```
 
 - `Query::parse` is shared by every frontend: bare text is searched in EBCDIC and in ASCII, `e:` and `a:` pick one, `x:` takes hex (spaces allowed), `sf:` an acronym or a 3-byte ID, `name:` part of a Begin's token name (case ignored), `page:` a page number. Text that an encoding cannot express is an error, or skips that encoding for bare text. Case follows `options.case`, smart by default: ignored unless the text holds an uppercase letter, as vim's `smartcase`, letters with accents included in EBCDIC. `\c` or `\C` anywhere in the text forces it, as in vim.
+- `Shown` (`ptx:`) reads the runs of each PTX record: candidates come from `memchr` on the first character, in EBCDIC then ASCII, and the rest is checked across runs. A space matches spaces, a move or a new line; letters may be apart by a move, not by a new line. The match goes from the first character to the last, control sequences included. Matches across two PTX records are not found. On text only, about 100 to 200 MB/s; the rest of the file is skipped, so a whole file goes faster than with bare text.
 - `SfType`, `Name` and `Page` walk the index or the tree: near-instant.
 - `Bytes` and `Text` scan the mmap, one pattern per encoding, matches merged in file order. An exact pattern uses `memchr::memmem`; ignoring case, each position accepts two bytes, candidates come from `memchr2` on the first one and the rest is checked in place. A slice reads a few bytes past its end so that no match is lost at a boundary. Each hit is mapped to its record through `Index::at_offset`.
 - The searcher only looks at what is indexed so far, so a search can start while indexing runs; it completes once the index is complete and everything is searched.
@@ -387,6 +397,7 @@ Versions follow [Semantic Versioning](https://semver.org) and are driven by [rel
 10. **Search, second round** (TUI on top of the core):
    1. ~~**By record type from the list**: a key on the selected record searches its type (`sf:` with its ID, as vim's `*`), so finding every NOP needs no typing; `sf:` stays available in `/`.~~ Done. `*`, from any panel, searches `sf:` with the acronym when it names the ID back, else the hex ID (unregistered types, `sf:000000` for line data); the match shown is the next record of that type.
    2. ~~**Matches tab**: the matches of the current search in the List's Matches tab (step 9), the number of matches in its title (marked as partial while the search runs, or truncated at `max_matches`), one line per match (offset, record type, page, context) and a summary of the counts per record type. The counts come from the core so the CLI and MCP can reuse them.~~ Done. The title reads `Matches 15…` while searching and `Matches 100000+` once truncated; the counts by type, most first, head the tab; a line shows the match with 16 bytes of context each side (the type's name for `sf:` and `page:`).
+   3. ~~**Feedback from real files**: the hex cursor inverted in both columns, records listed with their content (`describe`), completion of `sf:` types (`registry::complete_sf`, those in the file first), `ptx:` search of text as shown.~~ Done.
 11. **Compact hex view**: a key toggles the labeled boxes under the bytes, so that without them each row of bytes takes one line and more of the record fits on screen; bytes keep their color by role, and the cursor, the selected part and match highlights work the same. Its initial state is a `config.toml` setting with a matching command-line option.
 12. **Registry beyond the sample**: the syntax of the remaining MO:DCA structured fields and triplets, then Line Data ones (and FNG, FNN details), checked on real files from `tests/data/private/`.
 13. **CLI** (`afpeek-cli`): index, tree, decode and search from the command line, with the shared query syntax and configuration.

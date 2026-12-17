@@ -12,7 +12,8 @@ afpeek statement.afp
 - **Summary.** Envelope, size, documents, page groups, pages, inline resources by type, resource references (Map and Include fields) and anomalies by kind.
 - **Structure.** The Begin/End tree (resource groups, documents, page groups, pages, objects), folded by default for pages and resources, synchronized with the list of records; jump to a page with `p`.
 - **Decoding.** Every registered structured field and triplet is named; the common ones (documents, page groups, pages, resources, environment groups, maps and includes, object descriptors) are decoded field by field, the others shown as raw data. The content of objects is decoded too: PTOCA text and control sequences, IOCA image segments, GOCA drawing orders, BCOCA bar codes, FOCA fonts, read across the records they are split over. Each field shows in hex with **colored boxes per part** under its bytes, beside the decoded fields, both synchronized, and an **info sheet** for the selected part: offset, type, mandatory or optional, meaning, bits, and the page of its definition in the reference.
-- **Search.** Text in EBCDIC and ASCII (vim-like smart case), hex bytes, structured field type, Begin name or page number; results listed with their page and context, counted by record type. The search runs while the file is still being indexed.
+- **List of records.** Each record with its type and what it holds: the text of a PTX, the name and value of a TLE, resource and page names, page size, comments.
+- **Search.** Text in EBCDIC and ASCII (vim-like smart case), text as PTX records show it, hex bytes, structured field type, Begin name or page number; results listed with their page and context, counted by record type. The search runs while the file is still being indexed.
 - **Tolerance.** A damaged file never stops afpeek: unrecognized bytes, bad lengths, missing Ends and badly formed triplets are reported as anomalies, listed and reachable with `a`/`A`.
 - **Envelopes.** `0x5A` streams and RDW-prefixed records (mainframe transfers), including line data in mixed documents.
 
@@ -80,12 +81,17 @@ The List has three tabs: **Records** (the structured fields and line records, wi
 |---|---|
 | `invoice` | text in EBCDIC and ASCII |
 | `e:invoice`, `a:invoice` | text in EBCDIC only, ASCII only |
+| `ptx:total amount` | text as PTX records show it, even cut by control sequences or in UTF-16BE |
 | `x:5A 00 10` | hex bytes |
 | `sf:BPG`, `sf:D3A8AF` | structured fields of a type |
 | `name:INV` | Begin fields whose name contains the text |
 | `page:3` | the third page |
 
 Text ignores case when typed in lowercase, as vim's `smartcase`; `\c` anywhere forces any case, `\C` the exact case. The hex view's text column switches to the encoding a match was found in.
+
+After `sf:`, the types that fit what is typed (start of an acronym or hex ID, part of a name) are listed, those in the file first with their number of records; Tab, ↑ and ↓ choose one.
+
+`ptx:` looks in PTX records only. A space matches a space, a move along the line or a new line, and a word cut by a move within its line is still found, so that text placed word by word or letter by letter reads as on the page. Each PTX record is searched on its own.
 
 ## Configuration
 

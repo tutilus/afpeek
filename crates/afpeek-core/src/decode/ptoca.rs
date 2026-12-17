@@ -6,11 +6,8 @@ use memchr::memmem;
 
 use super::{Decoder, Part, PartDef, Role, Value};
 use crate::anomaly::{Anomaly, AnomalyKind};
-use crate::ebcdic;
 use crate::registry::ptoca::{INTRODUCER, TEXT, sequence};
-
-/// Control Sequence Prefix and class (p. 38).
-const ESCAPE: [u8; 2] = [0x2B, 0xD3];
+use crate::text::{self, ESCAPE};
 
 impl Decoder<'_> {
     /// Splits PTX data into control sequences and runs of code points.
@@ -19,11 +16,19 @@ impl Decoder<'_> {
         let mut pos = range.start;
         // A sequence with an odd function type is followed by a chained one (p. 36).
         let mut chained = false;
+        // Whether the last characters read were UTF-16BE.
+        let mut wide = false;
         while pos < range.end {
             let rest = self.bytes(&(pos..range.end));
             if chained || rest.starts_with(&ESCAPE) {
                 match self.control_sequence(pos, range.end, chained) {
-                    Some((part, next_chained)) => {
+                    Some((mut part, next_chained)) => {
+                        let data = part.children.last_mut();
+                        if let Some(data) = data.filter(|p| p.label == "TRNDATA") {
+                            let bytes = self.bytes(&data.range);
+                            data.value =
+                                Value::Text(text::decode_printable(bytes, self.cp, &mut wide));
+                        }
                         pos = part.range.end;
                         chained = next_chained;
                         out.push(part);
@@ -35,14 +40,16 @@ impl Decoder<'_> {
                 }
             } else {
                 // Code points up to the next prefix: their encoding is the active
-                // coded font's (p. 40), read here with the default code page.
+                // coded font's (p. 40), read here as UTF-16BE if they look so,
+                // else with the default code page.
                 let len = memmem::find(rest, &ESCAPE).unwrap_or(rest.len());
-                let text = pos..pos + len as u64;
-                let mut part = Part::new(text.clone(), Role::Text, "Text");
-                part.value = Value::Text(ebcdic::decode_printable(self.bytes(&text), self.cp));
+                let range = pos..pos + len as u64;
+                let mut part = Part::new(range.clone(), Role::Text, "Text");
+                let bytes = self.bytes(&range);
+                part.value = Value::Text(text::decode_printable(bytes, self.cp, &mut wide));
                 part.def = PartDef::Field(&TEXT);
                 out.push(part);
-                pos = text.end;
+                pos = range.end;
             }
         }
         out

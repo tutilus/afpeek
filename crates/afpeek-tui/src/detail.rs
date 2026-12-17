@@ -201,7 +201,6 @@ impl Detail {
         block: Block,
         data: &[u8],
         text: TextColumn,
-        focused: bool,
     ) {
         self.row_len = bytes_per_row(area.width);
         let row_len = self.row_len as u64;
@@ -222,7 +221,7 @@ impl Detail {
         for row in self.hex_top..(self.hex_top + visible).min(rows) {
             let start = self.range.start + row as u64 * row_len;
             let end = (start + row_len).min(self.range.end);
-            lines.push(self.byte_line(data, text, start..end, &selected, focused));
+            lines.push(self.byte_line(data, text, start..end, &selected));
             lines.push(self.box_line(start..end));
         }
         let block = scroll_indicator(block, self.hex_top, visible, rows);
@@ -240,32 +239,36 @@ impl Detail {
         text_column: TextColumn,
         row: Range<u64>,
         selected: &Range<u64>,
-        focused: bool,
     ) -> Line<'static> {
         let mut spans = vec![Span::from(format!("{:>10X}  ", row.start)).fg(Color::DarkGray)];
         let mut text = Vec::new();
         for off in row.clone() {
             let byte = data[off as usize];
             let hit = self.hits.iter().any(|h| h.contains(&off));
-            let mut style = Style::new().fg(self.leaf_at(off).map_or(Color::Reset, |l| l.color));
-            if hit {
-                style = style.bg(Color::Yellow).fg(Color::Black);
-            }
-            if selected.contains(&off) {
-                style = style.add_modifier(Modifier::REVERSED);
-            }
-            if focused && off == self.cursor {
-                style = style.add_modifier(Modifier::UNDERLINED | Modifier::BOLD);
-            }
-            spans.push(Span::styled(format!("{byte:02X}"), style));
-            spans.push(Span::from(" "));
-            let c = text_column.char(byte);
-            let style = if hit {
-                Style::new().bg(Color::Yellow).fg(Color::Black)
-            } else {
-                Style::new().fg(Color::DarkGray)
+            // Same marks in both columns. The cursor inverts the terminal's own
+            // colors: nothing else does, so it shows on any palette, where bold or
+            // underline may not (Windows consoles).
+            let mark = |base: Style| {
+                if off == self.cursor {
+                    Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                } else if hit {
+                    Style::new().bg(Color::Yellow).fg(Color::Black)
+                } else if selected.contains(&off) {
+                    Style::new().bg(Color::DarkGray).fg(Color::White)
+                } else {
+                    base
+                }
             };
-            text.push(Span::styled(c.to_string(), style));
+            let color = self.leaf_at(off).map_or(Color::Reset, |l| l.color);
+            spans.push(Span::styled(
+                format!("{byte:02X}"),
+                mark(Style::new().fg(color)),
+            ));
+            spans.push(Span::from(" "));
+            text.push(Span::styled(
+                text_column.char(byte).to_string(),
+                mark(Style::new().fg(Color::DarkGray)),
+            ));
         }
         let pad = 3 * (self.row_len - (row.end - row.start) as usize);
         spans.push(Span::from(" ".repeat(pad + 1)));

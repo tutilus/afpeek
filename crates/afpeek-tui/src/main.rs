@@ -3,6 +3,7 @@
 //! indexed in the background; searches run in the UI loop, a slice at a time.
 //! Keys are listed by `?` ([`help_lines`]).
 
+mod complete;
 mod config;
 mod detail;
 mod list;
@@ -21,10 +22,11 @@ use std::{
 
 use afpeek_core::{
     AfpFile, CodePage, Envelope, Hit, Index, IndexBuilder, MatchCounts, NodeId, Progress, Query,
-    Record, SearchOptions, Searcher, SfId, Summary, Tree, ebcdic, envelope, registry,
-    search::QUERY_SYNTAX,
+    QueryError, Record, SearchOptions, Searcher, SfId, Summary, Tree, describe, ebcdic, envelope,
+    registry, search::QUERY_SYNTAX,
 };
 use anyhow::{Context, Result};
+use complete::Completion;
 use config::{Args, Config};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use detail::{Detail, TextColumn};
@@ -47,6 +49,8 @@ const HINT: &str = "?: keys  1 2 3: views  /: search  p: page  q: quit";
 const CHUNK_BYTES: usize = 16 << 20;
 /// Bytes shown on each side of a match in the Matches tab.
 const MATCH_CONTEXT: usize = 16;
+/// List width below which lines hold less.
+const COMPACT: u16 = 80;
 /// Bytes searched per UI loop iteration: a few milliseconds.
 const SEARCH_BYTES: usize = 32 << 20;
 
@@ -180,6 +184,8 @@ struct App<'a> {
     detail: Option<Detail>,
     /// Page number after `p`, or search after `/`, being typed.
     prompt: Option<(PromptKind, String)>,
+    /// Type shown in the search prompt by Tab.
+    completion: Option<Completion>,
     search: Option<Search<'a>>,
     message: Option<String>,
 }
@@ -215,6 +221,7 @@ impl<'a> App<'a> {
             tree_view: TreeView::default(),
             detail: None,
             prompt: None,
+            completion: None,
             search: None,
             message: None,
         }
@@ -516,7 +523,12 @@ impl<'a> App<'a> {
                 }
             }
             None if search.is_complete() => {
-                self.message = Some(format!("No match for {}", search.input));
+                let hint = match search.searcher.query() {
+                    // Control sequences or its encoding may hide it.
+                    Query::Text { text, .. } => format!("; ptx:{text} reads text as shown"),
+                    _ => String::new(),
+                };
+                self.message = Some(format!("No match for {}{hint}", search.input));
                 self.search = None;
             }
             None => {}
@@ -561,7 +573,10 @@ impl<'a> App<'a> {
         let hit = search.hits[i].clone();
         // Show text in the encoding it was found in.
         match hit.encoding {
-            Some(afpeek_core::TextEncoding::Ascii) => self.text_column = TextColumn::Ascii,
+            // UTF-16BE reads in ASCII too, a dot before each letter.
+            Some(afpeek_core::TextEncoding::Ascii | afpeek_core::TextEncoding::Utf16) => {
+                self.text_column = TextColumn::Ascii
+            }
             Some(afpeek_core::TextEncoding::Ebcdic(cp)) => {
                 self.text_column = TextColumn::Ebcdic(cp)
             }
@@ -627,6 +642,20 @@ impl<'a> App<'a> {
             return;
         };
         let kind = *kind;
+        let typed = input.clone();
+        let completes = kind == PromptKind::Search && complete::stem(&typed).is_some();
+        match code {
+            KeyCode::Tab | KeyCode::Down if completes => return self.complete(true),
+            KeyCode::BackTab | KeyCode::Up if completes => return self.complete(false),
+            // Not a type yet: take the first that fits rather than fail.
+            KeyCode::Enter if completes && self.is_unknown_type(&typed) => {
+                return self.complete(true);
+            }
+            _ => self.completion = None,
+        }
+        let Some((_, input)) = &mut self.prompt else {
+            return;
+        };
         match (code, kind) {
             (KeyCode::Char(c), PromptKind::Page) if c.is_ascii_digit() && input.len() < 12 => {
                 input.push(c)
@@ -646,6 +675,33 @@ impl<'a> App<'a> {
             (KeyCode::Esc, _) => self.prompt = None,
             _ => {}
         }
+    }
+
+    /// Puts the next type fitting the `sf:` search in the prompt, or the previous one.
+    fn complete(&mut self, forward: bool) {
+        match &mut self.completion {
+            Some(c) => c.step(forward),
+            None => self.completion = Completion::new(self.candidates(), forward),
+        }
+        if let (Some(c), Some((_, input))) = (&self.completion, &mut self.prompt) {
+            *input = type_query(c.current());
+        }
+    }
+
+    /// Types fitting the `sf:` search being typed.
+    fn candidates(&self) -> Vec<SfId> {
+        match (&self.completion, &self.prompt) {
+            (Some(c), _) => c.items.clone(),
+            (None, Some((PromptKind::Search, input))) => complete::stem(input)
+                .map(|stem| complete::candidates(stem, &self.index.summary.records))
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn is_unknown_type(&self, input: &str) -> bool {
+        let query = Query::parse(input, &SearchOptions::default());
+        matches!(query, Err(QueryError::UnknownSf(_) | QueryError::Empty))
     }
 
     fn go_to_page(&mut self, n: usize) {
@@ -759,10 +815,10 @@ impl<'a> App<'a> {
         line
     }
 
-    /// `compact`: offset, acronym and name only, for a narrow list.
-    fn record_line(&self, row: usize, compact: bool) -> Line<'static> {
+    /// A record in `width` columns: offset, type, and what it holds.
+    fn record_line(&self, row: usize, width: u16) -> Line<'static> {
         match self.rows.get(row) {
-            Row::Anomaly(k) => self.anomaly_line(k, compact),
+            Row::Anomaly(k) => self.anomaly_line(k, width < COMPACT),
             Row::Record(i) => {
                 let rec = &self.index.records[i];
                 let found = self
@@ -774,10 +830,16 @@ impl<'a> App<'a> {
                 } else {
                     Span::from(" ")
                 };
-                let mut line = Line::from(vec![marker, Span::from(record_text(rec, compact))]);
+                let records = &self.index.records;
+                let content = describe(self.data, records, i, self.cp, width.into());
+                let text = record_text(rec, width, content.is_some());
+                let mut line = Line::from(vec![marker, Span::from(text)]);
                 // Layout anomalies are computed for visible rows only.
                 for a in layout_anomalies(self.data, &self.index, i) {
                     line.push_span(Span::from(format!("  ! {}", a.kind)).fg(Color::Red));
+                }
+                if let Some(content) = content {
+                    line.push_span(Span::from(format!("  {content}")).fg(Color::Cyan));
                 }
                 line
             }
@@ -791,9 +853,14 @@ impl<'a> App<'a> {
                 return Line::from(format!("Go to page: {input}▏  (Enter, Esc)")).bold();
             }
             Some((PromptKind::Search, input)) => {
+                let hint = if complete::stem(input).is_some() {
+                    "Tab ↑↓: choose a type  Enter: search  Esc: cancel"
+                } else {
+                    QUERY_SYNTAX
+                };
                 return Line::from(vec![
                     Span::from(format!("/{input}▏")).bold(),
-                    Span::from(format!("  {QUERY_SYNTAX}")).fg(Color::DarkGray),
+                    Span::from(format!("  {hint}")).fg(Color::DarkGray),
                 ]);
             }
             None => {}
@@ -885,6 +952,13 @@ impl<'a> App<'a> {
                 .label(format!("Indexing {:.0}%", ratio * 100.0));
             frame.render_widget(gauge, gauge_area);
         }
+        let completes = matches!(&self.prompt,
+            Some((PromptKind::Search, input)) if complete::stem(input).is_some());
+        if completes {
+            let selected = self.completion.as_ref().map(|c| c.selected);
+            let records = &self.index.summary.records;
+            complete::draw(frame, main, &self.candidates(), selected, records);
+        }
         if self.help {
             self.draw_help(frame, main);
         }
@@ -970,7 +1044,6 @@ impl<'a> App<'a> {
             }
             return;
         };
-        let focused = self.focus == Panel::Hex;
         detail.hits = self.search.as_ref().map_or_else(Vec::new, |s| {
             let rec = &self.index.records[detail.rec];
             s.within(rec.offset..rec.end())
@@ -979,7 +1052,7 @@ impl<'a> App<'a> {
                 .collect()
         });
         if let Some(area) = hex_area {
-            detail.draw_hex(frame, area, hex_block, self.data, self.text_column, focused);
+            detail.draw_hex(frame, area, hex_block, self.data, self.text_column);
         }
         if let Some(area) = fields_area {
             detail.draw_parts(frame, area, fields_block);
@@ -1021,7 +1094,7 @@ impl<'a> App<'a> {
     /// hold millions of entries).
     fn draw_list(&mut self, frame: &mut Frame, area: Rect) {
         // Below this, the full line would show little more than the offset.
-        let compact = area.width < 80;
+        let compact = area.width < COMPACT;
         let matches = self.search.as_ref().map_or(0, |s| s.hits.len());
         // Partial while the search runs, truncated at the maximum.
         let matches_count = match &self.search {
@@ -1041,7 +1114,7 @@ impl<'a> App<'a> {
                 let rows = list::Rows {
                     len: self.rows.len(&self.index),
                     selected: Some(self.selected),
-                    line: |row| self.record_line(row, compact),
+                    line: |row| self.record_line(row, area.width),
                     header: None,
                     empty: " No records yet",
                 };
@@ -1104,7 +1177,7 @@ fn help_lines(view: View) -> Vec<Line<'static>> {
         ("Enter Esc", "down, up a level"),
         ("Tab S-Tab", "next, previous panel"),
         ("z", "zoom the panel (Esc to leave)"),
-        ("/", "search"),
+        ("/", "search; Tab completes sf: types"),
         ("*", "search the selected record's type"),
         ("n N", "next, previous match"),
         ("m", "list the matches, back to the records"),
@@ -1286,22 +1359,25 @@ fn type_label(id: SfId) -> String {
     }
 }
 
-fn record_text(r: &Record, compact: bool) -> String {
+/// Offset and type of a record in a list `width` wide, its content following if
+/// `has_content`: the type's name gives way to it when there is no room for both.
+fn record_text(r: &Record, width: u16, has_content: bool) -> String {
     let acronym = acronym(r.id);
-    if compact {
-        return format!(
-            "{:>9X}  {acronym:<4} {}",
-            r.offset,
-            registry::display_name(r.id)
-        );
+    let name = registry::display_name(r.id);
+    if width < 50 && has_content {
+        return format!("{:>9X}  {acronym:<3}", r.offset);
     }
+    if width < COMPACT {
+        return format!("{:>9X}  {acronym:<4} {name}", r.offset);
+    }
+    let id = if width < 110 {
+        String::new()
+    } else {
+        format!("{}  ", r.id)
+    };
     format!(
-        "{:>11X}  {}  {acronym:<6} {:<40}  len={:>5}  flags={:02X}",
-        r.offset,
-        r.id,
-        registry::display_name(r.id),
-        r.length,
-        r.flags
+        "{:>11X}  {id}{acronym:<6} len={:<5}  {name:<30}",
+        r.offset, r.length
     )
 }
 
@@ -1569,7 +1645,7 @@ mod tests {
         assert_eq!(size_text(3 << 30), "3.0 GiB");
         // The records list in Inspect is narrow: acronym and name stay visible.
         app.set_view(View::Inspect);
-        assert!(screen_sized(&mut app, 80, 24).contains("│         0  BRG  Begin"));
+        assert!(screen_sized(&mut app, 80, 24).contains("│         0  BRG  RG000"));
     }
 
     #[test]
@@ -1646,7 +1722,7 @@ mod tests {
         assert_eq!(detail(&app).selected_part().unwrap().label, "DocName");
         let screen = screen(&mut app);
         assert!(screen.contains("/DOC00001  match 1/2"));
-        assert!(screen.contains("│●    C2FE1  BDT  Begin Document"));
+        assert!(screen.contains("│●    C2FE1  BDT  DOC00001"));
         app.next_hit(true);
         assert_eq!(acronym(&app), "EDT");
         app.next_hit(true);
@@ -1670,8 +1746,140 @@ mod tests {
             .filter(|c| c.bg == Color::Yellow)
             .map(|c| c.symbol())
             .collect();
-        // Three bytes in hex, then their EBCDIC text.
-        assert_eq!(highlighted, "C4D6C3DOC");
+        // Three bytes in hex, then their EBCDIC text: all but the first, which is
+        // under the cursor.
+        assert_eq!(highlighted, "D6C3OC");
+        assert_eq!(inverted(buffer), "C4D");
+    }
+
+    /// Text of the cells in inverted terminal colors in the right half: the cursor.
+    fn inverted(buffer: &ratatui::buffer::Buffer) -> String {
+        let half = buffer.area.width / 2;
+        (0..buffer.area.height)
+            .flat_map(|y| (half..buffer.area.width).map(move |x| (x, y)))
+            .map(|at| &buffer[at])
+            .filter(|c| c.modifier.contains(Modifier::REVERSED))
+            .filter(|c| c.fg == Color::Reset && c.bg == Color::Reset)
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn cursor_shows_in_bytes_and_text_whatever_the_focus() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        select(&mut app, "BDT");
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        // Starts on the name, "DOC00001", the selected field.
+        for (focus, key, expected) in [
+            (Panel::Fields, None, "C4D"),
+            (Panel::Hex, Some(KeyCode::Right), "D6O"),
+            (Panel::Hex, Some(KeyCode::Right), "C3C"),
+            (Panel::List, None, "C3C"),
+        ] {
+            app.focus = focus;
+            if let Some(key) = key {
+                app.handle_key(key);
+            }
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+            let buffer = terminal.backend().buffer();
+            assert_eq!(inverted(buffer), expected, "{focus:?}");
+            // The selected field is marked in both columns too.
+            let selected: String = buffer
+                .content()
+                .iter()
+                .filter(|c| c.bg == Color::DarkGray)
+                .map(|c| c.symbol())
+                .collect();
+            assert_eq!(selected.len(), 7 * 3, "{selected}");
+        }
+    }
+
+    #[test]
+    fn records_show_what_they_hold() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        app.set_view(View::Navigate);
+        select(&mut app, "PTX");
+        let shown = screen_sized(&mut app, 160, 40);
+        assert!(
+            shown.contains("len=51     Presentation Text Data          afpeek sample · Letter"),
+            "{shown}"
+        );
+        assert!(shown.contains("DocumentType = Letter"), "{shown}");
+        // No room for both the name and the content.
+        app.set_view(View::Inspect);
+        let shown = screen_sized(&mut app, 120, 40);
+        assert!(shown.contains("PTX  afpeek sample"), "{shown}");
+    }
+
+    #[test]
+    fn types_are_completed() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        let input = |app: &App| app.prompt.as_ref().map(|(_, input)| input.clone());
+        let keys = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle_key(KeyCode::Char(c));
+            }
+        };
+        keys(&mut app, "/sf:bp");
+        let shown = screen_sized(&mut app, 80, 24);
+        assert!(shown.contains("types — Tab: next"), "{shown}");
+        // In the file, with their counts, before the others.
+        let at = |name: &str| {
+            shown
+                .find(name)
+                .unwrap_or_else(|| panic!("{name}\n{shown}"))
+        };
+        assert!(at("BPG   Begin Page") < at("BPF   Begin Print File"));
+        assert!(at("BPT   Begin Presentation Text Object") < at("BPF   Begin Print File"));
+
+        app.handle_key(KeyCode::Tab);
+        assert_eq!(input(&app).as_deref(), Some("sf:BPG"));
+        app.handle_key(KeyCode::Down);
+        assert_eq!(input(&app).as_deref(), Some("sf:BPS"));
+        app.handle_key(KeyCode::BackTab);
+        app.handle_key(KeyCode::Enter);
+        assert_eq!(input(&app), None);
+        assert_eq!(acronym(&app), "BPG");
+
+        // Part of a name; Enter completes what is not a type, then searches.
+        keys(&mut app, "/sf:tag");
+        app.handle_key(KeyCode::Enter);
+        assert_eq!(input(&app).as_deref(), Some("sf:TLE"));
+        app.handle_key(KeyCode::Enter);
+        assert_eq!(acronym(&app), "TLE");
+
+        // Nothing fits: said at once, and the prompt stays to be corrected.
+        keys(&mut app, "/sf:XYZ");
+        assert!(screen_sized(&mut app, 80, 24).contains("No such type"));
+        app.handle_key(KeyCode::Enter);
+        assert_eq!(input(&app).as_deref(), Some("sf:XYZ"));
+        app.handle_key(KeyCode::Esc);
+        assert!(!screen_sized(&mut app, 80, 24).contains("No such type"));
+        // Other searches are left alone.
+        keys(&mut app, "/BP");
+        app.handle_key(KeyCode::Tab);
+        assert_eq!(input(&app).as_deref(), Some("BP"));
+    }
+
+    #[test]
+    fn text_is_found_as_shown() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        app.set_view(View::Navigate);
+        // Page 4 places each letter of this font on its own, in UTF-16BE.
+        type_search(&mut app, "ptx:truetype font");
+        assert_eq!(acronym(&app), "PTX");
+        assert_eq!(app.text_column, TextColumn::Ascii);
+        app.focus = Panel::List;
+        app.list_tab = ListTab::Matches;
+        let shown = screen_sized(&mut app, 160, 20);
+        assert!(
+            shown.contains("PTX  #4   Embedded TrueType font: DejaVu"),
+            "{shown}"
+        );
     }
 
     #[test]
@@ -1708,13 +1916,16 @@ mod tests {
     fn search_errors_are_reported() {
         let file = sample();
         let mut app = app(file.bytes());
-        type_search(&mut app, "sf:XYZ");
+        app.start_search("sf:XYZ".into());
         assert_eq!(
             app.message.as_deref(),
             Some("Search: unknown structured field XYZ")
         );
         type_search(&mut app, "zzzzzz");
-        assert_eq!(app.message.as_deref(), Some("No match for zzzzzz"));
+        assert_eq!(
+            app.message.as_deref(),
+            Some("No match for zzzzzz; ptx:zzzzzz reads text as shown")
+        );
         assert!(app.search.is_none());
         app.next_hit(true);
         assert_eq!(app.message.as_deref(), Some("No search: / to start one"));
@@ -1811,7 +2022,10 @@ mod tests {
         type_search(&mut app, "LOREM\\c");
         assert!(app.search.is_some());
         type_search(&mut app, "LOREM");
-        assert_eq!(app.message.as_deref(), Some("No match for LOREM"));
+        assert_eq!(
+            app.message.as_deref(),
+            Some("No match for LOREM; ptx:LOREM reads text as shown")
+        );
         // The EBCDIC match switched the text column to the configured code page.
         assert!(screen(&mut app).contains("┌ Hex — CP037 "));
     }

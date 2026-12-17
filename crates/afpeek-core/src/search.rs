@@ -12,6 +12,7 @@ use crate::index::Index;
 use crate::introducer::{SfId, SfLayout};
 use crate::registry;
 use crate::summary::Counts;
+use crate::text::{self, Phrase, Run, Runs, single_char};
 use crate::tree::RecIdx;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,12 +30,21 @@ pub enum Query {
         /// Letters match in either case, in both encodings.
         ignore_case: bool,
     },
+    /// Text as PTX records show it, whatever control sequences cut it: in EBCDIC
+    /// (`cp`), ASCII or UTF-16BE. A space also matches a move or a new line.
+    Shown {
+        text: String,
+        cp: CodePage,
+        ignore_case: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextEncoding {
     Ebcdic(CodePage),
     Ascii,
+    /// Big endian, as TrueType and OpenType fonts take.
+    Utf16,
     /// Both at once.
     Any(CodePage),
 }
@@ -108,19 +118,20 @@ pub struct SearchOptions {
 }
 
 /// Syntax help for [`Query::parse`].
-pub const QUERY_SYNTAX: &str = "text (EBCDIC and ASCII; \\c any case, \\C exact case)  e:/a:text  x:5A0010  sf:BPG  name:INV  page:3";
+pub const QUERY_SYNTAX: &str = "text  ptx:shown text  sf:BPG  name:INV  page:3  x:5A0010  e:/a:text (EBCDIC, ASCII)  \\c any case  \\C exact case";
 
 impl Query {
     /// Parses `prefix:value`, or bare text searched in EBCDIC and ASCII:
-    /// `sf:BPG` or `sf:D3A8AF`, `name:`, `page:`, `x:` (hex, spaces allowed), `e:`, `a:`.
+    /// `sf:BPG` or `sf:D3A8AF`, `name:`, `page:`, `x:` (hex, spaces allowed), `e:`, `a:`,
+    /// `ptx:` (text shown by PTX records).
     /// In text, `\c` ignores case and `\C` matches it whatever `options.case`, as in vim.
     pub fn parse(input: &str, options: &SearchOptions) -> Result<Query, QueryError> {
         let cp = options.cp;
         let (prefix, value) = match input.split_once(':') {
-            Some((p, v)) if ["sf", "name", "page", "x", "e", "a"].contains(&p) => (p, v),
+            Some((p, v)) if ["sf", "name", "page", "x", "e", "a", "ptx"].contains(&p) => (p, v),
             _ => ("", input),
         };
-        let is_text = matches!(prefix, "" | "e" | "a");
+        let is_text = matches!(prefix, "" | "e" | "a" | "ptx");
         let (value, case) = if is_text {
             case_override(value, options.case)
         } else {
@@ -146,6 +157,12 @@ impl Query {
             "x" => Query::Bytes(parse_hex(&value)?),
             "e" => text(TextEncoding::Ebcdic(cp)),
             "a" => text(TextEncoding::Ascii),
+            "ptx" if value.trim().is_empty() => return Err(QueryError::Empty),
+            "ptx" => Query::Shown {
+                text: value.clone(),
+                cp,
+                ignore_case: case.ignores(&value),
+            },
             _ => text(TextEncoding::Any(cp)),
         };
         // Check the encoding now, so the searcher cannot fail.
@@ -180,6 +197,35 @@ impl Query {
                 .collect::<Result<Vec<_>, _>>()
                 .map(|bytes| Pattern::new(bytes, Some(TextEncoding::Ascii)))
         };
+        let utf16 = |text: &str| {
+            let units = |c: String| {
+                c.encode_utf16()
+                    .flat_map(u16::to_be_bytes)
+                    .collect::<Vec<_>>()
+            };
+            let bytes = text.chars().flat_map(|c| {
+                let [c, lower, upper] = [
+                    c.to_string(),
+                    c.to_lowercase().to_string(),
+                    c.to_uppercase().to_string(),
+                ]
+                .map(units);
+                // Cases of other lengths keep `c`.
+                let case = |b: Vec<u8>| {
+                    if ignore_case && b.len() == c.len() {
+                        b
+                    } else {
+                        c.clone()
+                    }
+                };
+                case(lower)
+                    .into_iter()
+                    .zip(case(upper))
+                    .map(|(a, b)| [a, b])
+                    .collect::<Vec<_>>()
+            });
+            Pattern::new(bytes.collect(), Some(TextEncoding::Utf16))
+        };
         let ebcdic = |text: &str, cp: CodePage| {
             text.chars()
                 .map(|c| {
@@ -203,6 +249,7 @@ impl Query {
         Ok(match *encoding {
             TextEncoding::Ebcdic(cp) => vec![ebcdic(text, cp)?],
             TextEncoding::Ascii => vec![ascii(text)?],
+            TextEncoding::Utf16 => vec![utf16(text)],
             // Search in whichever encodings can express the text.
             TextEncoding::Any(cp) => {
                 let found: Vec<_> = [ebcdic(text, cp), ascii(text)]
@@ -312,7 +359,7 @@ fn parse_hex(value: &str) -> Result<Vec<u8>, QueryError> {
 pub struct Hit {
     pub rec: Option<RecIdx>,
     pub range: Range<u64>,
-    /// For text, the encoding it was found in: `Ebcdic` or `Ascii`.
+    /// For text, the encoding it was found in: `Ebcdic`, `Ascii` or `Utf16`.
     pub encoding: Option<TextEncoding>,
 }
 
@@ -362,6 +409,10 @@ impl Hit {
         let around = around as u64;
         let matched = bytes(start..end);
         let show = |b: &[u8]| match self.encoding {
+            Some(TextEncoding::Utf16) => {
+                let chars = text::chars(b, true, char::from);
+                chars.map(|(c, _)| text::printable(c)).collect()
+            }
             Some(TextEncoding::Ascii) => printable(&String::from_utf8_lossy(b)),
             Some(TextEncoding::Ebcdic(cp) | TextEncoding::Any(cp)) => {
                 printable(&ebcdic::decode(b, cp))
@@ -374,6 +425,25 @@ impl Hit {
         };
         match query {
             Query::SfType(_) | Query::Page(_) => None,
+            // The text around, not the control sequences.
+            Query::Shown { cp, .. } => {
+                let ascii = self.encoding == Some(TextEncoding::Ascii);
+                let mut glyphs = Vec::new();
+                let single = |b| single_char(b, (!ascii).then_some(*cp));
+                text::glyphs(data, bounds, single, usize::MAX, &mut glyphs);
+                let first = glyphs.partition_point(|g| g.start < start);
+                let last = glyphs.partition_point(|g| g.start < end);
+                let from = first.saturating_sub(around as usize);
+                let to = (last + around as usize).min(glyphs.len());
+                // Drawn in one go, so that gaps at the match's ends show.
+                let upto = |end: usize| text::line(&glyphs[from..end]);
+                let (before, matched, after) = (upto(first), upto(last), upto(to));
+                Some(Context {
+                    matched: matched[before.len()..].to_owned(),
+                    after: after[matched.len()..].to_owned(),
+                    before,
+                })
+            }
             Query::Name(_) => Some(Context {
                 before: String::new(),
                 matched: printable(ebcdic::decode(matched, cp).trim_end()),
@@ -438,11 +508,18 @@ impl MatchCounts {
     }
 }
 
+/// Budget taken by a byte of text read as shown, scanning one being 1.
+const SHOWN_COST: u64 = 16;
+
 /// Search in progress. Hits come in file order.
 pub struct Searcher<'a> {
     data: &'a [u8],
     query: Query,
     patterns: Vec<Pattern>,
+    /// For [`Query::Shown`].
+    phrase: Option<Phrase>,
+    /// Text of the PTX being searched, kept to allocate once.
+    runs: Vec<Run>,
     /// Next byte to scan, record or node to look at.
     next: u64,
     cp: CodePage,
@@ -452,10 +529,20 @@ impl<'a> Searcher<'a> {
     /// `cp` decodes names for [`Query::Name`].
     pub fn new(data: &'a [u8], query: Query, cp: CodePage) -> Result<Self, QueryError> {
         let patterns = query.patterns()?;
+        let phrase = match &query {
+            Query::Shown {
+                text,
+                cp,
+                ignore_case,
+            } => Some(Phrase::new(text, *ignore_case, *cp).ok_or(QueryError::Empty)?),
+            _ => None,
+        };
         Ok(Self {
             data,
             query,
             patterns,
+            phrase,
+            runs: Vec::new(),
             next: 0,
             cp,
         })
@@ -484,6 +571,7 @@ impl<'a> Searcher<'a> {
                 self.walk_names(index, &name, budget_items, hits)
             }
             Query::Page(n) => self.page(index, *n, hits),
+            Query::Shown { .. } => self.walk_shown(index, budget, hits),
             Query::Bytes(_) | Query::Text { .. } => self.scan(index, indexed, budget, hits),
         };
         let complete = indexed >= total && done;
@@ -501,7 +589,9 @@ impl<'a> Searcher<'a> {
     fn position(&self, index: &Index) -> u64 {
         let rec_offset = |i: usize| index.records.get(i).map_or(u64::MAX, |r| r.offset);
         match self.query {
-            Query::SfType(_) | Query::Page(_) => rec_offset(self.next as usize),
+            Query::SfType(_) | Query::Page(_) | Query::Shown { .. } => {
+                rec_offset(self.next as usize)
+            }
             Query::Name(_) => index
                 .tree
                 .nodes()
@@ -526,6 +616,44 @@ impl<'a> Searcher<'a> {
         }
         self.next = end;
         end == index.records.len() as u64
+    }
+
+    /// Reads the text of the next PTX records, each on its own.
+    fn walk_shown(&mut self, index: &Index, budget: usize, hits: &mut Vec<Hit>) -> bool {
+        let Some(phrase) = &self.phrase else {
+            return true;
+        };
+        let mut left = budget as u64;
+        let mut found = Vec::new();
+        while let Some(rec) = index.records.get(self.next as usize) {
+            if left == 0 {
+                return false;
+            }
+            let i = self.next as RecIdx;
+            self.next += 1;
+            let is_text = registry::sf_syntax(rec.id)
+                .is_some_and(|s| s.content == Some(registry::syntax::Content::Ptoca));
+            if !is_text {
+                left = left.saturating_sub(16);
+                continue;
+            }
+            left = left.saturating_sub(16 + SHOWN_COST * rec.span());
+            let data = SfLayout::compute(self.data, rec).0.data;
+            self.runs.clear();
+            self.runs.extend(Runs::new(self.data, data));
+            found.clear();
+            phrase.find(self.data, &self.runs, &mut found);
+            hits.extend(found.drain(..).map(|m| Hit {
+                rec: Some(i),
+                range: m.range,
+                encoding: Some(match m.cp {
+                    _ if m.wide => TextEncoding::Utf16,
+                    Some(cp) => TextEncoding::Ebcdic(cp),
+                    None => TextEncoding::Ascii,
+                }),
+            }));
+        }
+        true
     }
 
     fn walk_names(&mut self, index: &Index, name: &str, budget: u64, hits: &mut Vec<Hit>) -> bool {
@@ -668,6 +796,90 @@ mod tests {
         assert_eq!((c.before.as_str(), c.matched.as_str()), ("", "PAGE2"));
         assert_eq!(context("sf:BPG", 4), None);
         assert_eq!(context("page:2", 4), None);
+    }
+
+    #[test]
+    fn finds_text_as_shown() {
+        use crate::text::tests::{AMB, AMI, cs, trn, trn_wide};
+        let ascii = cs(0xDA, b"Amount");
+        let mut wide = Vec::new();
+        for c in ["A", "m", "o", "u", "n", "t"] {
+            wide.extend(trn_wide(c));
+            wide.extend(cs(AMI, &[0, 9]));
+        }
+        let split = [trn("the Am"), cs(AMI, &[0, 9]), trn("ount")].concat();
+        let words = [trn("Amount"), cs(AMB, &[0, 9]), trn("due now")].concat();
+        let mut file = SfBuilder::new(NOP).data(&trn("Amount")).build();
+        for data in [&ascii, &wide, &split, &words] {
+            file.extend(SfBuilder::new([0xD3, 0xEE, 0x9B]).data(data).build());
+        }
+        let hits = search(&file, "ptx:amount");
+        // Not the NOP, though it holds the same bytes as a PTX.
+        assert_eq!(recs(&hits), [Some(1), Some(2), Some(3), Some(4)]);
+        let cp = TextEncoding::Ebcdic(CodePage::Cp500);
+        let encodings: Vec<_> = hits.iter().map(|h| h.encoding.unwrap()).collect();
+        assert_eq!(
+            encodings,
+            [TextEncoding::Ascii, TextEncoding::Utf16, cp, cp]
+        );
+        // From the first letter to the last, moves included.
+        assert_eq!(hits[2].range.end - hits[2].range.start, 2 + 6 + 4 + 4);
+        assert!(search(&file, "e:the Amount").is_empty());
+
+        let index = Index::build(&file);
+        let context = |input: &str, i: usize, around| {
+            let query = Query::parse(input, &SearchOptions::default()).unwrap();
+            let c = search(&file, input)[i]
+                .context(&file, &index, &query, CodePage::Cp500, around)
+                .unwrap();
+            [c.before, c.matched, c.after]
+        };
+        assert_eq!(context("ptx:amount", 0, 9), ["", "Amount", ""]);
+        assert_eq!(context("ptx:amount", 1, 9), ["", "Amount", ""]);
+        assert_eq!(context("ptx:amount", 2, 2), ["e ", "Am ount", ""]);
+        assert_eq!(context("ptx:amount", 3, 3), ["", "Amount", " | due"]);
+        assert_eq!(
+            context("ptx:amount due", 0, 4),
+            ["", "Amount | due", " now"]
+        );
+
+        assert!(search(&file, "ptx:amount\\C").is_empty());
+        let parse = |input| Query::parse(input, &SearchOptions::default());
+        assert_eq!(parse("ptx: "), Err(QueryError::Empty));
+
+        // In small steps, the same.
+        let mut searcher =
+            Searcher::new(&file, parse("ptx:amount").unwrap(), CodePage::Cp500).unwrap();
+        let mut stepped = Vec::new();
+        while !searcher
+            .advance(&index, file.len() as u64, 1, &mut stepped)
+            .is_complete()
+        {}
+        assert_eq!(stepped, hits);
+    }
+
+    #[test]
+    fn finds_utf16_bytes() {
+        let query = |text: &str, ignore_case| Query::Text {
+            text: text.into(),
+            encoding: TextEncoding::Utf16,
+            ignore_case,
+        };
+        let bytes: Vec<u8> = "Été €".encode_utf16().flat_map(u16::to_be_bytes).collect();
+        let file = SfBuilder::new(NOP).data(&bytes).build();
+        let index = Index::build(&file);
+        let find = |q: Query| {
+            let mut hits = Vec::new();
+            let mut searcher = Searcher::new(&file, q.clone(), CodePage::Cp500).unwrap();
+            searcher.advance(&index, file.len() as u64, usize::MAX, &mut hits);
+            let shown = |h: &Hit| h.context(&file, &index, &q, CodePage::Cp500, 4).unwrap();
+            hits.iter()
+                .map(shown)
+                .map(|c| c.matched + &c.after)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(find(query("été", true)), ["Été €"]);
+        assert!(find(query("été", false)).is_empty());
     }
 
     #[test]

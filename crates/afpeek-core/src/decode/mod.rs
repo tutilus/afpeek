@@ -23,6 +23,7 @@ use crate::registry::{
         TRIPLET_HEADER, Tail,
     },
 };
+use crate::text;
 
 #[derive(Debug)]
 pub struct Decoded {
@@ -503,7 +504,8 @@ impl Decoder<'_> {
                 Some(Value::Code { raw: 0x20, .. }) => {
                     Value::Text(bytes.iter().map(|&b| char::from(b)).collect())
                 }
-                _ => Value::Text(ebcdic::decode_printable(bytes, self.cp)),
+                // Full font names are in UTF-16BE (MO:DCA p. 156, 259).
+                _ => Value::Text(text::decode_printable(bytes, self.cp, &mut false)),
             },
             _ => Value::Bytes,
         }
