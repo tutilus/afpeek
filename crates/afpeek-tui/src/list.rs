@@ -1,43 +1,16 @@
-//! The List panel: tabs over the records, the search matches and the index
-//! anomalies, drawn by one renderer that builds the visible lines only.
+//! Lists of rows (records, matches, anomalies, changes), drawn by one renderer that
+//! builds the visible lines only.
 
 use crossterm::event::KeyCode;
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style, Stylize},
-    text::{Line, Span},
+    text::Line,
     widgets::{Block, List, ListState, Paragraph},
 };
 
 use crate::view::scroll_indicator;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ListTab {
-    #[default]
-    Records,
-    Matches,
-    Anomalies,
-}
-
-impl ListTab {
-    pub const ALL: [ListTab; 3] = [ListTab::Records, ListTab::Matches, ListTab::Anomalies];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            ListTab::Records => "Records",
-            ListTab::Matches => "Matches",
-            ListTab::Anomalies => "Anomalies",
-        }
-    }
-
-    /// The next tab, or the previous one, wrapping.
-    pub fn next(self, forward: bool) -> ListTab {
-        let i = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
-        let step = if forward { 1 } else { Self::ALL.len() - 1 };
-        Self::ALL[(i + step) % Self::ALL.len()]
-    }
-}
 
 /// Rows moved by PageUp and PageDown.
 const PAGE: usize = 20;
@@ -70,33 +43,7 @@ pub fn step(code: KeyCode, selected: Option<usize>, len: usize) -> Option<usize>
     Some(next.min(last))
 }
 
-/// The tabs with their counts, the current one highlighted; only the current
-/// one, with its position, when they do not fit in `width`.
-pub fn title(current: ListTab, counts: [String; 3], width: u16) -> Line<'static> {
-    let label = |tab: ListTab, count: &str| format!(" {} {count} ", tab.name());
-    let mut line = Line::default();
-    for (i, (tab, count)) in ListTab::ALL.into_iter().zip(&counts).enumerate() {
-        if i > 0 {
-            line.push_span(Span::from("│").fg(Color::DarkGray));
-        }
-        let span = Span::from(label(tab, count));
-        line.push_span(if tab == current {
-            span.bold()
-        } else {
-            span.fg(Color::DarkGray)
-        });
-    }
-    if line.width() + 2 <= usize::from(width) {
-        return line;
-    }
-    let i = ListTab::ALL.iter().position(|&t| t == current).unwrap_or(0);
-    Line::from(vec![
-        Span::from(label(current, &counts[i])).bold(),
-        Span::from(format!("{}/3 ", i + 1)).fg(Color::DarkGray),
-    ])
-}
-
-/// What a tab shows: `len` rows, a line for each, the selected row if any.
+/// What a list shows: `len` rows, a line for each, the selected row if any.
 pub struct Rows<F> {
     pub len: usize,
     pub selected: Option<usize>,
@@ -152,13 +99,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tabs_wrap() {
-        assert_eq!(ListTab::Records.next(true), ListTab::Matches);
-        assert_eq!(ListTab::Anomalies.next(true), ListTab::Records);
-        assert_eq!(ListTab::Records.next(false), ListTab::Anomalies);
-    }
-
-    #[test]
     fn steps_stay_in_bounds() {
         assert_eq!(step(KeyCode::Down, Some(4), 5), Some(4));
         assert_eq!(step(KeyCode::PageUp, Some(4), 5), Some(0));
@@ -168,14 +108,5 @@ mod tests {
         assert_eq!(step(KeyCode::Up, None, 5), None);
         assert_eq!(step(KeyCode::Down, Some(0), 0), None);
         assert_eq!(step(KeyCode::Char('x'), Some(0), 5), None);
-    }
-
-    #[test]
-    fn title_shows_the_current_tab_when_narrow() {
-        let counts = || ["205".to_owned(), "3".to_owned(), "0".to_owned()];
-        let wide = title(ListTab::Matches, counts(), 80).to_string();
-        assert_eq!(wide, " Records 205 │ Matches 3 │ Anomalies 0 ");
-        let narrow = title(ListTab::Matches, counts(), 24).to_string();
-        assert_eq!(narrow, " Matches 3 2/3 ");
     }
 }

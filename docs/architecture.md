@@ -359,7 +359,7 @@ The core never reads a file: it takes options (`SearchOptions`, the `CodePage` g
 
 1. defaults;
 2. `$XDG_CONFIG_HOME/afpeek/config.toml`, or `%APPDATA%\afpeek\config.toml` on Windows, or `~/.config/afpeek/config.toml` (`--config <path>` to pick another, `--no-config` to skip it);
-3. command-line options: `--case`, `--code-page`, `--text`, `--boxes`, `--max-matches`, `--view`;
+3. command-line options: `--case`, `--code-page`, `--text`, `--boxes`, `--max-matches`, `--view`, `--tree`, `--panel`;
 4. in a search, `\c` or `\C`.
 
 ```toml
@@ -371,7 +371,9 @@ max_matches = 100000
 code_page = "cp500"     # cp500, cp037
 text_column = "ebcdic"  # ebcdic, ascii: hex view text column at startup
 boxes = true            # labeled boxes under the bytes of the hex view at startup
-view = "overview"       # overview, navigate, inspect, raw: view at startup
+view = "summary"        # summary, records, raw: center at startup
+tree = true             # the tree at startup
+panel = true            # the panel of details at startup
 ```
 
 `afpeek --print-config` writes this example. The file is read as a plain TOML table (`toml`, no derive), setting by setting: a missing file is silent, an unreadable file, invalid TOML, an unknown setting or a bad value is reported in the status bar at startup, and that setting keeps its default while the others apply. A bad command-line option, typed on purpose, is an error.
@@ -382,7 +384,7 @@ view = "overview"       # overview, navigate, inspect, raw: view at startup
 - **More OCA decoders** (after PTOCA, IOCA, GOCA and BCOCA; FOCA fonts are structured fields): submodules of `decode`, selected by `SfSyntax::content`. They also produce `Part`s, so they show up as boxes with no extra UI code. The descriptors (PTD, IDD, GDD) carry OCA data too.
 - **Text encoding from fonts**: PTOCA code points follow the active coded font (SCFL local ID, mapped by the MCF to a code page, possibly double-byte or Unicode). Resolving it needs the page's environment, so it waits until the decoder can see beyond the record.
 - **Constraints when editing** (step 13): values checked against the Range column of the syntax tables, not transcribed yet; triplets and groups added or removed as a whole.
-- **Rendering**: a separate crate, `afpeek-render`, because of its heavy dependencies: blocks first (step 15), whole pages later.
+- **Rendering**: a separate crate, `afpeek-render`, because of its heavy dependencies: blocks first (step 16), whole pages later.
 
 ## Tests
 
@@ -414,7 +416,7 @@ Versions follow [Semantic Versioning](https://semver.org) and are driven by [rel
    3. ~~**GOCA**: drawing orders of GAD (and GDD), across GADs and appended segments.~~ Done.
    4. ~~**BCOCA**: bar code data of BDA (and BDD), with the special functions of 2D bar codes; `sample-barcode.afp`.~~ Done.
    5. ~~**FOCA**: font objects (FNC, FNO, FNI, CPC…), with repeating groups set by their control fields and the FOCA triplets; `sample-font.afp`.~~ Done.
-9. **Views and panels**: the TUI shows one of three views instead of every panel at once, so that it fits an 80×24 terminal and opens on what the file is rather than on raw bytes.
+9. **Views and panels** (replaced by step 15): the TUI shows one of three views instead of every panel at once, so that it fits an 80×24 terminal and opens on what the file is rather than on raw bytes.
    1. ~~**Views**: `1` Overview (Summary, Tree), `2` Navigate (Tree, List), `3` Inspect (List, Fields, Info, Hex), named in a bar at the top; Enter goes down a level (tree → records → detail), Esc back up. `z` zooms the focused panel to the whole screen, `?` shows the keys of the current view. The view at startup is a `config.toml` setting (Overview by default) with a matching command-line option. The Parts panel becomes Fields.~~ Done. In a narrow list, a record shows its offset, acronym and name only.
    2. ~~**Info navigation**: Info takes the focus like the other panels (in the Tab order of its view) and scrolls (`j`/`k`, PageUp/PageDown, `g`/`G`), with an indicator when it holds more than it shows; the scroll resets when the selected part changes.~~ Done. Every panel that scrolls shows the indicator in its bottom border (`▲▼ 2–8/14`, `view::scroll_indicator`): Info counts wrapped lines, through ratatui's `unstable-rendered-line-info` feature; Records rows, Fields parts, Hex rows of bytes. The folded tree shows the arrows only, since counting its visible rows would walk it. Tab goes column by column, each from the top: in Inspect, down the left column (Records, Fields, Info), then Hex.
    3. ~~**Summary and loading progress**: a `Summary` built by the core during `advance` (envelope, size, documents, page groups, pages, inline and external resources by type, objects by type, anomalies by kind), shared with the CLI and MCP. While a large file is indexed, the Summary shows the bytes done out of the total, throughput and time left, and fills in as chunks arrive; every panel stays usable meanwhile.~~ Done. External resources are counted as references (Map and Include fields) until names are matched (Resources tab). The Summary panel takes the focus and scrolls like Info (`view::TextScroll`); once indexed, it shows how long indexing took. It leaves out the data objects (`objects()`, counted over the whole file, resources included): kept in the core for the CLI and the counts per record type of the Matches tab.
@@ -428,7 +430,7 @@ Versions follow [Semantic Versioning](https://semver.org) and are driven by [rel
    1. ~~**Form maps**: BFM, BDG, BMM and what they hold (MCC, MMC, MDD, PGP, MFC, MMO, MMT, MMD, MSU, PEC, PFC, PMC), overlays, print files, document index and resource environment group delimiters, the coexistence fields MCF-1, PTD-1 and PGP-1, and the triplets they use; `sample-formmap.afp`.~~ Done. MMC keywords are a `Tail::Keywords`; a triplet may end with repeated fields (`TripletSyntax::repeat`).
    2. ~~**Index and links**: IEL, LLE, IPG, MPG and their triplets; `sample-index.afp`.~~ Done.
    3. ~~**The rest of MO:DCA**: object maps (MBC, MGO, MPT, MCD), IM images, CDD, PPO, obsolete fields, and all triplets.~~ Done. The method-specific data of an Encrypted Object (X'E0') triplet stays raw.
-   4. ~~**Line Data**: page definitions, data maps (LND, RCD, XMD), conditional processing, and their triplets (`registry::linedata`); `sample-pagedef.afp`.~~ Done. The content of FNG and the name map of FNN stay raw: they belong with showing characters (step 15).
+   4. ~~**Line Data**: page definitions, data maps (LND, RCD, XMD), conditional processing, and their triplets (`registry::linedata`); `sample-pagedef.afp`.~~ Done. The content of FNG and the name map of FNN stay raw: they belong with showing characters (step 16).
 13. **Extraction and editing** (before the CLI, which will use them):
    1. ~~**Extraction**: a page, page group or resource, the content of an object container, text (`extract`); `x` in the TUI.~~ Done. All inline resources are kept: keeping only those used waits for the Resources tab.
    2. ~~**Pending changes**: deletion of records and elements, undo, saving to a new file, with warnings on dangling references and document indexes (`edit`).~~ Done.
@@ -438,8 +440,20 @@ Versions follow [Semantic Versioning](https://semver.org) and are driven by [rel
    6. ~~**Adding triplets and structured fields**: a triplet chosen among those the structured field takes, a repeating group, or a record chosen among those its place allows, a Begin coming with its End; each starts with its mandatory fields, then is filled in as any other. Prerequisite: the registry carries the triplets each structured field takes (the "Triplets" tables of MO:DCA ch. 5) and what each element holds (the structure figures of ch. 4).~~ Done (`edit::add`, `registry::structure`). The order and number of records and triplets are not checked.
    7. ~~**Raw view and editing**: the whole file in hex from its first byte, whatever its structure, bytes between records included, with the limits of records marked; its bytes replaced, inserted and removed without anything being recomputed, to repair damaged files or make invalid ones for tests.~~ Done. View `4`, `raw::RawEdits`.
    8. **Constraints** (later): edits go through the decoded structure, never as blind bytes. Each field is edited according to its definition and the constraints the references give it: type, length, range of values, documented codes and bits, reserved fields kept at zero, mandatory fields kept; triplets and repeating groups according to their syntax. A value breaking a constraint is refused, or kept as an anomaly when the user forces it. Adding or removing data (a triplet, a group, text) changes the sizes that hold it: the writer recomputes the record's length in its introducer, and the lengths and counts that enclose the change (triplet length, repeating group length, control sequence and self-defining field lengths, RDW), within the maximum the references set. Edits are replacements overlaid on the file, which is never modified: the result is written to a new file. Prerequisite: the registry carries each field's range (the Range column of the syntax tables, not transcribed yet) and which field holds the length or count of which part.
-14. **CLI** (`afpeek-cli`): index, tree, decode, search and extract from the command line, with the shared query syntax and configuration.
-15. **Visualizing blocks**: some blocks shown as what they draw, rather than as bytes: images (IOCA), graphics (GOCA), bar codes (BCOCA), font characters (FOCA), in a panel or exported to a file. In `afpeek-render`, because of its dependencies.
+14. **CLI** (`afpeek-cli`): index, tree, decode, search and extract from the command line, with the shared query syntax and configuration. Its output can be JSON, to be used by other tools: for example every NOP of a file, each with its offset, its page and its content, decoded or in hex. The selection is the query syntax of the search (`sf:NOP`), and records are written as they are found, so that a file of several gigabytes is never held in memory.
+15. ~~**Ergonomics: one central view**: instead of four views, a center with what completes it shown on demand.~~ Done, before the CLI. It replaces the views of step 9.
+   - The center shows the summary, the records or the raw bytes (`view::View`); the tree (`T`) and the bottom panel (`i`) show and hide, as chosen in `config.toml` at startup.
+   - The bottom panel has tabs (`view::Tab`): details (fields and hex), matches, anomalies, changes. It follows the selection, and the center follows it.
+   - Info is a popup, on Enter; the record's anomalies show under its fields without it.
+   - `view::Screen` says what is shown, which panels Tab goes through and their areas: on a small screen, the tree gives way first, then the bottom panel, unless they have the focus.
+   - The most useful keys show at the bottom, every command is found by name with Space (`palette`), and runs as its key would.
+16. **Visualizing blocks**: some blocks shown as what they draw, rather than as bytes: images (IOCA), graphics (GOCA), bar codes (BCOCA), font characters (FOCA), in a panel or exported to a file. In `afpeek-render`, because of its dependencies.
+
+Smaller additions, in no order yet:
+
+- **Labels in the raw view**: the labeled boxes of the hex view under the raw bytes too, shown and hidden with `b`. The records in sight are decoded, and no others, the last ones kept so that moving does not decode them again; a record whose bytes were changed has none, its structure being unknown until the file is written and indexed again. Off by default there, since boxes halve the rows.
+- **Going to an address from the records**: `:` opens the raw view; from the records, it should select the record holding the address and put the hex cursor on it, without leaving them.
+- **Selecting bytes** (later): from the cursor, by moving, or from one address to another, in the raw view and the hex view; then copying them (hex or text), writing them to a file, replacing or removing them in one change, searching them.
 
 After v1: a **Resources** tab in the List (name, type, inline or external, uses), which needs each reference (MCF, IPS, IPO, IOB) linked to its resource and prepares extraction.
 

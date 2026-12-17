@@ -41,37 +41,54 @@ afpeek [options] <file.afp>
   --code-page <name>     cp500 or cp037
   --text <encoding>      hex view text column: ebcdic or ascii
   --boxes <on|off>       labeled boxes under the bytes of the hex view
-  --view <name>          view at startup: overview, navigate, inspect or raw
+  --view <name>          center at startup: summary, records or raw
+  --tree <on|off>        show the tree at startup
+  --panel <on|off>       show the panel of details at startup
   --max-matches <n>      matches kept per search
   -V, --version          print the version and exit
   -h, --help             this help
 ```
 
-afpeek shows one view at a time, so that it fits an 80×24 terminal:
+The screen has a center, and what completes it, shown on demand:
 
-| View | Panels |
-|---|---|
-| `1` Overview | Summary, Tree |
-| `2` Navigate | Tree, List |
-| `3` Inspect | List, Fields, Info, Hex |
-| `4` Raw | the whole file in hex |
+```
+ 1 Summary  2 Records  3 Raw                              statement.afp  ?: keys
+┌ Tree ──────────────┐┌ Records ───────────────────────────────────────────────┐
+│▾ BDT DOC00001      ││     C31DB  TLE  DocumentType = Letter                  │
+│  ▾ BPG PGN00001    ││     C32AA  PTX  Jane Doe | 12 Example Street           │
+└────────────────────┘└────────────────────────────────────────────────────────┘
+ Details  Matches 12  Anomalies 0  Changes 2
+┌ Fields ────────────────────┐┌ Hex ───────────────────────────────────────────┐
+│TRNDATA  "Jane Doe"         ││ D1 81 95 85 40 C4 96 85                        │
+└────────────────────────────┘└────────────────────────────────────────────────┘
+ Space commands  Enter info  e edit  +- triplets  Esc back  Tab panel  ? keys
+```
 
-The List has three tabs: **Records** (the structured fields and line records, with index anomalies in place), **Matches** (the results of the current search) and **Anomalies**.
+- **The center** is the summary of the file, its records, or its raw bytes (`1`, `2`, `3`).
+- **The tree** shows and hides with `T`.
+- **The bottom panel**, shown and hidden with `i`, has four tabs (`[`, `]`): the details of the selected record (fields and hex), the matches of the current search, the anomalies, the changes to save. It follows the center, and moving in a list of matches, anomalies or changes moves the center.
+- **Info**, what the references say about a field, opens with Enter on it. A record's own anomalies show in red under its fields.
+
+Enter goes further in (summary, records, details, info), Esc back to the center, then hides the bottom panel. On a small screen, the tree shows only while it has the focus, then the bottom panel too; `z` gives the whole screen to a panel.
 
 ### Keys
 
-`?` shows the keys of the current view.
+The last line shows the keys most useful where the focus is. Space lists every command, to be found by typing a word of its name, with its key; `?` shows all keys.
 
 | Key | Action |
 |---|---|
-| `1` `2` `3` `4` | Overview, Navigate, Inspect, Raw |
-| Enter, Esc | down a level (tree → records → fields), back up |
+| Space | commands by name |
+| `1` `2` `3` | center: Summary, Records, Raw |
+| `T` | show or hide the tree |
+| `i` | show or hide the bottom panel |
+| `[` `]` | previous, next tab of the bottom panel |
+| Enter, Esc | further in, back |
 | Tab, Shift-Tab | next, previous panel |
 | `z` | zoom the focused panel (Esc to leave) |
 | `/` | search |
 | `*` | search the selected record's type |
 | `n` `N` | next, previous match |
-| `m` | list the matches; again, back to the records |
+| `m` | go to the matches; again, back to the center |
 | `a` `A` | next, previous anomaly |
 | `p` | go to page |
 | `:` | go to an offset (hex), in the raw view |
@@ -89,8 +106,7 @@ The List has three tabs: **Records** (the structured fields and line records, wi
 | `b` | hex view: show or hide the boxes, to fit twice as many bytes |
 | `q` | quit |
 | ↑↓ `j` `k`, PgUp PgDn, `g` `G` | move, scroll |
-| ← → `h` `l`, Space | tree: fold, unfold, go to parent |
-| `[` `]` | List: previous, next tab |
+| ← → `h` `l` | tree: fold, unfold, go to parent |
 
 ### Search
 
@@ -158,17 +174,17 @@ The length of the record (and its RDW) follows; it cannot be typed. The lengths 
 
 ### Raw view
 
-`4` shows the file as it is, the cursor on the same byte as in the hex view; Esc goes back to the record under the cursor. Record headers are in blue, with the type of the records beginning on a row at its end if there is room; bytes in no record are in red, those added or changed in green. Search, pages and anomalies work there too.
+`3` shows the file as it is, the cursor on the same byte as in the hex view, with the details of the record under it below; Esc goes back to the records. Record headers are in blue, with the type of the records beginning on a row at its end if there is room; bytes in no record are in red, those added or changed in green. Search, pages and anomalies work there too.
 
 `e` types bytes, with the same keys as `E`, plus Backspace to remove the byte before and `u` to undo; Esc stops. Unlike `E`, nothing is recomputed nor refused: changing a length cuts the file differently. This is why changes to bytes and changes to records are not pending together, and why afpeek opens the file once written, to index it again.
 
 ## Configuration
 
-Settings are read from `~/.config/afpeek/config.toml` (or `$XDG_CONFIG_HOME/afpeek/config.toml`; on Windows `%APPDATA%\afpeek\config.toml`); command-line options override them. `afpeek --print-config` writes a commented example: search case (`smart` by default), maximum matches, EBCDIC code page (`cp500`, `cp037`), the hex view's text column and boxes, and the view at startup. A bad file never prevents afpeek from starting: the problem is shown in the status bar and defaults apply. See `docs/architecture.md`, "Configuration".
+Settings are read from `~/.config/afpeek/config.toml` (or `$XDG_CONFIG_HOME/afpeek/config.toml`; on Windows `%APPDATA%\afpeek\config.toml`); command-line options override them. `afpeek --print-config` writes a commented example: search case (`smart` by default), maximum matches, EBCDIC code page (`cp500`, `cp037`), the hex view's text column and boxes, and what the screen shows at startup. A bad file never prevents afpeek from starting: the problem is shown in the status bar and defaults apply. See `docs/architecture.md`, "Configuration".
 
 ## Roadmap
 
-After 1.0, in order: a CLI, then visualizing blocks (images, graphics, bar codes, font characters). Also planned: a Resources tab linking each reference to its resource, rendering whole pages, and an MCP server for AI-driven AFP handling.
+After 1.0, in order: a CLI able to write JSON (every NOP of a file, for example), then visualizing blocks (images, graphics, bar codes, font characters). Also planned: labels under the bytes of the raw view, selecting a range of bytes to copy, extract or replace, a Resources tab linking each reference to its resource, rendering whole pages, and an MCP server for AI-driven AFP handling.
 
 ## Development
 
