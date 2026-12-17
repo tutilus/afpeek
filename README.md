@@ -69,7 +69,7 @@ The screen has a center, and what completes it, shown on demand:
 - **The bottom panel**, shown and hidden with `i`, has four tabs (`[`, `]`): the details of the selected record (fields and hex), the matches of the current search, the anomalies, the changes to save. It follows the center, and moving in a list of matches, anomalies or changes moves the center.
 - **Info**, what the references say about a field, opens with Enter on it. A record's own anomalies show in red under its fields.
 
-Enter goes further in (summary, records, details, info), Esc back to the center, then hides the bottom panel. On a small screen, the tree shows only while it has the focus, then the bottom panel too; `z` gives the whole screen to a panel.
+Enter goes further in (summary, records, details, info), Esc back to the center, then hides the bottom panel. On a small screen, the tree shows only while it has the focus, then the bottom panel too; `z` gives the whole screen to a panel; with `T`, the center shares it with the tree, still without the bottom panel.
 
 ### Keys
 
