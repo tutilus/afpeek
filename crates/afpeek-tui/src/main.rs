@@ -246,6 +246,8 @@ struct App<'a> {
     focus: Panel,
     /// The focused panel takes the whole screen (`z`).
     zoom: bool,
+    /// With the tree beside it, when it is the center (`T` then).
+    zoom_tree: bool,
     /// Keys popup (`?`), closed by any key but those scrolling it.
     help: bool,
     help_scroll: TextScroll,
@@ -319,6 +321,7 @@ impl<'a> App<'a> {
             focus: screen.view.panel(),
             screen,
             zoom: false,
+            zoom_tree: false,
             help: false,
             help_scroll: TextScroll::default(),
             info: false,
@@ -526,12 +529,15 @@ impl<'a> App<'a> {
                 self.help = true;
                 self.help_scroll = TextScroll::default();
             }
-            KeyCode::Char('z') => self.zoom = !self.zoom,
+            KeyCode::Char('z') => {
+                self.zoom = !self.zoom;
+                self.zoom_tree = false;
+            }
             KeyCode::Char(c) if View::from_digit(c).is_some() => {
                 self.set_view(View::from_digit(c).unwrap_or_default())
             }
-            KeyCode::Tab => self.focus = self.screen.cycle(self.focus, true),
-            KeyCode::BackTab => self.focus = self.screen.cycle(self.focus, false),
+            KeyCode::Tab => self.focus = self.shown().cycle(self.focus, true),
+            KeyCode::BackTab => self.focus = self.shown().cycle(self.focus, false),
             KeyCode::Char(' ') => self.palette = Some(Palette::default()),
             KeyCode::Char('T') => self.toggle_tree(),
             KeyCode::Char('i') => self.toggle_bottom(),
@@ -582,19 +588,60 @@ impl<'a> App<'a> {
         self.show(view.panel());
     }
 
-    /// Shows `panel` and goes there.
+    /// Shows `panel` and goes there. Leaves the zoom, unless it is on the center and
+    /// `panel` is another one, or the tree beside it.
     fn show(&mut self, panel: Panel) {
         if panel == Panel::Raw && self.screen.view != View::Raw {
             self.raw_from_selection();
         }
+        let is_center = View::ALL.iter().any(|v| v.panel() == panel);
+        let stays = self.zooms_center() && (is_center || (panel == Panel::Tree && self.zoom_tree));
         self.screen.reveal(panel);
-        self.zoom = false;
+        if !stays {
+            self.leave_zoom();
+        }
         self.focus = panel;
     }
 
-    /// `T`: shows the tree and goes there, or hides it.
+    fn leave_zoom(&mut self) {
+        self.zoom = false;
+        self.zoom_tree = false;
+    }
+
+    /// Whether the center is zoomed, the tree beside it or not.
+    fn zooms_center(&self) -> bool {
+        let center = self.focus == self.screen.view.panel();
+        self.zoom && (center || (self.zoom_tree && self.focus == Panel::Tree))
+    }
+
+    /// What is on the screen: without the bottom panel when the center is zoomed with
+    /// the tree.
+    fn shown(&self) -> Screen {
+        match self.zooms_center() && self.zoom_tree {
+            true => Screen {
+                tree: true,
+                bottom: false,
+                ..self.screen
+            },
+            false => self.screen,
+        }
+    }
+
+    /// `T`: shows the tree and goes there, or hides it. Beside the center when that is
+    /// zoomed, which it stays.
     fn toggle_tree(&mut self) {
-        if self.screen.tree {
+        if self.zooms_center() {
+            self.zoom_tree = !self.zoom_tree;
+            self.screen.tree = self.zoom_tree;
+            self.focus = match self.zoom_tree {
+                true => Panel::Tree,
+                false => self.screen.view.panel(),
+            };
+            return;
+        }
+        // Under a zoomed panel, the tree is not seen: shown then.
+        let hidden = self.zoom && self.focus != Panel::Tree;
+        if self.screen.tree && !hidden {
             self.screen.tree = false;
             self.refocus();
         } else {
@@ -604,38 +651,45 @@ impl<'a> App<'a> {
 
     /// `i`: shows the bottom panel, or hides it.
     fn toggle_bottom(&mut self) {
-        self.screen.bottom = !self.screen.bottom;
+        let inside = self.screen.tab.panels().contains(&self.focus);
+        // Under a zoomed panel, it is not seen: shown then.
+        let hidden = self.zoom && !inside;
+        self.screen.bottom = hidden || !self.screen.bottom;
         self.refocus();
     }
 
     /// Goes to the center if what had the focus is hidden.
     fn refocus(&mut self) {
-        self.zoom = false;
+        self.leave_zoom();
         if !self.screen.has(self.focus) {
             self.focus = self.screen.view.panel();
         }
     }
 
-    /// `[` `]`: another tab of the bottom panel, which keeps the focus if it has it.
+    /// `[` `]`: another tab of the bottom panel, which keeps the focus, and the zoom,
+    /// if it has them.
     fn next_tab(&mut self, forward: bool) {
         let inside = self.screen.tab.panels().contains(&self.focus);
-        // The first time, the tab it was left on.
-        if self.screen.bottom {
+        // When it was not seen, the tab it was left on first.
+        if self.screen.bottom && (inside || !self.zoom) {
             self.screen.tab = self.screen.tab.next(forward);
         }
         self.screen.bottom = true;
         if inside && self.screen.has(self.screen.tab.panels()[0]) {
             self.focus = self.screen.tab.panels()[0];
+        } else {
+            self.refocus();
         }
-        self.refocus();
     }
 
     /// Esc: leaves the zoom, then the side panels, then the raw bytes, then hides the
     /// bottom panel.
     fn back(&mut self) {
         let center = self.screen.view.panel();
-        if self.zoom {
-            self.zoom = false;
+        if self.zooms_center() && self.focus == Panel::Tree {
+            self.focus = center;
+        } else if self.zoom {
+            self.leave_zoom();
         } else if self.focus != center {
             self.focus = center;
         } else if self.screen.view == View::Raw {
@@ -2121,11 +2175,11 @@ impl<'a> App<'a> {
         self.draw_bar(frame, bar_area);
 
         let areas = match self.zoom {
-            true => view::Areas {
+            true if !self.zoom_tree || !self.zooms_center() => view::Areas {
                 panels: vec![(self.focus, main)],
                 tabs: None,
             },
-            false => self.screen.layout(main, self.focus),
+            _ => self.shown().layout(main, self.focus),
         };
         if let Some(area) = areas.tabs {
             self.draw_tabs(frame, area);
@@ -3267,6 +3321,72 @@ mod tests {
         app.handle_key(KeyCode::Esc);
         assert!(!app.zoom);
         assert_eq!(app.focus, Panel::Hex);
+    }
+
+    #[test]
+    fn panels_show_from_the_zoom() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        let titles = |app: &mut App| {
+            let screen = screen(app);
+            let all = ["Tree", "Summary", "Records", "Raw", "Fields", "Hex", "/"];
+            all.into_iter()
+                .filter(|t| screen.contains(&format!("┌ {t}")))
+                .collect::<Vec<_>>()
+        };
+        // The tree being shown without the zoom, or not.
+        for tree in [true, false] {
+            app.screen.tree = tree;
+            app.screen.bottom = true;
+            app.set_view(View::Records);
+            keys(&mut app, "z");
+            assert_eq!(titles(&mut app), ["Records"]);
+            // Beside the records, still without the details.
+            keys(&mut app, "T");
+            assert_eq!(titles(&mut app), ["Tree", "Records"]);
+            assert_eq!(app.focus, Panel::Tree);
+            // Tab and Enter stay in what is seen.
+            app.handle_key(KeyCode::Tab);
+            assert_eq!(app.focus, Panel::List);
+            app.handle_key(KeyCode::Tab);
+            assert_eq!(app.focus, Panel::Tree);
+            app.handle_key(KeyCode::Enter);
+            assert_eq!(app.focus, Panel::List);
+            assert_eq!(titles(&mut app), ["Tree", "Records"]);
+            // Another center too.
+            keys(&mut app, "3");
+            assert_eq!(titles(&mut app), ["Tree", "Raw"]);
+            keys(&mut app, "2T");
+            app.handle_key(KeyCode::Enter);
+            assert_eq!(app.focus, Panel::Fields, "Enter goes on to the details");
+            assert!(!app.zoom);
+            app.set_view(View::Records);
+            keys(&mut app, "zT");
+            // Esc: to the records, then out of the zoom, with the tree asked for.
+            app.handle_key(KeyCode::Esc);
+            assert_eq!((app.focus, app.zoom), (Panel::List, true));
+            app.handle_key(KeyCode::Esc);
+            assert_eq!(titles(&mut app), ["Tree", "Records", "Fields", "Hex"]);
+        }
+        // The bottom panel as well shows rather than hides unseen.
+        keys(&mut app, "zi");
+        assert_eq!(titles(&mut app), ["Tree", "Records", "Fields", "Hex"]);
+        keys(&mut app, "z]");
+        assert_eq!(app.screen.tab, Tab::Details);
+        assert_eq!(titles(&mut app), ["Tree", "Records", "Fields", "Hex"]);
+        // From a panel below: out of the zoom, to the tree.
+        app.show(Panel::Hex);
+        keys(&mut app, "z");
+        assert_eq!(titles(&mut app), ["Hex"]);
+        keys(&mut app, "T");
+        assert_eq!(app.focus, Panel::Tree);
+        assert_eq!(titles(&mut app), ["Tree", "Records", "Fields", "Hex"]);
+        // The tree alone, then hidden.
+        keys(&mut app, "z");
+        assert_eq!(titles(&mut app), ["Tree"]);
+        keys(&mut app, "T");
+        assert_eq!(titles(&mut app), ["Records", "Fields", "Hex"]);
+        assert_eq!(app.focus, Panel::List);
     }
 
     #[test]
