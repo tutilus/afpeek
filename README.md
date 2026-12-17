@@ -15,6 +15,7 @@ afpeek statement.afp
 - **List of records.** Each record with its type and what it holds: the text of a PTX, the name and value of a TLE, resource and page names, page and medium size, medium map settings (copies, duplex, media), comments.
 - **Search.** Text in EBCDIC and ASCII (vim-like smart case), text as PTX records show it, hex bytes, structured field type, Begin name or page number; results listed with their page and context, counted by record type. The search runs while the file is still being indexed.
 - **Extraction.** A page or page group as a document of its own with its resources, a resource, the font, PDF or image an object container holds, or the text of pages in UTF-8. The file itself is never modified.
+- **Editing.** Change the text of a PTX, delete records, pages or resources; changes wait, can be undone, and are saved to a new file with every length recomputed.
 - **Tolerance.** A damaged file never stops afpeek: unrecognized bytes, bad lengths, missing Ends and badly formed triplets are reported as anomalies, listed and reachable with `a`/`A`.
 - **Envelopes.** `0x5A` streams and RDW-prefixed records (mainframe transfers), including line data in mixed documents.
 
@@ -72,6 +73,10 @@ The List has three tabs: **Records** (the structured fields and line records, wi
 | `a` `A` | next, previous anomaly |
 | `p` | go to page |
 | `x` | extract the selected page, resource, text… |
+| `e` | edit the text of the selected PTX |
+| `d` | delete the selected record, or the element it begins |
+| `u` | undo the last change |
+| `w` | save the changes to a new file |
 | `t` | hex text column: EBCDIC or ASCII |
 | `b` | hex view: show or hide the boxes, to fit twice as many bytes |
 | `q` | quit |
@@ -111,13 +116,25 @@ After `sf:`, the types that fit what is typed (start of an acronym or hex ID, pa
 
 Bytes are copied as they are, in the same envelope. All the inline resources are kept, used or not; document indexes are left out, since their offsets would be wrong. An existing file is never overwritten.
 
+### Editing
+
+Changes are kept apart until saved, and the file opened is never modified: `w` lists them and writes a new file. Changed records are marked `~` and deleted ones `-` in the list; `u` undoes the last change; quitting with unsaved changes asks first. Search and extraction work on the file as it was opened.
+
+`e` lists the pieces of text of a PTX, starting on the one under the hex cursor, so that `/ptx:` then `e` goes straight to a text to change. Enter changes a piece, Enter again applies it. Text stays in its encoding (press `t` first if it is ASCII rather than EBCDIC), and lengths are recomputed, over several control sequences if needed.
+
+- Text is placed piece by piece: what follows on the line does not move, so a longer text may run into it, and text aligned on the right no longer is.
+- A character the encoding lacks is refused, but nothing tells whether the font has it: embedded fonts often hold only the characters of the original text.
+- Text described by glyph IDs (glyph layout chains) is not what the printer presents: it cannot be edited.
+
+`d` deletes a record at once. On a Begin or an End, it deletes the whole element, after a confirmation telling whether a reference to a deleted resource remains. Document indexes are not updated: a warning tells when their offsets become wrong.
+
 ## Configuration
 
 Settings are read from `~/.config/afpeek/config.toml` (or `$XDG_CONFIG_HOME/afpeek/config.toml`; on Windows `%APPDATA%\afpeek\config.toml`); command-line options override them. `afpeek --print-config` writes a commented example: search case (`smart` by default), maximum matches, EBCDIC code page (`cp500`, `cp037`), the hex view's text column and boxes, and the view at startup. A bad file never prevents afpeek from starting: the problem is shown in the status bar and defaults apply. See `docs/architecture.md`, "Configuration".
 
 ## Roadmap
 
-After 1.0, in order: editing AFP files within the constraints of each field (lengths recomputed when data is added), a CLI, then visualizing blocks (images, graphics, bar codes, font characters). Also planned: a Resources tab linking each reference to its resource, rendering whole pages, and an MCP server for AI-driven AFP handling.
+After 1.0, in order: editing the other fields within the constraints of their definition, a CLI, then visualizing blocks (images, graphics, bar codes, font characters). Also planned: a Resources tab linking each reference to its resource, rendering whole pages, and an MCP server for AI-driven AFP handling.
 
 ## Development
 

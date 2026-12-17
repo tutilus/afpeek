@@ -25,6 +25,22 @@ pub(crate) enum Gap {
     Line,
 }
 
+/// What holds a run, which tells how its text can change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Holder {
+    /// Code points between control sequences.
+    Free,
+    /// A TRN, whose LENGTH is at this offset.
+    Transparent { length_at: u64 },
+    /// An RPS, which repeats it.
+    Repeated,
+    /// Follows a UCT, which gives its length (p. 122).
+    Complex,
+    /// Follows the UCT of a glyph layout chain: the glyph IDs are presented, this
+    /// text only says what they mean (p. 122).
+    Glyphs,
+}
+
 /// Characters between two control sequences, or in one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Run {
@@ -33,6 +49,7 @@ pub(crate) struct Run {
     pub gap: Gap,
     /// UTF-16BE, else one byte per character.
     pub wide: bool,
+    pub holder: Holder,
 }
 
 /// Whether `bytes` are UTF-16BE, `previous` being what the run before was.
@@ -41,12 +58,18 @@ pub(crate) struct Run {
 /// map to know. High bytes tell it as well: those of Latin, Greek or Cyrillic
 /// letters are control characters in EBCDIC and ASCII, which text does not hold.
 pub(crate) fn is_wide(bytes: &[u8], previous: bool) -> bool {
-    let high = || bytes.iter().step_by(2);
-    !bytes.is_empty()
-        && bytes.len().is_multiple_of(2)
-        // General punctuation and currency signs (X'20xx') are only told by context.
-        && high().all(|&b| b < 0x40)
-        && (previous || high().any(|&b| b < 0x20))
+    if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
+        return false;
+    }
+    let mut high = bytes.iter().step_by(2);
+    if high.clone().any(|&b| b < 0x20) {
+        // With any other characters, emojis included, as long as they are valid.
+        let (units, _) = bytes.as_chunks::<2>();
+        let units = units.iter().map(|&u| u16::from_be_bytes(u));
+        return char::decode_utf16(units).all(|c| c.is_ok());
+    }
+    // General punctuation and currency signs (X'20xx') are only told by context.
+    previous && high.all(|&b| b < 0x40)
 }
 
 /// Characters of `bytes`, with the bytes each one takes.
@@ -99,6 +122,9 @@ pub(crate) struct Runs<'a> {
     /// Where the last Absolute Move Baseline went, if nothing moved since.
     baseline: Option<[u8; 2]>,
     wide: bool,
+    holder: Holder,
+    /// In a chain holding glyph runs.
+    glyph_chain: bool,
 }
 
 impl<'a> Runs<'a> {
@@ -112,6 +138,8 @@ impl<'a> Runs<'a> {
             gap: Gap::None,
             baseline: None,
             wide: false,
+            holder: Holder::Free,
+            glyph_chain: false,
         }
     }
 
@@ -127,6 +155,7 @@ impl<'a> Runs<'a> {
             range,
             gap: std::mem::replace(&mut self.gap, Gap::None),
             wide: self.wide,
+            holder: std::mem::replace(&mut self.holder, Holder::Free),
         })
     }
 
@@ -147,6 +176,7 @@ impl<'a> Runs<'a> {
             return none;
         }
         self.pos = stop;
+        self.holder = Holder::Free;
         // An odd type is followed by a chained sequence (p. 36).
         self.chained = function & 1 == 1;
         let parameters = length_at + 2..stop;
@@ -155,8 +185,28 @@ impl<'a> Runs<'a> {
             .copied();
         match function & 0xFE {
             // TRN (p. 115), and RPS after its length (p. 82).
-            0xDA => return parameters,
-            0xEE => return (parameters.start + 2).min(stop)..stop,
+            0xDA => {
+                self.holder = Holder::Transparent { length_at };
+                return parameters;
+            }
+            0xEE => {
+                self.holder = Holder::Repeated;
+                return (parameters.start + 2).min(stop)..stop;
+            }
+            // GLC, GIR, GAR, GOR (p. 64-71), then UCT, which ends their chain.
+            0x6C | 0x8A | 0x8C | 0x8E => self.glyph_chain = self.chained,
+            0x6A => {
+                let in_chain = std::mem::take(&mut self.glyph_chain);
+                // CTLNGTH, at 6 from the prefix.
+                let length = &self.file[parameters.start as usize..stop as usize];
+                if length.get(2..4).is_some_and(|l| l != [0, 0]) {
+                    self.holder = if in_chain {
+                        Holder::Glyphs
+                    } else {
+                        Holder::Complex
+                    };
+                }
+            }
             // AMI (p. 51), RMI (p. 80).
             0xC6 | 0xC8 => self.gap = self.gap.max(Gap::Inline),
             // AMB (p. 49): some producers repeat it for each word of a line.
@@ -566,6 +616,9 @@ pub(crate) mod tests {
         assert!(!is_wide(b"12", false));
         assert!(!is_wide(&[0xC1, 0xC2], true));
         assert!(!is_wide(&[0, 0x41, 0], false));
+        // Emojis and Chinese, with a Latin letter.
+        let mixed: Vec<u8> = "a😀中".encode_utf16().flat_map(u16::to_be_bytes).collect();
+        assert!(is_wide(&mixed, false));
         // A surrogate pair, then one cut short.
         let bytes = [0xD8, 0x3D, 0xDE, 0x00, 0xD8, 0x3D];
         let chars: Vec<_> = chars(&bytes, true, char::from).collect();

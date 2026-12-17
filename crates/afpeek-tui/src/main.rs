@@ -6,6 +6,7 @@
 mod complete;
 mod config;
 mod detail;
+mod editor;
 mod export;
 mod list;
 mod rows;
@@ -13,6 +14,7 @@ mod tree_view;
 mod view;
 
 use std::{
+    path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc,
@@ -22,15 +24,16 @@ use std::{
 };
 
 use afpeek_core::{
-    AfpFile, CodePage, Envelope, Hit, Index, IndexBuilder, MatchCounts, NodeId, Progress, Query,
-    QueryError, Record, SearchOptions, Searcher, SfId, Summary, Tree, describe, ebcdic, envelope,
-    registry, search::QUERY_SYNTAX,
+    AfpFile, CodePage, Edits, Envelope, Hit, Index, IndexBuilder, MatchCounts, NodeId, Progress,
+    Query, QueryError, Record, SearchOptions, Searcher, SfId, Summary, TextEncoding, Tree,
+    describe, ebcdic, edit::Change, envelope, registry, search::QUERY_SYNTAX,
 };
 use anyhow::{Context, Result};
 use complete::Completion;
 use config::{Args, Config};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use detail::{Detail, TextColumn};
+use editor::{Action, Editor};
 use export::{Choice, Export, Menu};
 use list::ListTab;
 use ratatui::{
@@ -125,6 +128,21 @@ enum PromptKind {
     Search,
     /// File to extract this to.
     Extract(Choice),
+    /// File to save the changes to.
+    Save,
+}
+
+/// A question answered by `y`, any other key meaning no.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Confirm {
+    question: String,
+    then: Then,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Then {
+    Quit,
+    Delete(std::ops::Range<u32>),
 }
 
 struct Search<'a> {
@@ -176,8 +194,9 @@ struct App<'a> {
     focus: Panel,
     /// The focused panel takes the whole screen (`z`).
     zoom: bool,
-    /// Keys popup (`?`), closed by any key.
+    /// Keys popup (`?`), closed by any key but those scrolling it.
     help: bool,
+    help_scroll: TextScroll,
     /// Selected row of the Records tab: the selected record.
     selected: usize,
     /// First row shown in the Records tab.
@@ -197,6 +216,11 @@ struct App<'a> {
     /// What to extract (`x`).
     menu: Option<Menu>,
     export: Option<Export>,
+    edits: Edits,
+    editor: Option<Editor>,
+    confirm: Option<Confirm>,
+    /// Changes and warnings, shown with the save prompt.
+    changes: Vec<Line<'static>>,
     search: Option<Search<'a>>,
     message: Option<String>,
 }
@@ -225,6 +249,7 @@ impl<'a> App<'a> {
             focus: view.home(),
             zoom: false,
             help: false,
+            help_scroll: TextScroll::default(),
             selected: 0,
             top: 0,
             list_tab: ListTab::default(),
@@ -236,6 +261,10 @@ impl<'a> App<'a> {
             completion: None,
             menu: None,
             export: None,
+            edits: Edits::default(),
+            editor: None,
+            confirm: None,
+            changes: Vec::new(),
             search: None,
             message: None,
         }
@@ -292,11 +321,30 @@ impl<'a> App<'a> {
     fn handle_key(&mut self, code: KeyCode) -> bool {
         self.message = None;
         if self.help {
-            self.help = false;
+            match code {
+                KeyCode::Down | KeyCode::Up | KeyCode::Char('j' | 'k') => {
+                    self.help_scroll.key(code)
+                }
+                KeyCode::PageDown | KeyCode::PageUp => self.help_scroll.key(code),
+                _ => self.help = false,
+            }
+            return true;
+        }
+        if let Some(confirm) = self.confirm.take() {
+            let yes = matches!(code, KeyCode::Char('y' | 'Y'));
+            match confirm.then {
+                Then::Quit => return !yes,
+                Then::Delete(range) if yes => self.delete(range),
+                Then::Delete(_) => {}
+            }
             return true;
         }
         if self.prompt.is_some() {
             self.prompt_key(code);
+            return true;
+        }
+        if self.editor.is_some() {
+            self.editor_key(code);
             return true;
         }
         if self.menu.is_some() {
@@ -311,10 +359,24 @@ impl<'a> App<'a> {
             return true;
         }
         match code {
+            KeyCode::Char('q') if self.edits.is_unsaved() => {
+                let changes = changes_text(self.edits.len());
+                self.confirm = Some(Confirm {
+                    question: format!("Quit and lose {changes}?"),
+                    then: Then::Quit,
+                });
+            }
             KeyCode::Char('q') => return false,
             KeyCode::Char('x') => self.open_menu(),
+            KeyCode::Char('e') => self.open_editor(),
+            KeyCode::Char('d') => self.ask_delete(),
+            KeyCode::Char('u') => self.undo(),
+            KeyCode::Char('w') => self.ask_save(),
             KeyCode::Esc => self.back(),
-            KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('?') => {
+                self.help = true;
+                self.help_scroll = TextScroll::default();
+            }
             KeyCode::Char('z') => self.zoom = !self.zoom,
             KeyCode::Char(c) if View::from_digit(c).is_some() => {
                 self.set_view(View::from_digit(c).unwrap_or_default())
@@ -391,7 +453,8 @@ impl<'a> App<'a> {
         // The last indexed record may continue in records indexed since.
         let stale = |d: &Detail| d.rec != rec || (d.rec + 1 == d.seen && d.seen < records.len());
         if self.detail.as_ref().is_none_or(stale) {
-            self.detail = Some(Detail::new(self.data, records, rec, self.cp));
+            let edited = self.edits.edited(rec as u32);
+            self.detail = Some(Detail::new(self.data, records, rec, edited, self.cp));
         }
     }
 
@@ -518,7 +581,7 @@ impl<'a> App<'a> {
     /// as vim does: repeating a search moves on.
     fn advance_search(&mut self) {
         let from = match (&self.detail, self.current_record()) {
-            (Some(d), Some(r)) if d.rec == r as usize => d.cursor + 1,
+            (Some(d), Some(r)) if d.rec == r as usize => d.position() + 1,
             (_, Some(r)) => self.index.records[r as usize].offset,
             _ => 0,
         };
@@ -628,7 +691,7 @@ impl<'a> App<'a> {
         if let Some(detail) = &mut self.detail
             && hit.rec.is_some()
         {
-            detail.set_cursor(hit.range.start);
+            detail.go_to(hit.range.start);
         }
     }
 
@@ -691,7 +754,9 @@ impl<'a> App<'a> {
                 input.push(c)
             }
             (KeyCode::Char(c), PromptKind::Search) if input.len() < 256 => input.push(c),
-            (KeyCode::Char(c), PromptKind::Extract(_)) if input.len() < 4096 => input.push(c),
+            (KeyCode::Char(c), PromptKind::Extract(_) | PromptKind::Save) if input.len() < 4096 => {
+                input.push(c)
+            }
             (KeyCode::Backspace, _) => {
                 input.pop();
             }
@@ -702,6 +767,7 @@ impl<'a> App<'a> {
                     PromptKind::Page => self.go_to_page(input.parse().unwrap_or(0)),
                     PromptKind::Search => self.start_search(input),
                     PromptKind::Extract(choice) => self.start_export(input, choice),
+                    PromptKind::Save => self.start_save(input),
                 }
             }
             (KeyCode::Esc, _) => self.prompt = None,
@@ -709,10 +775,220 @@ impl<'a> App<'a> {
         }
     }
 
+    /// The selected record, `None` on an anomaly, which is between records.
+    fn selected_record(&self) -> Option<u32> {
+        let on_list = self.focus == Panel::List && self.list_tab != ListTab::Matches;
+        match self.rows.get(self.selected) {
+            Row::Anomaly(_) if on_list => None,
+            _ => self.current_record(),
+        }
+    }
+
+    /// Encoding of text of one byte per character: that of the hex text column.
+    fn text_encoding(&self) -> TextEncoding {
+        match self.text_column {
+            TextColumn::Ebcdic(cp) => TextEncoding::Ebcdic(cp),
+            TextColumn::Ascii => TextEncoding::Ascii,
+        }
+    }
+
+    /// `e`: the texts of the selected PTX.
+    fn open_editor(&mut self) {
+        let Some(rec) = self.selected_record() else {
+            self.message = Some("No record selected".into());
+            return;
+        };
+        self.sync_detail();
+        let encoding = self.text_encoding();
+        match self.edits.fragments(self.data, &self.index, rec, encoding) {
+            Ok(fragments) if fragments.is_empty() => {
+                self.message = Some("No text in this record".into());
+            }
+            Ok(fragments) => {
+                let cursor = self.detail.as_ref().map_or(0, Detail::in_record);
+                self.editor = Some(Editor::new(rec, fragments, cursor));
+            }
+            Err(e) => self.message = Some(format!("Cannot edit: {e}")),
+        }
+    }
+
+    fn editor_key(&mut self, code: KeyCode) {
+        let encoding = self.text_encoding();
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        let (rec, n) = (editor.rec, editor.selected);
+        match editor.key(code) {
+            Action::None => {}
+            Action::Close => self.editor = None,
+            Action::Undo => {
+                self.undo();
+                // It may have been about another record.
+                if self.current_record() == Some(rec) {
+                    self.reload_editor(rec);
+                } else {
+                    self.editor = None;
+                }
+            }
+            Action::Set(text) => {
+                let (data, index) = (self.data, &self.index);
+                match self.edits.set_text(data, index, rec, n, &text, encoding) {
+                    Ok(_) => {
+                        self.detail = None;
+                        self.reload_editor(rec);
+                    }
+                    Err(e) => editor.error = Some(e),
+                }
+            }
+        }
+    }
+
+    /// Reads the texts again after a change, staying on the same one.
+    fn reload_editor(&mut self, rec: u32) {
+        let encoding = self.text_encoding();
+        let fragments = self.edits.fragments(self.data, &self.index, rec, encoding);
+        self.editor = match (self.editor.take(), fragments) {
+            (Some(editor), Ok(fragments)) if !fragments.is_empty() => Some(Editor {
+                selected: editor.selected.min(fragments.len() - 1),
+                fragments,
+                input: None,
+                ..editor
+            }),
+            _ => None,
+        };
+    }
+
+    /// `d`: deletes the selected record, or after a confirmation the element it
+    /// begins or ends.
+    fn ask_delete(&mut self) {
+        let Some(rec) = self.selected_record() else {
+            self.message = Some("No record selected".into());
+            return;
+        };
+        let range = match self.edits.deletion(&self.index, rec) {
+            Ok(range) => range,
+            Err(e) => {
+                self.message = Some(format!("Cannot delete: {e}"));
+                return;
+            }
+        };
+        let by = self.edits.reference_to(self.data, &self.index, &range);
+        if range.len() == 1 && by.is_none() {
+            self.delete(range);
+            return;
+        }
+        let name = self.record_name(range.start);
+        let used = by.map_or(String::new(), |r| {
+            let rec = self.index.records[r as usize];
+            let page = self.tree().page_of(r);
+            let page = page.map_or(String::new(), |p| format!(", page {p}"));
+            let offset = rec.offset;
+            format!(", still named by {} at {offset:X}{page}", acronym(rec.id))
+        });
+        self.confirm = Some(Confirm {
+            question: format!("Delete {name}, {} records{used}?", range.len()),
+            then: Then::Delete(range),
+        });
+    }
+
+    fn delete(&mut self, range: std::ops::Range<u32>) {
+        let name = self.record_name(range.start);
+        self.edits.delete(range);
+        self.message = Some(format!("Deleted {name} (u: undo, w: save)"));
+    }
+
+    /// `u`: undoes the last change and goes there.
+    fn undo(&mut self) {
+        let Some(rec) = self.edits.undo() else {
+            self.message = Some("Nothing to undo".into());
+            return;
+        };
+        self.detail = None;
+        self.selected = self.rows.row_of_record(rec as usize);
+        self.sync_tree();
+        self.message = Some(format!("Undone, {} left", changes_text(self.edits.len())));
+    }
+
+    /// Acronym, and name or content of a record.
+    fn record_name(&self, rec: u32) -> String {
+        let r = rec as usize;
+        let acronym = acronym(self.index.records[r].id);
+        let content = match self.edits.edited(rec) {
+            Some(e) => describe(&e.bytes, std::slice::from_ref(&e.record), 0, self.cp, 30),
+            None => describe(self.data, &self.index.records, r, self.cp, 30),
+        };
+        match content {
+            Some(content) => format!("{acronym} {content}"),
+            None => acronym.to_owned(),
+        }
+    }
+
+    /// `w`: lists the changes and asks for a file.
+    fn ask_save(&mut self) {
+        if self.edits.is_empty() {
+            self.message = Some("No change to save (e: edit text, d: delete)".into());
+            return;
+        }
+        if self.export.is_some() {
+            self.message = Some("Already writing a file (Esc to cancel)".into());
+            return;
+        }
+        let path = Path::new(&self.path);
+        let stem = path
+            .file_stem()
+            .map_or("afp".into(), |s| s.to_string_lossy());
+        let extension = path
+            .extension()
+            .map_or("afp".into(), |s| s.to_string_lossy());
+        let proposed = format!("{stem}-edited.{extension}");
+        self.changes = self.changes_lines();
+        self.prompt = Some((PromptKind::Save, proposed));
+    }
+
+    fn changes_lines(&self) -> Vec<Line<'static>> {
+        const SHOWN: usize = 10;
+        let changes = self.edits.changes();
+        let mut lines: Vec<Line> = changes
+            .iter()
+            .take(SHOWN)
+            .map(|c| match c {
+                Change::Deleted(range) => {
+                    let name = self.record_name(range.start);
+                    let count = match range.len() {
+                        1 => String::new(),
+                        n => format!(", {n} records"),
+                    };
+                    Line::from(format!(" - {name}{count} ")).fg(Color::Red)
+                }
+                Change::Edited(rec) => {
+                    Line::from(format!(" ~ {} ", self.record_name(*rec))).fg(Color::Green)
+                }
+            })
+            .collect();
+        if changes.len() > SHOWN {
+            lines.push(Line::from(format!(" … {} more ", changes.len() - SHOWN)));
+        }
+        if self.edits.breaks_index(&self.index) {
+            let warning = " ! The document index gives offsets that will be wrong ";
+            lines.push(Line::from(warning).fg(Color::Yellow));
+        }
+        lines
+    }
+
+    fn start_save(&mut self, path: String) {
+        match Export::save(&path, self.data, &self.index, &self.edits) {
+            Ok(export) => self.export = Some(export),
+            Err(e) => {
+                self.message = Some(format!("{e:#}"));
+                self.prompt = Some((PromptKind::Save, path));
+            }
+        }
+    }
+
     /// `x`: what can be extracted from the selected node and those holding it.
     fn open_menu(&mut self) {
         if self.export.is_some() {
-            self.message = Some("Already extracting (Esc to cancel)".into());
+            self.message = Some("Already writing a file (Esc to cancel)".into());
             return;
         }
         let node = self.current_record().and_then(|r| self.tree().node_of(r));
@@ -766,6 +1042,9 @@ impl<'a> App<'a> {
         };
         self.message = Some(match done {
             Ok(_) => {
+                if let Some(revision) = export.revision() {
+                    self.edits.mark_saved(revision);
+                }
                 let note = match export.missing_end() {
                     true => "; an End is missing, as in this file",
                     false => "",
@@ -775,7 +1054,7 @@ impl<'a> App<'a> {
             }
             Err(e) => {
                 let path = export.cancel();
-                format!("Not extracted: {}: {e:#}", path.display())
+                format!("Not written: {}: {e:#}", path.display())
             }
         });
     }
@@ -872,6 +1151,9 @@ impl<'a> App<'a> {
         if n.last.is_some() && !n.has_end {
             line.push_span(Span::from("  ! no End").fg(Color::Red));
         }
+        if self.edits.is_deleted(n.begin) {
+            return Line::from(line.to_string()).style(deleted_style());
+        }
         line
     }
 
@@ -928,14 +1210,30 @@ impl<'a> App<'a> {
                     .search
                     .as_ref()
                     .is_some_and(|s| !s.within(rec.offset..rec.end()).is_empty());
-                let marker = if found {
+                let deleted = self.edits.is_deleted(i as u32);
+                let edited = self.edits.edited(i as u32);
+                let marker = if deleted {
+                    Span::from("-").fg(Color::Red).bold()
+                } else if edited.is_some() {
+                    Span::from("~").fg(Color::Green).bold()
+                } else if found {
                     Span::from("●").fg(Color::Yellow)
                 } else {
                     Span::from(" ")
                 };
                 let records = &self.index.records;
-                let content = describe(self.data, records, i, self.cp, width.into());
-                let text = record_text(rec, width, content.is_some());
+                let max = width.into();
+                let content = match edited {
+                    Some(e) => describe(&e.bytes, std::slice::from_ref(&e.record), 0, self.cp, max),
+                    None => describe(self.data, records, i, self.cp, max),
+                };
+                let length = edited.map_or(rec.length, |e| e.record.length);
+                let text = record_text(&Record { length, ..*rec }, width, content.is_some());
+                if deleted {
+                    let content = content.map_or(String::new(), |c| format!("  {c}"));
+                    let text = Span::from(text + &content).style(deleted_style());
+                    return Line::from(vec![marker, text]);
+                }
                 let mut line = Line::from(vec![marker, Span::from(text)]);
                 // Layout anomalies are computed for visible rows only.
                 for a in layout_anomalies(self.data, &self.index, i) {
@@ -951,6 +1249,11 @@ impl<'a> App<'a> {
 
     /// Path to the selected record and the search state, or the prompt, or a message.
     fn status(&self) -> Line<'static> {
+        if let Some(confirm) = &self.confirm {
+            let question = Span::from(confirm.question.clone()).bold();
+            return Line::from(vec![question, Span::from("  y: yes, any other key: no")])
+                .fg(Color::Yellow);
+        }
         match &self.prompt {
             Some((PromptKind::Page, input)) => {
                 return Line::from(format!("Go to page: {input}▏  (Enter, Esc)")).bold();
@@ -966,12 +1269,16 @@ impl<'a> App<'a> {
                     Span::from(format!("  {hint}")).fg(Color::DarkGray),
                 ]);
             }
-            Some((PromptKind::Extract(_), input)) => {
+            Some((kind @ (PromptKind::Extract(_) | PromptKind::Save), input)) => {
                 let hint = match &self.message {
                     Some(error) => Span::from(format!("  {error}")).fg(Color::Red),
                     None => Span::from("  Enter: write  Esc: cancel").fg(Color::DarkGray),
                 };
-                let prompt = Span::from(format!("Extract to: {input}▏")).bold();
+                let verb = match kind {
+                    PromptKind::Save => "Save as",
+                    _ => "Extract to",
+                };
+                let prompt = Span::from(format!("{verb}: {input}▏")).bold();
                 return Line::from(vec![prompt, hint]);
             }
             None => {}
@@ -979,7 +1286,7 @@ impl<'a> App<'a> {
         if let Some(export) = &self.export {
             let done = export.progress().ratio() * 100.0;
             let path = export.path.display();
-            return Line::from(format!("Extracting {done:.0}% to {path}  (Esc to cancel)"))
+            return Line::from(format!("Writing {path}: {done:.0}%  (Esc to cancel)"))
                 .fg(Color::Yellow);
         }
         if let Some(message) = &self.message {
@@ -1079,6 +1386,16 @@ impl<'a> App<'a> {
         if let Some(menu) = &self.menu {
             self.draw_menu(frame, main, menu);
         }
+        if let Some(editor) = &self.editor {
+            let offset = self.index.records[editor.rec as usize].offset;
+            let texts = editor.fragments.len();
+            let encoding = self.text_column.name();
+            let title = format!(" Text of PTX at {offset:X} — {texts} pieces, {encoding} ");
+            editor.draw(frame, main, title);
+        }
+        if matches!(self.prompt, Some((PromptKind::Save, _))) {
+            self.draw_changes(frame, main);
+        }
         if self.help {
             self.draw_help(frame, main);
         }
@@ -1096,7 +1413,16 @@ impl<'a> App<'a> {
             });
         }
         let zoom = if self.zoom { "zoom (Esc)  " } else { "" };
-        let file = Line::from(format!("{zoom}{}  ?: keys ", self.path)).right_aligned();
+        let mut file = Line::from(zoom).right_aligned();
+        if !self.edits.is_empty() {
+            let changes = changes_text(self.edits.len());
+            let text = match self.edits.is_unsaved() {
+                true => format!("{changes}, w: save  "),
+                false => format!("{changes}, saved  "),
+            };
+            file.push_span(Span::from(text).fg(Color::Green).bold());
+        }
+        file.push_span(Span::from(format!("{}  ?: keys ", self.path)));
         let width = u16::try_from(file.width()).unwrap_or(u16::MAX);
         let [left, right] =
             Layout::horizontal([Constraint::Min(0), Constraint::Length(width)]).areas(area);
@@ -1117,6 +1443,23 @@ impl<'a> App<'a> {
         let block = self.block(" Summary ".to_owned(), Panel::Summary);
         let text = Paragraph::new(lines).wrap(Wrap { trim: false });
         self.summary_scroll.render(frame, area, block, text);
+    }
+
+    /// Above the save prompt.
+    fn draw_changes(&self, frame: &mut Frame, area: Rect) {
+        let width = self.changes.iter().map(Line::width).max().unwrap_or(0) as u16 + 2;
+        let height = (self.changes.len() as u16 + 2).min(area.height);
+        let popup = Rect {
+            x: area.x,
+            y: area.bottom() - height,
+            width: width.max(24).min(area.width),
+            height,
+        };
+        let block = Block::bordered()
+            .title(" Changes ")
+            .border_style(Style::new().fg(Color::Cyan));
+        frame.render_widget(Clear, popup);
+        frame.render_widget(Paragraph::new(self.changes.clone()).block(block), popup);
     }
 
     fn draw_menu(&self, frame: &mut Frame, area: Rect, menu: &Menu) {
@@ -1150,7 +1493,10 @@ impl<'a> App<'a> {
         let list = List::new(lines)
             .block(
                 Block::bordered()
-                    .title(" Extract ")
+                    .title(match self.edits.is_empty() {
+                        true => " Extract ",
+                        false => " Extract — from the file, without the changes ",
+                    })
                     .title_bottom(" Enter: choose  Esc: cancel ")
                     .border_style(Style::new().fg(Color::Cyan)),
             )
@@ -1160,7 +1506,7 @@ impl<'a> App<'a> {
         frame.render_stateful_widget(list, popup, &mut state);
     }
 
-    fn draw_help(&self, frame: &mut Frame, area: Rect) {
+    fn draw_help(&mut self, frame: &mut Frame, area: Rect) {
         let lines = help_lines(self.view);
         let width = lines.iter().map(Line::width).max().unwrap_or(0) as u16 + 4;
         let height = lines.len() as u16 + 2;
@@ -1175,7 +1521,8 @@ impl<'a> App<'a> {
             .title_bottom(" any key to close ")
             .border_style(Style::new().fg(Color::Cyan));
         frame.render_widget(Clear, popup);
-        frame.render_widget(Paragraph::new(lines).block(block), popup);
+        let text = Paragraph::new(lines);
+        self.help_scroll.render(frame, popup, block, text);
     }
 
     fn draw_detail(
@@ -1207,6 +1554,10 @@ impl<'a> App<'a> {
         };
         detail.hits = self.search.as_ref().map_or_else(Vec::new, |s| {
             let rec = &self.index.records[detail.rec];
+            // Matches are in the file: not in a record changed since.
+            if self.edits.edited(detail.rec as u32).is_some() {
+                return Vec::new();
+            }
             s.within(rec.offset..rec.end())
                 .iter()
                 .map(|h| h.range.clone())
@@ -1340,7 +1691,7 @@ impl<'a> App<'a> {
 
 /// Keys of the `?` popup: those valid anywhere, then those of the view's panels.
 fn help_lines(view: View) -> Vec<Line<'static>> {
-    const GLOBAL: [(&str, &str); 15] = [
+    const GLOBAL: [(&str, &str); 17] = [
         ("1 2 3", "views: Overview, Navigate, Inspect"),
         ("Enter Esc", "down, up a level"),
         ("Tab S-Tab", "next, previous panel"),
@@ -1352,6 +1703,8 @@ fn help_lines(view: View) -> Vec<Line<'static>> {
         ("a A", "next, previous anomaly"),
         ("p", "go to page"),
         ("x", "extract a page, a resource, text…"),
+        ("e d", "edit the text of a PTX, delete a record"),
+        ("u w", "undo, save the changes to a new file"),
         ("t", "hex text: EBCDIC, ASCII"),
         ("b", "hex: show, hide the boxes"),
         ("?", "these keys"),
@@ -1389,6 +1742,20 @@ fn type_query(id: SfId) -> String {
     match acronym {
         Some(a) => format!("sf:{a}"),
         None => format!("sf:{id}"),
+    }
+}
+
+/// A record or node to be removed, readable where strikethrough does not show.
+fn deleted_style() -> Style {
+    Style::new()
+        .fg(Color::DarkGray)
+        .add_modifier(Modifier::CROSSED_OUT)
+}
+
+fn changes_text(n: usize) -> String {
+    match n {
+        1 => "1 change".to_owned(),
+        n => format!("{n} changes"),
     }
 }
 
@@ -1849,7 +2216,14 @@ mod tests {
         assert!(shown.contains("  z          zoom the panel"));
         assert!(shown.contains(" Hex"));
         assert!(!shown.contains("Space      fold"));
-        // Any key closes it, and does nothing else.
+        // Scrolls on a small screen, down to the last key.
+        for _ in 0..30 {
+            app.handle_key(KeyCode::Char('j'));
+        }
+        let small = screen_sized(&mut app, 80, 24);
+        assert!(small.contains("cursor; PgUp PgDn, g G"), "{small}");
+        assert!(!small.contains("views: Overview"), "{small}");
+        // Any other key closes it, and does nothing else.
         app.handle_key(KeyCode::Char('q'));
         assert!(!app.help);
         app.set_view(View::Navigate);
@@ -2037,6 +2411,158 @@ mod tests {
             app.handle_key(KeyCode::Char(c));
         }
         app.handle_key(KeyCode::Enter);
+    }
+
+    fn keys(app: &mut App, text: &str) {
+        for c in text.chars() {
+            app.handle_key(KeyCode::Char(c));
+        }
+    }
+
+    #[test]
+    fn text_is_edited_then_saved() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        app.set_view(View::Navigate);
+        app.handle_key(KeyCode::Char('w'));
+        assert!(app.message.as_deref().unwrap().starts_with("No change"));
+        // Straight on the text found.
+        type_search(&mut app, "ptx:12 example");
+        let rec = app.current_record().unwrap();
+        app.handle_key(KeyCode::Char('e'));
+        let shown = screen_sized(&mut app, 100, 24);
+        assert!(shown.contains("pieces, CP500"), "{shown}");
+        assert!(shown.contains("│Jane Doe"), "{shown}");
+        app.handle_key(KeyCode::Enter);
+        for _ in "12 Example Street".chars() {
+            app.handle_key(KeyCode::Backspace);
+        }
+        keys(&mut app, "12 rue du Bac €");
+        app.handle_key(KeyCode::Enter);
+        // Refused: the text stays to be corrected.
+        let shown = screen_sized(&mut app, 100, 24);
+        assert!(shown.contains("'€' has no code"), "{shown}");
+        app.handle_key(KeyCode::Backspace);
+        app.handle_key(KeyCode::Backspace);
+        app.handle_key(KeyCode::Enter);
+        assert!(app.editor.as_ref().unwrap().input.is_none());
+        assert_eq!(app.edits.len(), 1);
+        app.handle_key(KeyCode::Esc);
+        let shown = screen_sized(&mut app, 160, 30);
+        assert!(shown.contains("│~      C32AA"), "{shown}");
+        assert!(
+            shown.contains("Jane Doe | 12 rue du Bac | 75000"),
+            "{shown}"
+        );
+        assert!(shown.contains("1 change, w: save"), "{shown}");
+        // Seen decoded, at its offset in the file.
+        app.set_view(View::Inspect);
+        app.focus = Panel::Hex;
+        let shown = screen_sized(&mut app, 140, 40);
+        assert!(shown.contains("│     C32AA  5A"), "{shown}");
+        assert_eq!(app.edits.edited(rec).unwrap().record.length, 3823 - 4);
+
+        // Quitting asks first.
+        assert!(app.handle_key(KeyCode::Char('q')));
+        assert!(screen(&mut app).contains("Quit and lose 1 change?"));
+        assert!(app.handle_key(KeyCode::Char('n')));
+
+        app.handle_key(KeyCode::Char('w'));
+        let shown = screen_sized(&mut app, 100, 24);
+        assert!(
+            shown.contains(" Changes ") && shown.contains("~ PTX Jane Doe"),
+            "{shown}"
+        );
+        assert!(shown.contains("Save as: sample-edited.afp"), "{shown}");
+        let dir = scratch("save");
+        let path = dir.join("edited.afp");
+        type_path(&mut app, &path);
+        while app.export.is_some() {
+            app.advance_export();
+        }
+        assert!(app.message.as_deref().unwrap().starts_with("Wrote "));
+        let written = std::fs::read(&path).unwrap();
+        assert_eq!(written.len(), file.bytes().len() - 4);
+        assert!(Index::build(&written).anomalies.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Saved: nothing to lose.
+        assert!(screen(&mut app).contains("1 change, saved"));
+        assert!(!app.handle_key(KeyCode::Char('q')));
+    }
+
+    #[test]
+    fn records_and_elements_are_deleted_and_undone() {
+        let file = sample_named("sample-index.afp");
+        let mut app = app(file.bytes());
+        app.set_view(View::Navigate);
+        // A record: at once.
+        select(&mut app, "NOP");
+        app.focus = Panel::List;
+        app.handle_key(KeyCode::Char('d'));
+        assert_eq!(app.edits.len(), 1);
+        assert!(
+            app.message
+                .as_deref()
+                .unwrap()
+                .starts_with("Deleted NOP afpeek sample")
+        );
+        app.handle_key(KeyCode::Char('d'));
+        assert_eq!(app.message.as_deref(), Some("Cannot delete: deleted"));
+        app.handle_key(KeyCode::Char('e'));
+        assert_eq!(app.message.as_deref(), Some("Cannot edit: deleted"));
+
+        // A page: after a confirmation.
+        app.go_to_page(2);
+        app.handle_key(KeyCode::Char('d'));
+        assert!(screen_sized(&mut app, 120, 30).contains("Delete BPG PGN00002, 14 records?"));
+        app.handle_key(KeyCode::Char('x'));
+        assert!(
+            app.edits.len() == 1 && app.menu.is_none(),
+            "any other key is no"
+        );
+        app.handle_key(KeyCode::Char('d'));
+        app.handle_key(KeyCode::Char('y'));
+        assert_eq!(app.edits.len(), 2);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let crossed = terminal.backend().buffer().content().iter();
+        let crossed = crossed.filter(|c| c.modifier.contains(Modifier::CROSSED_OUT));
+        assert!(crossed.count() > 100);
+        app.handle_key(KeyCode::Char('w'));
+        let shown = screen_sized(&mut app, 120, 30);
+        assert!(shown.contains("- BPG PGN00002, 14 records"), "{shown}");
+        assert!(shown.contains("offsets that will be wrong"), "{shown}");
+        app.handle_key(KeyCode::Esc);
+
+        // Undone, from anywhere, going back there.
+        app.go_to_page(4);
+        app.handle_key(KeyCode::Char('u'));
+        assert_eq!(app.message.as_deref(), Some("Undone, 1 change left"));
+        assert_eq!(app.tree().page_of(app.current_record().unwrap()), Some(2));
+        app.handle_key(KeyCode::Char('u'));
+        app.handle_key(KeyCode::Char('u'));
+        assert_eq!(app.message.as_deref(), Some("Nothing to undo"));
+        assert!(!app.handle_key(KeyCode::Char('q')));
+    }
+
+    #[test]
+    fn deleting_what_is_used_says_so() {
+        let file = sample_named("sample-formmap.afp");
+        let mut app = app(file.bytes());
+        select(&mut app, "BMO");
+        app.handle_key(KeyCode::Char('d'));
+        let shown = screen_sized(&mut app, 140, 30);
+        assert!(
+            shown.contains("Delete BMO O1SAMPLE, 10 records, still named by MMO"),
+            "{shown}"
+        );
+        // Not on an anomaly: the record after it is not selected.
+        let file = damaged();
+        let mut app = app_with(file.bytes());
+        app.set_view(View::Navigate);
+        app.select_anomaly(0);
+        app.handle_key(KeyCode::Char('d'));
+        assert!(app.edits.is_empty() && app.confirm.is_none());
     }
 
     #[test]

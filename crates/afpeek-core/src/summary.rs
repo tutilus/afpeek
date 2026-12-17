@@ -22,7 +22,7 @@ const OBJECTS: &[SfId] = &[
 
 /// Map and Include fields, which reference resources by name (MO:DCA ch. 4,
 /// "Resource Object Mapping", p. 14, and ch. 5).
-const REFERENCES: &[SfId] = &[
+pub(crate) const REFERENCES: &[SfId] = &[
     SfId([0xD3, 0xAB, 0x8A]), // MCF
     SfId([0xD3, 0xAB, 0xAF]), // MPG
     SfId([0xD3, 0xAB, 0xC3]), // MDR
