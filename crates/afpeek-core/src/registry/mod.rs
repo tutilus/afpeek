@@ -10,6 +10,7 @@ pub mod bcoca;
 mod foca;
 pub mod goca;
 pub mod ioca;
+mod mmc;
 pub mod ptoca;
 mod sf_syntax;
 mod sf_table;
@@ -473,6 +474,13 @@ mod tests {
                     assert!(c.format(c.default).is_some(), "{}", def.acronym);
                     assert!(sf(c.control).is_some());
                 }
+                syntax::Tail::Keywords(k) => {
+                    assert!(k.windows(2).all(|w| w[0].code < w[1].code));
+                    for d in k {
+                        check_fields(d.name, d.fields, 0);
+                        assert_eq!(d.fields.len(), 2, "{}", d.name);
+                    }
+                }
                 _ => {}
             }
         }
@@ -490,6 +498,9 @@ mod tests {
                 .get(usize::from(s.variant))
                 .unwrap_or_else(|| panic!("X'{:02X}' not registered", s.id));
             check_fields(def.name, s.fields, 2);
+            if let Some(r) = s.repeat {
+                check_fields(def.name, r.fields, 0);
+            }
         }
     }
 

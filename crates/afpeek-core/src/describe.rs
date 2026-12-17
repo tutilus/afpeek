@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use crate::decode::{Decoded, Part, Role, Value, decode_in};
+use crate::decode::{Decoded, Part, PartDef, Role, Value, decode_in};
 use crate::ebcdic::{self, CodePage};
 use crate::index::Record;
 use crate::introducer::{SfId, SfLayout};
@@ -11,14 +11,19 @@ use crate::text;
 
 const TLE: SfId = SfId([0xD3, 0xA0, 0x90]);
 const PGD: SfId = SfId([0xD3, 0xA6, 0xAF]);
+const MDD: SfId = SfId([0xD3, 0xA6, 0x88]);
+const MCC: SfId = SfId([0xD3, 0xA2, 0x88]);
+const MFC: SfId = SfId([0xD3, 0xA0, 0x88]);
+const MMC: SfId = SfId([0xD3, 0xA7, 0x88]);
+const PGP: SfId = SfId([0xD3, 0xB1, 0xAF]);
 const NOP: SfId = SfId([0xD3, 0xEE, 0xEE]);
 
 /// Beyond this, only text is read: lists describe records at each redraw.
 const MAX_DECODED: u64 = 8 << 10;
 
 /// What `records[i]` holds, in about `max` characters: the text of a PTX, a NOP
-/// or a line, the name and value of a TLE, the size of a page, the names in other
-/// fields. `None` when there is nothing short to say (images, fonts…).
+/// or a line, the name and value of a TLE, the size of a page or medium, the settings of
+/// a medium map, the names in other fields. `None` when there is nothing short to say (images, fonts…).
 pub fn describe(
     file: &[u8],
     records: &[Record],
@@ -42,7 +47,12 @@ pub fn describe(
                 let decoded = decode_in(file, records, i, cp);
                 match rec.id {
                     TLE => tag(&decoded),
-                    PGD => page_size(&decoded)?,
+                    PGD => size(&decoded, "pg")?,
+                    MDD => medium(&decoded)?,
+                    MCC => copies(&decoded),
+                    MFC => finishing(&decoded),
+                    MMC => modifications(&decoded),
+                    PGP => placements(&decoded),
                     _ => names(&decoded),
                 }
             }
@@ -101,21 +111,119 @@ fn tag(decoded: &Decoded) -> String {
     format!("{} = {}", text("FQName"), text("AttVal"))
 }
 
-/// Page size in millimeters (MO:DCA p. 323).
-fn page_size(decoded: &Decoded) -> Option<String> {
-    let side = |base, units, size| {
+/// Size in millimeters of a page (`what` is "pg", MO:DCA p. 323) or of a medium
+/// ("m", p. 257).
+fn size(decoded: &Decoded, what: &str) -> Option<String> {
+    let side = |axis: char| {
+        let field = |name| number(decoded, &format!("{axis}{what}{name}"));
         // Units are counted over 10 inches or 10 centimeters.
-        let base = match number(decoded, base)? {
+        let base = match field("Base")? {
             0 => 254.0,
             1 => 100.0,
             _ => return None,
         };
-        let units = number(decoded, units).filter(|&n| n > 0)?;
-        Some(number(decoded, size)? as f64 * base / units as f64)
+        let units = field("Units").filter(|&n| n > 0)?;
+        Some(field("Size")? as f64 * base / units as f64)
     };
-    let x = side("XpgBase", "XpgUnits", "XpgSize")?;
-    let y = side("YpgBase", "YpgUnits", "YpgSize")?;
+    let (x, y) = (side('X')?, side('Y')?);
     Some(format!("{x:.0} × {y:.0} mm"))
+}
+
+/// Medium size, if one is given (MO:DCA p. 258), and orientation.
+fn medium(decoded: &Decoded) -> Option<String> {
+    let sides = [number(decoded, "XmSize")?, number(decoded, "YmSize")?];
+    // The size loaded in the printer, or a default.
+    let size = match sides.iter().any(|n| [0, 0xFF_FFFF].contains(n)) {
+        true => "size not specified".to_owned(),
+        false => size(decoded, "m")?,
+    };
+    let orientation = meanings(decoded, "MedOrient").into_iter().next();
+    Some(orientation.map_or(size.clone(), |o| format!("{size}, {o}")))
+}
+
+/// Documented meanings of the codes with this label.
+fn meanings(decoded: &Decoded, label: &str) -> Vec<&'static str> {
+    labeled(decoded, label)
+        .iter()
+        .filter_map(|p| match p.value {
+            Value::Code { meaning, .. } => meaning,
+            _ => None,
+        })
+        .collect()
+}
+
+/// Numbers with these labels in each repeating group, 0 if missing.
+fn groups<const N: usize>(decoded: &Decoded, labels: [&str; N]) -> Vec<[i64; N]> {
+    let number = |group: &Part, label: &str| {
+        let part = group.children.iter().find(|p| p.label == label);
+        match part.map(|p| &p.value) {
+            Some(&Value::Unsigned(n)) => n as i64,
+            Some(&Value::Signed(n)) => n,
+            Some(&Value::Code { raw, .. }) => i64::from(raw),
+            _ => 0,
+        }
+    };
+    let groups = decoded.parts.iter().filter(|p| p.role == Role::Group);
+    groups.map(|g| labels.map(|l| number(g, l))).collect()
+}
+
+/// Copy numbers and the MMC applied to them (MO:DCA p. 246).
+fn copies(decoded: &Decoded) -> String {
+    let groups = groups(decoded, ["Startnum", "Stopnum", "MMCid"]);
+    let lines = groups.iter().map(|[start, stop, mmc]| {
+        let copies = match start == stop {
+            true => format!("copy {start}"),
+            false => format!("copies {start}–{stop}"),
+        };
+        format!("{copies}: MMC {mmc}")
+    });
+    lines.collect::<Vec<_>>().join(", ")
+}
+
+/// Scope and operations (MO:DCA p. 279).
+fn finishing(decoded: &Decoded) -> String {
+    let scope = meanings(decoded, "MFCScpe").join("");
+    let operations = meanings(decoded, "FOpType").join(", ");
+    match operations.is_empty() {
+        true => scope,
+        false => format!("{operations} ({scope})"),
+    }
+}
+
+/// `id: keyword value, …` (MO:DCA p. 289).
+fn modifications(decoded: &Decoded) -> String {
+    let keywords = decoded.parts.iter().filter_map(|p| match p.def {
+        // X'E0' only tells how to read X'E1'.
+        PartDef::Sequence(def) if def.code != 0xE0 => Some((def, p.children.get(1)?)),
+        _ => None,
+    });
+    let keywords = keywords.map(|(def, value)| match &value.value {
+        Value::Code {
+            meaning: Some(m), ..
+        } => (*m).to_owned(),
+        _ => format!("{} {}", def.name, value.value_text()),
+    });
+    let id = number(decoded, "MMCid").unwrap_or(0);
+    format!("{id}: {}", keywords.collect::<Vec<_>>().join(", "))
+}
+
+/// Side, partition, position and rotation of each page (MO:DCA p. 326).
+fn placements(decoded: &Decoded) -> String {
+    let groups = groups(decoded, ["SHside", "XmOset", "YmOset", "PGorient"]);
+    let lines = groups.iter().map(|[side, x, y, rotation]| {
+        let mut line = match side >> 4 {
+            0 => String::new(),
+            partition => format!("partition {partition} "),
+        };
+        line.push_str(if side & 1 == 0 { "front" } else { "back" });
+        line.push_str(&format!(" at {x}, {y}"));
+        // Nine bits of degrees, then minutes.
+        if *rotation != 0 {
+            line.push_str(&format!(" rotated {}°", rotation >> 7));
+        }
+        line
+    });
+    lines.collect::<Vec<_>>().join(", ")
 }
 
 /// Names and other text of the fields, by repeating group after its local ID
@@ -130,6 +238,10 @@ fn names(decoded: &Decoded) -> String {
                     out.push(t);
                 }
                 Value::Code { raw, .. } if p.label == "ResLID" => *id = Some(*raw),
+                // MMO (p. 301), MSU (p. 311), MCF-1 (p. 625).
+                Value::Unsigned(n) if ["OVLid", "SUPid", "CFLid"].contains(&&*p.label) => {
+                    *id = u32::try_from(*n).ok();
+                }
                 _ => {}
             }
             walk(&p.children, out, id);
@@ -220,6 +332,68 @@ mod tests {
         );
         assert_eq!(first("NOP"), "afpeek sample generated by Apache FOP",);
         assert_eq!(first("MDR"), "DejaVuSans TrueType/OpenType Font Resource");
+    }
+
+    #[test]
+    fn form_map_records() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/data/samples/sample-formmap.afp"
+        );
+        let file = std::fs::read(path).unwrap();
+        let index = Index::build(&file);
+        let all = |acronym: &str| -> Vec<String> {
+            let id = registry::sf_by_acronym(acronym).unwrap().id;
+            let records = index.records.iter().enumerate();
+            records
+                .filter(|(_, r)| r.id == id)
+                .map(|(i, _)| describe(&file, &index.records, i, CodePage::Cp500, 200).unwrap())
+                .collect()
+        };
+        assert_eq!(all("BMM"), ["M1LETTER", "M1INVOIC"]);
+        assert_eq!(
+            all("MDD"),
+            [
+                "210 × 297 mm",
+                "210 × 297 mm, Portrait",
+                "size not specified, Landscape"
+            ]
+        );
+        assert_eq!(
+            all("MCC"),
+            ["copy 1: MMC 1, copy 1: MMC 2", "copies 1–2: MMC 1"]
+        );
+        assert_eq!(
+            all("MMC")[0],
+            "1: Media source selector X'01', \
+             Media type local ID, high 0, Media type local ID, low 1, Medium overlay 1, \
+             Normal duplex"
+        );
+        assert_eq!(all("MMC")[2], "1: Simplex, 2-up format");
+        assert_eq!(
+            all("MFC"),
+            [
+                "Corner staple (Document level MFC, all documents)",
+                "Edge stitch (Medium map level MFC, collection of media or sheets)"
+            ]
+        );
+        assert_eq!(
+            all("PGP"),
+            [
+                "front at 0, 0",
+                "front at 0, 0, back at 0, 0",
+                "partition 1 front at 0, 0 rotated 90°, partition 2 front at 8419, -100 rotated 90°"
+            ]
+        );
+        assert_eq!(all("MMO"), ["1: O1SAMPLE"]);
+        assert_eq!(all("MSU"), ["1: SECRET"]);
+        assert_eq!(all("MMT"), ["1: PLAIN"]);
+        assert_eq!(all("MMD"), ["2: STACKER"]);
+        assert_eq!(all("PMC"), ["O1SAMPLE"]);
+        assert_eq!(all("MCF-1"), ["1: X0SAMPLE, 2: T1V10500 C0H20000"]);
+        // Fields missing: nothing invented.
+        assert_eq!(one(SfBuilder::new(MDD.0).build()), None);
+        assert_eq!(one(SfBuilder::new(PGP.0).data(&[1]).build()), None);
     }
 
     #[test]

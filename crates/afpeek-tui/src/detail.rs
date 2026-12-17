@@ -201,12 +201,14 @@ impl Detail {
         block: Block,
         data: &[u8],
         text: TextColumn,
+        boxes: bool,
     ) {
         self.row_len = bytes_per_row(area.width);
         let row_len = self.row_len as u64;
         let rows = (self.range.end - self.range.start).div_ceil(row_len) as usize;
-        // Two lines per row: bytes, then the boxes under them.
-        let visible = (area.height.saturating_sub(2) as usize / 2).max(1);
+        // Bytes, then the boxes under them, if any.
+        let row_height = 1 + usize::from(boxes);
+        let visible = (area.height.saturating_sub(2) as usize / row_height).max(1);
         let cursor_row = ((self.cursor - self.range.start.min(self.cursor)) / row_len) as usize;
         self.hex_top = self
             .hex_top
@@ -222,7 +224,9 @@ impl Detail {
             let start = self.range.start + row as u64 * row_len;
             let end = (start + row_len).min(self.range.end);
             lines.push(self.byte_line(data, text, start..end, &selected));
-            lines.push(self.box_line(start..end));
+            if boxes {
+                lines.push(self.box_line(start..end));
+            }
         }
         let block = scroll_indicator(block, self.hex_top, visible, rows);
         frame.render_widget(Paragraph::new(lines).block(block), area);
@@ -427,6 +431,9 @@ impl Detail {
                     "BCOCA data structure".to_owned()
                 };
                 lines.push(Line::from(line));
+            }
+            PartDef::Sequence(def) if def.spec.doc == SpecDoc::Modca => {
+                lines.push(Line::from(format!("Keyword X'{:02X}'", def.code)));
             }
             PartDef::Sequence(def) => {
                 let format = if def.code > 0xFF { "extended" } else { "long" };

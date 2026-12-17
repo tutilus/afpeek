@@ -155,6 +155,8 @@ struct App<'a> {
     config: Config,
     /// Text column of the hex view: `t` toggles it, an ASCII match switches it.
     text_column: TextColumn,
+    /// Labeled boxes under the bytes of the hex view: `b` toggles them.
+    boxes: bool,
     index: Index,
     rows: Rows,
     progress: Progress,
@@ -199,6 +201,7 @@ impl<'a> App<'a> {
             envelope,
             cp: config.code_page,
             text_column: config.text_column(),
+            boxes: config.boxes,
             config,
             index: Index::default(),
             rows: Rows::default(),
@@ -300,6 +303,7 @@ impl<'a> App<'a> {
             KeyCode::Char('N') => self.next_hit(false),
             KeyCode::Char('a') => self.next_anomaly(true),
             KeyCode::Char('A') => self.next_anomaly(false),
+            KeyCode::Char('b') => self.boxes = !self.boxes,
             KeyCode::Char('t') => self.text_column = self.text_column.toggled(self.cp),
             code => self.key(code),
         }
@@ -1052,7 +1056,14 @@ impl<'a> App<'a> {
                 .collect()
         });
         if let Some(area) = hex_area {
-            detail.draw_hex(frame, area, hex_block, self.data, self.text_column);
+            detail.draw_hex(
+                frame,
+                area,
+                hex_block,
+                self.data,
+                self.text_column,
+                self.boxes,
+            );
         }
         if let Some(area) = fields_area {
             detail.draw_parts(frame, area, fields_block);
@@ -1172,7 +1183,7 @@ impl<'a> App<'a> {
 
 /// Keys of the `?` popup: those valid anywhere, then those of the view's panels.
 fn help_lines(view: View) -> Vec<Line<'static>> {
-    const GLOBAL: [(&str, &str); 13] = [
+    const GLOBAL: [(&str, &str); 14] = [
         ("1 2 3", "views: Overview, Navigate, Inspect"),
         ("Enter Esc", "down, up a level"),
         ("Tab S-Tab", "next, previous panel"),
@@ -1184,6 +1195,7 @@ fn help_lines(view: View) -> Vec<Line<'static>> {
         ("a A", "next, previous anomaly"),
         ("p", "go to page"),
         ("t", "hex text: EBCDIC, ASCII"),
+        ("b", "hex: show, hide the boxes"),
         ("?", "these keys"),
         ("q", "quit"),
     ];
@@ -1796,6 +1808,61 @@ mod tests {
     }
 
     #[test]
+    fn medium_modification_keywords_are_shown() {
+        let file = sample_named("sample-formmap.afp");
+        let mut app = app(file.bytes());
+        select(&mut app, "MMC");
+        app.focus = Panel::Fields;
+        let duplex = |d: &Detail| d.selected_part().unwrap().label == "X'F4' Duplex control";
+        while !duplex(detail(&app)) {
+            app.handle_key(KeyCode::Down);
+        }
+        let screen = screen_sized(&mut app, 160, 50);
+        assert!(screen.contains("│Keyword X'F4'"), "{screen}");
+        assert!(screen.contains("│MO:DCA Reference, p. 290"), "{screen}");
+        app.handle_key(KeyCode::Char('G'));
+        let screen = screen_sized(&mut app, 160, 50);
+        assert!(screen.contains("│  Value  X'02' Normal duplex"), "{screen}");
+    }
+
+    #[test]
+    fn boxes_hide_to_show_more_bytes() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        app.focus = Panel::Hex;
+        select(&mut app, "IPD");
+        let start = app.index.records[detail(&app).rec].offset;
+        let rows = |screen: &str| {
+            let row = |i: u64| format!("│{:>10X}  ", start + 16 * i);
+            (0..100).take_while(|&i| screen.contains(&row(i))).count()
+        };
+        let with = screen_sized(&mut app, 130, 40);
+        assert!(with.contains("└SFType┘"));
+        app.handle_key(KeyCode::Char('b'));
+        let without = screen_sized(&mut app, 130, 40);
+        assert!(!without.contains("└SFType┘"), "{without}");
+        assert_eq!((rows(&with), rows(&without)), (18, 36), "{without}");
+
+        // Colors, selected part, matches and cursor stay; the cursor stays in sight.
+        app.handle_key(KeyCode::Char('G'));
+        let mut terminal = Terminal::new(TestBackend::new(130, 40)).unwrap();
+        for boxes in [false, true] {
+            app.boxes = boxes;
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+            let cursor = inverted(terminal.backend().buffer());
+            let byte = file.bytes()[detail(&app).cursor as usize];
+            assert!(cursor.starts_with(&format!("{byte:02X}")), "{cursor}");
+        }
+        app.handle_key(KeyCode::Char('b'));
+        select(&mut app, "BDT");
+        type_search(&mut app, "x:C3F0");
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert!(buffer.content().iter().any(|c| c.bg == Color::Yellow));
+        assert!(buffer.content().iter().any(|c| c.fg == Color::Blue));
+    }
+
+    #[test]
     fn records_show_what_they_hold() {
         let file = sample();
         let mut app = app(file.bytes());
@@ -2006,6 +2073,7 @@ mod tests {
             max_matches: 3,
             code_page: CodePage::Cp037,
             ascii: true,
+            boxes: false,
             view: View::Inspect,
         };
         let mut app = App::new("sample.afp".into(), data, Envelope::Sf, config);

@@ -1,9 +1,10 @@
 // Transcribed from the syntax tables of MO:DCA 11 ch. 5, at the pages given in
 // `sf_table.rs`. Sorted by ID (checked by a test).
 
+use super::mmc::MMC_KEYWORDS;
 use super::syntax::{
-    Content, FieldDef, FieldType::*, GroupDef, GroupLength, M, O, ROTATION, SfSyntax, Tail,
-    UNIT_BASE, field, reserved, rest,
+    BitDef, Content, FieldDef, FieldType::*, GroupDef, GroupLength, M, O, ROTATION, SfSyntax, Tail,
+    UNIT_BASE, field, flag, reserved, rest,
 };
 use crate::introducer::SfId;
 
@@ -55,6 +56,206 @@ static MPS_GROUPS: GroupDef = GroupDef {
     repeat: None,
 };
 
+/// MCC: copy subgroups (p. 246).
+static MCC_GROUPS: GroupDef = GroupDef {
+    length: GroupLength::Fixed(6),
+    fields: &[
+        field(0, 2, Ubin, "Startnum", "Starting copy number", M),
+        field(2, 2, Ubin, "Stopnum", "Ending copy number", M),
+        reserved(4, 1, M),
+        field(
+            5,
+            1,
+            Ubin,
+            "MMCid",
+            "Medium Modification Control identifier; 0: environment default",
+            M,
+        ),
+    ],
+    triplets: false,
+    repeat: None,
+};
+
+/// MSU (p. 311).
+static MSU_GROUPS: GroupDef = GroupDef {
+    length: GroupLength::Fixed(10),
+    fields: &[
+        field(0, 8, Char, "SUPname", "Name of text suppression", M),
+        reserved(8, 1, M),
+        field(9, 1, Ubin, "SUPid", "Text suppression local identifier", M),
+    ],
+    triplets: false,
+    repeat: None,
+};
+
+/// MMO (p. 301).
+static MMO_GROUPS: GroupDef = GroupDef {
+    length: GroupLength::Field(0),
+    fields: &[
+        field(0, 1, Ubin, "OVLid", "Medium overlay local identifier", M),
+        field(
+            1,
+            1,
+            Bits(&[flag(
+                0,
+                "Raster indicator",
+                &[(1, "Raster; retired for the IBM 3800 printer")],
+            )]),
+            "Flags",
+            "Flags",
+            M,
+        ),
+        reserved(2, 2, M),
+        field(4, 8, Char, "OVLname", "Name of medium overlay", M),
+    ],
+    triplets: false,
+    repeat: None,
+};
+
+/// MCF-1 (p. 625).
+static MCF1_GROUPS: GroupDef = GroupDef {
+    length: GroupLength::Field(0),
+    fields: &[
+        field(0, 1, Ubin, "CFLid", "Coded font local ID", M),
+        reserved(1, 1, M),
+        field(
+            2,
+            1,
+            Code(&[(0x00, "Single-byte coded font")]),
+            "Sectid",
+            "Coded font section ID; X'41'–X'FE': double-byte coded font",
+            M,
+        ),
+        reserved(3, 1, M),
+        field(4, 8, Char, "CFName", "Coded font name", M),
+        field(12, 8, Char, "CPName", "Code page name", M),
+        field(20, 8, Char, "FCSName", "Font character set name", M),
+        field(
+            28,
+            2,
+            Code(ROTATION),
+            "CharRot",
+            "Character rotation for font",
+            O,
+        ),
+    ],
+    triplets: false,
+    repeat: None,
+};
+
+/// PGP: a group per sheet side or partition (p. 326).
+static PGP_GROUPS: GroupDef = GroupDef {
+    length: GroupLength::Leading(1),
+    fields: &[
+        field(0, 1, Ubin, "RGLength", "Length of each repeating group", M),
+        field(
+            1,
+            3,
+            Sbin,
+            "XmOset",
+            "Xm coordinate of page presentation space origin",
+            M,
+        ),
+        field(
+            4,
+            3,
+            Sbin,
+            "YmOset",
+            "Ym coordinate of page presentation space origin",
+            M,
+        ),
+        field(
+            7,
+            2,
+            Code(ROTATION),
+            "PGorient",
+            "The page presentation space X-axis rotation from the X axis of the medium presentation space",
+            M,
+        ),
+        field(
+            9,
+            1,
+            Code(PGP_SIDES),
+            "SHside",
+            "Sheet side and partition selection",
+            M,
+        ),
+        field(
+            10,
+            1,
+            Bits(PGP_FLAGS),
+            "PgFlgs",
+            "Specify additional presentation controls for the partition",
+            O,
+        ),
+        field(
+            11,
+            1,
+            Ubin,
+            "PMCid",
+            "Page Modification Control identifier",
+            O,
+        ),
+    ],
+    triplets: false,
+    repeat: None,
+};
+
+static PGP_SIDES: &[(u32, &str)] = &[
+    (
+        0x00,
+        "Page on front side if no N-up, default page placement on front side if N-up",
+    ),
+    (
+        0x01,
+        "Page on back side if no N-up, default page placement on back side if N-up",
+    ),
+    (0x10, "N-up partition 1, front side"),
+    (0x11, "N-up partition 1, back side"),
+    (0x20, "N-up partition 2, front side"),
+    (0x21, "N-up partition 2, back side"),
+    (0x30, "N-up partition 3, front side"),
+    (0x31, "N-up partition 3, back side"),
+    (0x40, "N-up partition 4, front side"),
+    (0x41, "N-up partition 4, back side"),
+];
+
+/// PgFlgs (p. 330).
+static PGP_FLAGS: &[BitDef] = &[
+    flag(
+        0,
+        "Variable page data",
+        &[
+            (0, "Present variable page data in the partition"),
+            (1, "Do not present variable page data in the partition"),
+        ],
+    ),
+    flag(
+        1,
+        "PMC overlays",
+        &[
+            (0, "Present PMC overlays in partition"),
+            (1, "Do not present PMC overlays in partition"),
+        ],
+    ),
+    flag(
+        2,
+        "PMC overlay position",
+        &[
+            (0, "PMC overlay offset from the page origin"),
+            (1, "PMC overlay offset from the partition origin"),
+        ],
+    ),
+    flag(
+        3,
+        "Page view control",
+        &[
+            (0, "Data intended for viewing"),
+            (1, "Data not intended for viewing"),
+        ],
+    ),
+];
+
 static IOB_X_ROTATION: &[(u32, &str)] = &[
     (0x0000, "0 degrees"),
     (0x2D00, "90 degrees"),
@@ -73,10 +274,58 @@ static IOB_Y_ROTATION: &[(u32, &str)] = &[
 
 #[rustfmt::skip]
 pub(super) static SF_SYNTAX: &[SfSyntax] = &[
+    // MFC, p. 279.
+    sf(0xD3A088, &[
+        field(0, 1, Bits(&[
+            flag(0, "Activate Medium Finishing Control", &[(0, "Process this structured field as a NoOp"), (1, "Process this structured field as specified")]),
+        ]), "MFCFlgs", "Medium Finishing Control flags", M),
+        reserved(1, 1, M),
+        field(2, 1, Code(&[
+            (0x00, "No sheet collection processed at the medium map level"),
+            (0x01, "Begin medium map level sheet collection"),
+            (0x02, "Continue medium map level sheet collection"),
+        ]), "MedColl", "Boundary conditions for medium-map level sheet collection", M),
+        field(3, 1, Code(&[
+            (0x01, "Print file level MFC"),
+            (0x02, "Document level MFC, all documents"),
+            (0x03, "Document level MFC, selected document"),
+            (0x04, "Medium map level MFC, each medium or sheet"),
+            (0x05, "Medium map level MFC, collection of media or sheets"),
+            (0x06, "Retired value"),
+        ]), "MFCScpe", "MFC Scope", M),
+    ], Tail::Triplets),
     // TLE, p. 356.
     sf(0xD3A090, &[], Tail::Triplets),
+    // MCC, p. 246.
+    sf(0xD3A288, &[], Tail::Groups(&MCC_GROUPS)),
     // OBD, p. 313.
     sf(0xD3A66B, &[], Tail::Triplets),
+    // MDD, p. 257. Old MDDs end after YmUnits and should be tolerated (architecture
+    // note): what follows is optional here, mandatory in the table.
+    sf(0xD3A688, &[
+        field(0, 1, Code(UNIT_BASE), "XmBase", "Medium unit base for the X axis", M),
+        field(1, 1, Code(UNIT_BASE), "YmBase", "Medium unit base for the Y axis", M),
+        field(2, 2, Ubin, "XmUnits", "Medium units per unit base for the X axis", M),
+        field(4, 2, Ubin, "YmUnits", "Medium units per unit base for the Y axis", M),
+        field(6, 3, Ubin, "XmSize", "Medium extent for the X axis; 0: not specified, X'FFFFFF': presentation process default", O),
+        field(9, 3, Ubin, "YmSize", "Medium extent for the Y axis; 0: not specified, X'FFFFFF': presentation process default", O),
+        field(12, 1, Bits(&[
+            flag(0, "Medium orientation enablement for cut-sheet printers", &[
+                (0, "Do not pass the medium orientation to cut-sheet printers"),
+                (1, "Pass the medium orientation to cut-sheet printers"),
+            ]),
+        ]), "MDDFlgs", "Specify control information for the media", O),
+    ], Tail::Triplets),
+    // PTD-1, p. 628.
+    sf(0xD3A69B, &[
+        field(0, 1, Code(UNIT_BASE), "XptBase", "Text presentation space unit base for the X axis", M),
+        field(1, 1, Code(UNIT_BASE), "YptBase", "Text presentation space unit base for the Y axis", M),
+        field(2, 2, Ubin, "XptUnits", "Text presentation space units per unit base for the X axis", M),
+        field(4, 2, Ubin, "YptUnits", "Text presentation space units per unit base for the Y axis", M),
+        field(6, 2, Ubin, "XptSize", "Text presentation space extent for the X axis", M),
+        field(8, 2, Ubin, "YptSize", "Text presentation space extent for the Y axis", M),
+        reserved(10, 2, O),
+    ], Tail::None),
     // PGD, p. 323.
     sf(0xD3A6AF, &[
         field(0, 1, Code(UNIT_BASE), "XpgBase", "Page unit base for the X axis", M),
@@ -93,12 +342,28 @@ pub(super) static SF_SYNTAX: &[SfSyntax] = &[
     object(0xD3A6EB, &[rest(0, Undf, "BCOCAdes", "Up to 32,759 bytes of BCOCA-defined descriptor data", O)], Content::BcocaDescriptor),
     // IDD, p. 209.
     object(0xD3A6FB, &[rest(0, Undf, "IOCAdes", "Up to 32,759 bytes of IOCA-defined descriptor data", O)], Content::IocaDescriptor),
+    // MMC, p. 289.
+    sf(0xD3A788, &[
+        field(0, 1, Ubin, "MMCid", "Medium Modification Control identifier", M),
+        field(1, 1, Code(&[(0xFF, "Constant data")]), "Constant", "Constant data", M),
+    ], Tail::Keywords(MMC_KEYWORDS)),
+    // PEC, p. 319.
+    sf(0xD3A7A8, &[reserved(0, 2, M)], Tail::Triplets),
+    // PMC, p. 341.
+    sf(0xD3A7AF, &[
+        field(0, 1, Ubin, "PMCid", "Page Modification Control identifier", M),
+        reserved(1, 1, M),
+    ], Tail::Triplets),
     // BPS, p. 167.
     sf(0xD3A85F, &named("PsegName", "Name of the page segment", M), Tail::Triplets),
     // BOC, p. 155.
     sf(0xD3A892, &named("ObjCName", "Name of the object container", M), Tail::Triplets),
     // BPT, p. 169.
     sf(0xD3A89B, &named("PTdoName", "Name of the presentation text data object", O), Tail::Triplets),
+    // BPF, p. 161.
+    sf(0xD3A8A5, &named("PFName", "Name of the print file", O), Tail::Triplets),
+    // BDI, p. 136.
+    sf(0xD3A8A7, &named("IndxName", "Name of the document index", O), Tail::Triplets),
     // BDT, p. 138.
     sf(0xD3A8A8, &[
         field(0, 8, Char, "DocName", "Name of the document", M),
@@ -110,17 +375,27 @@ pub(super) static SF_SYNTAX: &[SfSyntax] = &[
     sf(0xD3A8AF, &named("PageName", "Name of the page", O), Tail::Triplets),
     // BGR, p. 143.
     sf(0xD3A8BB, &named("GdoName", "Name of the graphics data object", O), Tail::Triplets),
+    // BDG, p. 135.
+    sf(0xD3A8C4, &named("DEGName", "Name of the document environment group", O), Tail::Triplets),
     // BRG, p. 172.
     sf(0xD3A8C6, &named("RGrpName", "Name of the resource group", O), Tail::Triplets),
     // BOG, p. 160.
     sf(0xD3A8C7, &named("OEGName", "Name of the object environment group", O), Tail::Triplets),
     // BAG, p. 130.
     sf(0xD3A8C9, &named("AEGName", "Name of the active environment group", O), Tail::Triplets),
+    // BMM, p. 147.
+    sf(0xD3A8CC, &named("MMName", "Name of the medium map", M), Tail::Triplets),
+    // BFM, p. 141.
+    sf(0xD3A8CD, &named("FMName", "Name of the form map", O), Tail::Triplets),
     // BRS, p. 174.
     sf(0xD3A8CE, &[
         field(0, 8, Char, "RSName", "Identifier of the resource", M),
         reserved(8, 2, M),
     ], Tail::Triplets),
+    // BSG, p. 182.
+    sf(0xD3A8D9, &named("REGName", "Name of the resource environment group", O), Tail::Triplets),
+    // BMO, p. 149.
+    sf(0xD3A8DF, &named("OvlyName", "Name of the overlay", M), Tail::Triplets),
     // BBC, p. 131.
     sf(0xD3A8EB, &named("BCdoName", "Name of the bar code data object", O), Tail::Triplets),
     // BIM, p. 145.
@@ -131,6 +406,10 @@ pub(super) static SF_SYNTAX: &[SfSyntax] = &[
     sf(0xD3A992, &named("ObjCName", "Name of the object container", O), Tail::Triplets),
     // EPT, p. 203.
     sf(0xD3A99B, &named("PTdoName", "Name of the presentation text data object", O), Tail::Triplets),
+    // EPF, p. 200.
+    sf(0xD3A9A5, &named("PFName", "Name of the print file", O), Tail::Triplets),
+    // EDI, p. 189.
+    sf(0xD3A9A7, &named("IndxName", "Name of the document index", O), Tail::Triplets),
     // EDT, p. 190.
     sf(0xD3A9A8, &named("DocName", "Name of the document", O), Tail::Triplets),
     // ENG, p. 196 (the table says "Name of the overlay", a slip for the page group).
@@ -139,26 +418,42 @@ pub(super) static SF_SYNTAX: &[SfSyntax] = &[
     sf(0xD3A9AF, &named("PageName", "Name of the page", O), Tail::Triplets),
     // EGR, p. 192.
     sf(0xD3A9BB, &named("GdoName", "Name of the graphics data object", O), Tail::Triplets),
+    // EDG, p. 188.
+    sf(0xD3A9C4, &named("DEGName", "Name of the document environment group", O), Tail::None),
     // ERG, p. 204.
     sf(0xD3A9C6, &named("RGrpName", "Name of the resource group", O), Tail::Triplets),
     // EOG, p. 199.
     sf(0xD3A9C7, &named("OEGName", "Name of the object environment group", O), Tail::None),
     // EAG, p. 186.
     sf(0xD3A9C9, &named("AEGName", "Name of the active environment group", O), Tail::None),
+    // EMM, p. 194.
+    sf(0xD3A9CC, &named("MMName", "Name of the medium map", O), Tail::None),
+    // EFM, p. 191.
+    sf(0xD3A9CD, &named("FMName", "Name of the form map", O), Tail::None),
     // ERS, p. 205.
     sf(0xD3A9CE, &named("RSName", "Name of the resource", O), Tail::None),
+    // ESG, p. 206.
+    sf(0xD3A9D9, &named("REGName", "Name of the resource environment group", O), Tail::None),
+    // EMO, p. 195.
+    sf(0xD3A9DF, &named("OvlyName", "Name of the overlay", O), Tail::Triplets),
     // EBC, p. 187.
     sf(0xD3A9EB, &named("BCdoName", "Name of the bar code data object", O), Tail::Triplets),
     // EIM, p. 193.
     sf(0xD3A9FB, &named("IdoName", "Name of the image data object", O), Tail::Triplets),
+    // MMT, p. 302 (its table starts the triplets at 8, a slip: RGLength ends at 1).
+    sf(0xD3AB88, &[], Tail::Groups(&TRIPLET_GROUPS)),
     // MCF, p. 250.
     sf(0xD3AB8A, &[], Tail::Groups(&TRIPLET_GROUPS)),
     // MDR, p. 259.
     sf(0xD3ABC3, &[], Tail::Groups(&TRIPLET_GROUPS)),
     // IMM, p. 212.
     sf(0xD3ABCC, &named("MMPName", "Name of the medium map to be invoked", M), Tail::Triplets),
+    // MMD, p. 299.
+    sf(0xD3ABCD, &[], Tail::Groups(&TRIPLET_GROUPS)),
     // MPO, p. 307.
     sf(0xD3ABD8, &[], Tail::Groups(&TRIPLET_GROUPS)),
+    // MSU, p. 311.
+    sf(0xD3ABEA, &[], Tail::Groups(&MSU_GROUPS)),
     // MIO, p. 287: one group holding a Mapping Option triplet.
     sf(0xD3ABFB, &[], Tail::Groups(&TRIPLET_GROUPS)),
     // OBP, p. 315: its single repeating group of fixed fields is laid out in place.
@@ -179,6 +474,11 @@ pub(super) static SF_SYNTAX: &[SfSyntax] = &[
             (0x01, "Page or overlay coordinate system; standard origin"),
             (0x05, "Retired value"),
         ]), "RefCSys", "Reference coordinate system", M),
+    ], Tail::None),
+    // PGP-1, p. 628.
+    sf(0xD3ACAF, &[
+        field(0, 3, Ubin, "XmOset", "Xm coordinate of page presentation space origin", M),
+        field(3, 3, Ubin, "YmOset", "Ym coordinate of page presentation space origin", M),
     ], Tail::None),
     // IPS, p. 237.
     sf(0xD3AF5F, &[
@@ -218,8 +518,33 @@ pub(super) static SF_SYNTAX: &[SfSyntax] = &[
         field(0, 1, Ubin, "RGLength", "Length of each repeating group", M),
         reserved(1, 3, M),
     ], Tail::Groups(&MPS_GROUPS)),
+    // MCF-1, p. 625.
+    sf(0xD3B18A, &[
+        field(0, 1, Ubin, "RGLength", "Length of each repeating group", M),
+        reserved(1, 3, M),
+    ], Tail::Groups(&MCF1_GROUPS)),
     // PTD, p. 354.
     sf(0xD3B19B, &[rest(0, Undf, "PTOCAdes", "Up to 32,759 bytes of PTOCA-defined descriptor data", O)], Tail::None),
+    // PGP, p. 326.
+    sf(0xD3B1AF, &[
+        field(0, 1, Code(&[(0x01, "Reserved constant")]), "Constant", "Reserved constant; must be X'01'", M),
+    ], Tail::Groups(&PGP_GROUPS)),
+    // MMO, p. 301.
+    sf(0xD3B1DF, &[
+        field(0, 1, Ubin, "RGLength", "Length of each repeating group", M),
+        reserved(1, 3, M),
+    ], Tail::Groups(&MMO_GROUPS)),
+    // PFC, p. 321.
+    sf(0xD3B288, &[
+        reserved(0, 1, M),
+        field(1, 1, Bits(&[
+            flag(0, "Fidelity Control Activation", &[
+                (0, "Reset fidelity controls to defaults and apply PFC controls"),
+                (1, "Do not reset fidelity controls to defaults before applying PFC controls"),
+            ]),
+        ]), "PFCFlgs", "Flags", M),
+        reserved(2, 2, M),
+    ], Tail::Triplets),
     // OCD, p. 318.
     sf(0xD3EE92, &[rest(0, Undf, "ObjCdat", "Up to 32,759 bytes of object data", O)], Tail::None),
     // PTX, p. 355.
