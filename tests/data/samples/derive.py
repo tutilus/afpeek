@@ -1,5 +1,5 @@
-"""Derives sample-rdw.afp, sample-damaged.afp, sample-barcode.afp and sample-font.afp
-from sample.afp.
+"""Derives sample-rdw.afp, sample-damaged.afp, sample-barcode.afp, sample-font.afp
+and sample-formmap.afp from sample.afp.
 
 Each damage in sample-damaged.afp is listed in README.md and checked by
 crates/afpeek-core/tests/samples.rs.
@@ -199,3 +199,116 @@ fonts = [bytes(r) for r in recs]
 erg = next(i for i, r in enumerate(fonts) if acronym_is(r, ERG))
 fonts[erg:erg] = code_page + font + coded_font
 open("sample-font.afp", "wb").write(b"".join(fonts))
+
+# Form map: FOP invokes medium maps and includes an overlay without providing them.
+# Both are added to the resource group, under the names the document uses, built
+# from the MO:DCA Reference (structures p. 97-102, fields ch. 5, triplets ch. 6),
+# and the whole is wrapped in a print file (BPF/EPF). The overlay uses the
+# coexistence fields MCF-1 and PTD-1 (p. 625, 628), found in old files.
+BPF, EPF, BFM, EFM, BDG, EDG = "D3A8A5", "D3A9A5", "D3A8CD", "D3A9CD", "D3A8C4", "D3A9C4"
+BMM, EMM, BMO, EMO = "D3A8CC", "D3A9CC", "D3A8DF", "D3A9DF"
+MFC, MCC, MMC, MDD, PEC, PMC = "D3A088", "D3A288", "D3A788", "D3A688", "D3A7A8", "D3A7AF"
+MMT, MMD, MMO, MPO, MSU, PGP, PFC = (
+    "D3AB88", "D3ABCD", "D3B1DF", "D3ABD8", "D3ABEA", "D3B1AF", "D3B288",
+)
+BAG, EAG, MCF1, PGD, PTD1 = "D3A8C9", "D3A9C9", "D3B18A", "D3A6AF", "D3A69B"
+BPT, PTX, EPT = "D3A89B", "D3EE9B", "D3A99B"
+
+
+def s24(n):
+    return n.to_bytes(3, "big", signed=True)
+
+
+def triplet(tid, data):
+    return bytes([len(data) + 2, tid]) + data
+
+
+def group(data):
+    """Repeating group behind a 2-byte RGLength."""
+    return u16(len(data) + 2) + data
+
+
+def fqn(kind, name):
+    return triplet(0x02, bytes([kind, 0x00]) + name.encode("cp500"))
+
+
+def page(x, y, side, rotation=0, flags=None):
+    """PGP group; `flags` are PgFlgs and PMCid."""
+    body = s24(x) + s24(y) + u16(rotation) + bytes([side]) + (flags or b"")
+    return bytes([len(body) + 1]) + body
+
+
+# 1440 units per inch; A4.
+units = bytes(2) + u16(14400) * 2
+a4 = units + s24(11906) + s24(16838) + b"\0"
+now = triplet(0x72, bytes(1) + u16(2026) + bytes([12, 17, 12, 0, 0, 1, 1, 0]))
+form_map = resource("F1SAMPLE", 0xFE, [
+    sf(BFM, ebcdic("F1SAMPLE", 8) + now),
+    sf(BDG, ebcdic("DEG00001", 8)),
+    # Do not stop on exceptions, report them.
+    sf(PFC, bytes(4)
+        + triplet(0x74, bytes.fromhex("00 00 0000"))
+        + triplet(0x75, bytes.fromhex("02 00 01 00 01 00"))
+        + triplet(0x78, bytes.fromhex("02 00000000"))
+        + triplet(0x86, bytes.fromhex("02 00 01 0000"))
+        + triplet(0x87, bytes.fromhex("02 00000000"))
+        + triplet(0x88, bytes.fromhex("02 00 01 0000"))
+        + triplet(0x96, bytes.fromhex("02 00 01 0000"))),
+    sf(PEC, bytes(2)
+        + triplet(0x5A, bytes.fromhex("A8 00 00000000"))
+        + triplet(0x95, bytes.fromhex("0000 00 FF 01 02 0000"))
+        + triplet(0x97, bytes.fromhex("00 0001 0000"))
+        + triplet(0x9E, bytes(2) + "SETUP1".encode("utf-16-be"))),
+    sf(MSU, ebcdic("SECRET", 8) + bytes([0, 1])),
+    sf(PGP, b"\x01" + page(0, 0, 0x00)),
+    sf(MDD, a4),
+    # All documents: a staple in the top-left corner.
+    sf(MFC, bytes.fromhex("80 00 00 02") + triplet(0x85, bytes.fromhex("01 00 00 02 00 FFFF"))),
+    sf(EDG, ebcdic("DEG00001", 8)),
+    # Duplex, with a medium overlay on the front.
+    sf(BMM, ebcdic("M1LETTER", 8) + triplet(0x45, bytes([0, 1]))),
+    sf(MMO, bytes.fromhex("0C 000000 01 00 0000") + ebcdic("O1SAMPLE", 8)),
+    sf(MPO, group(fqn(0x84, "O1SAMPLE") + triplet(0x24, bytes([0x02, 1])))),
+    sf(MMT, group(fqn(0x11, "PLAIN") + triplet(0x22, bytes.fromhex("40 00000001")))),
+    sf(MMD, group(fqn(0x12, "STACKER") + triplet(0x22, bytes.fromhex("42 00000002")))),
+    sf(PGP, b"\x01" + page(0, 0, 0x00) + page(0, 0, 0x01)),
+    sf(MDD, a4 + triplet(0x68, b"\0")),
+    sf(MCC, u16(1) + u16(1) + bytes([0, 1]) + u16(1) + u16(1) + bytes([0, 2])),
+    sf(MMC, bytes.fromhex("01 FF E001 E101 E800 E901 F201 F402")),
+    sf(MMC, bytes.fromhex("02 FF 9000 9102 E001 E101 E800 E901 F301 F402")),
+    sf(PMC, bytes([1, 0]) + triplet(0x6C, b"\xDF" + ebcdic("O1SAMPLE", 8) + s24(720) + s24(720) + u16(0))),
+    # Two stitches at 70 and 220 mm on the left edge.
+    sf(MFC, bytes.fromhex("80 00 01 05")
+        + triplet(0x85, bytes.fromhex("03 00 00 03 02 0005") + u16(70) + u16(220))),
+    sf(EMM, ebcdic("M1LETTER", 8)),
+    # Two pages side by side on a sheet of the loaded size, two copies.
+    sf(BMM, ebcdic("M1INVOIC", 8)),
+    sf(PGP, b"\x01" + page(0, 0, 0x10, 0x2D00, bytes([0x40, 0]))
+        + page(8419, -100, 0x20, 0x2D00, bytes([0x40, 0]))),
+    sf(MDD, units + bytes(6) + b"\x80" + triplet(0x68, b"\x01")),
+    sf(MCC, u16(1) + u16(2) + bytes([0, 1])),
+    sf(MMC, bytes.fromhex("01 FF F401 FC02")),
+    sf(EMM, ebcdic("M1INVOIC", 8)),
+    sf(EFM, ebcdic("F1SAMPLE", 8)),
+])
+overlay = resource("O1SAMPLE", 0xFC, [
+    sf(BMO, ebcdic("O1SAMPLE", 8)),
+    sf(BAG, ebcdic("AEG00001", 8)),
+    # A coded font, then a code page and font character set pair.
+    sf(MCF1, bytes.fromhex("1E 000000")
+        + bytes([1, 0, 0, 0]) + ebcdic("X0SAMPLE", 8) + b"\xFF" * 16 + u16(0)
+        + bytes([2, 0, 0, 0]) + b"\xFF" * 8 + ebcdic("T1V10500", 8) + ebcdic("C0H20000", 8) + u16(0)),
+    sf(PGD, units + s24(11906) + s24(16838) + bytes(3)),
+    sf(PTD1, units + u16(11906) + u16(16838) + bytes(2)),
+    sf(EAG, ebcdic("AEG00001", 8)),
+    sf(BPT, ebcdic("PT000001", 8)),
+    # AMB 720, AMI 720, SCFL 2, TRN.
+    sf(PTX, bytes.fromhex("2BD3 04D3 02D0 04C7 02D0 03F1 02 10DA") + "Sample overlay".encode("cp500")),
+    sf(EPT, ebcdic("PT000001", 8)),
+    sf(EMO, ebcdic("O1SAMPLE", 8)),
+])
+formmap = [bytes(r) for r in recs]
+erg = next(i for i, r in enumerate(formmap) if acronym_is(r, ERG))
+formmap[erg:erg] = form_map + overlay
+formmap = [sf(BPF, ebcdic("PF000001", 8) + now), *formmap, sf(EPF, ebcdic("PF000001", 8))]
+open("sample-formmap.afp", "wb").write(b"".join(formmap))

@@ -9,6 +9,7 @@ Synthetic but realistic AFP files, produced by Apache FOP from `sample.fo`. They
 | `sample-damaged.afp` | `sample.afp` with the damages listed below. |
 | `sample-barcode.afp` | `sample.afp` with two bar code objects added to page 4 (see below). |
 | `sample-font.afp` | `sample.afp` with a FOCA code page, font character set and coded font added to the resource group (see below). |
+| `sample-formmap.afp` | `sample.afp` in a print file (BPF), with the form map and the overlay it refers to added to the resource group (see below). |
 
 ## What `sample.afp` covers
 
@@ -39,6 +40,18 @@ FOP references printer fonts and embeds TrueType fonts in object containers, nev
 
 Every record decodes with no unparsed byte and no anomaly.
 
+## Form map in `sample-formmap.afp`
+
+FOP invokes medium maps and includes an overlay without providing them, so `derive.py` adds them to the resource group under the names the document uses, built from the MO:DCA Reference:
+
+1. `F1SAMPLE`, a form map (BFM) with:
+   - a document environment group (BDG): fidelity and presentation environment controls (PFC, PEC), a text suppression (MSU), page position, A4 medium and a corner staple for each document (PGP, MDD, MFC);
+   - `M1LETTER`, a duplex medium map: medium overlay, media type and destination (MMO, MPO, MMT, MMD), copies (MCC), one MMC per side, a PMC including the overlay, edge stitches;
+   - `M1INVOIC`, two pages side by side (N-up) in two copies.
+2. `O1SAMPLE`, an overlay (BMO) whose active environment group uses the coexistence fields MCF-1 and PTD-1 found in old files.
+
+The whole is wrapped in a print file (BPF, EPF). Every record decodes with no unparsed byte and no anomaly.
+
 ## Damages in `sample-damaged.afp`
 
 1. Extension flag set on the first IMM: the extension length runs past the field (`BadExtension`).
@@ -55,7 +68,7 @@ Decoding adds one anomaly: the bogus IMM extension swallows the IMM's name (`Sho
 tests/data/samples/generate.sh
 ```
 
-It runs FOP with a full JDK through the flake's locked nixpkgs, then `derive.py` for the four variants. Output is deterministic.
+It runs FOP with a full JDK through the flake's locked nixpkgs, then `derive.py` for the five variants. Output is deterministic.
 
 - `fop.xconf.in`: FOP configuration. IBM core fonts with built-in metrics, plus DejaVu Sans embedded (`@DEJAVU_TTF@` is filled in by the script).
 - `logo.png`, `badge.png`: generated test images.

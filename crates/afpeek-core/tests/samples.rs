@@ -747,3 +747,42 @@ fn font_sample_decodes_font_resources() {
         "X'62' Local Date and Time Stamp"
     );
 }
+
+#[test]
+fn form_map_sample_decodes() {
+    let file = sample("sample-formmap.afp");
+    let data = file.bytes();
+    let index = Index::build(data);
+    assert!(index.anomalies.is_empty(), "{:?}", index.anomalies);
+    let tree = &index.tree;
+    // The print file holds the rest: its form map, medium maps and overlay too.
+    assert!(index.records.iter().enumerate().all(|(i, _)| {
+        let node = tree.node_of(i as u32).unwrap();
+        acronym(tree, tree.ancestors(node).last().unwrap()) == "BPF"
+    }));
+    let names = |wanted: &str| -> Vec<String> {
+        let nodes = (0..tree.len() as u32).filter(|&id| acronym(tree, id) == wanted);
+        nodes.map(|id| name(tree, id)).collect()
+    };
+    assert_eq!(names("BFM"), ["F1SAMPLE"]);
+    // Those the document invokes and includes.
+    assert_eq!(names("BMM"), ["M1LETTER", "M1INVOIC"]);
+    assert_eq!(names("BMO"), ["O1SAMPLE"]);
+
+    let decoded = decode_all(data, &index);
+    for d in &decoded {
+        let acronym = d.def.unwrap().acronym;
+        assert!(d.anomalies.is_empty(), "{acronym}: {:?}", d.anomalies);
+        let unparsed = d.flatten().into_iter();
+        let unparsed = unparsed.filter(|(_, p)| p.role == Role::Unparsed).count();
+        assert_eq!(unparsed, 0, "{acronym}");
+    }
+    // Sides of the pages, one by one.
+    let sides: Vec<_> = find(&decoded, "PGP")
+        .flat_map(|d| d.leaves())
+        .filter(|p| p.label == "SHside")
+        .map(|p| p.value_text())
+        .collect();
+    assert_eq!(sides.len(), 5);
+    assert_eq!(sides[4], "X'20' N-up partition 2, front side");
+}

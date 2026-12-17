@@ -372,8 +372,48 @@ impl Decoder<'_> {
                     None => {}
                 }
             }
+            Tail::Keywords(defs) => self.keywords(defs, pos, data.end, out),
             Tail::None if pos < data.end => out.push(Part::unparsed(pos..data.end)),
             Tail::None => {}
+        }
+    }
+
+    /// Two-byte keywords filling `from..end`.
+    fn keywords(&mut self, defs: &'static [SequenceDef], from: u64, end: u64, out: &mut Vec<Part>) {
+        let mut pos = from;
+        while pos < end {
+            let stop = pos + 2;
+            if stop > end {
+                self.anomalies
+                    .push(Anomaly::new(pos, AnomalyKind::BadSequence { length: 1 }));
+                out.push(Part::unparsed(pos..end));
+                return;
+            }
+            let code = u16::from(self.file[pos as usize]);
+            let def = defs.iter().find(|d| d.code == code);
+            let label = match def {
+                Some(d) => format!("X'{code:02X}' {}", d.name),
+                None => format!("Keyword X'{code:02X}'"),
+            };
+            let mut part = Part::new(pos..stop, Role::Sequence, label);
+            match def {
+                Some(d) => {
+                    part.def = PartDef::Sequence(d);
+                    self.fields(d.fields, pos, pos, stop, &mut part.children);
+                    if let Some(Value::Code { meaning, .. }) =
+                        part.children.first_mut().map(|p| &mut p.value)
+                    {
+                        *meaning = Some(d.name);
+                    }
+                }
+                None => {
+                    self.anomalies
+                        .push(Anomaly::new(pos, AnomalyKind::UnknownSequence { code }));
+                    part.children.push(Part::unparsed(pos..stop));
+                }
+            }
+            out.push(part);
+            pos = stop;
         }
     }
 
@@ -553,6 +593,9 @@ impl Decoder<'_> {
         }
         if let Some(s) = syntax {
             pos = self.fields(s.fields, range.start, pos, range.end, children);
+            if let Some(r) = s.repeat {
+                pos = self.repeat(r, range.start, pos, range.end, children);
+            }
         }
         if pos < range.end {
             children.push(Part::unparsed(pos..range.end));
@@ -926,6 +969,75 @@ mod tests {
             d.anomalies,
             [Anomaly::new(25, AnomalyKind::BadGroup { length: 0x30 })]
         );
+    }
+
+    #[test]
+    fn keywords_known_unknown_and_cut() {
+        const MMC: [u8; 3] = [0xD3, 0xA7, 0x88];
+        let data = [1, 0xFF, 0xF4, 0x03, 0x33, 0x01, 0xFC];
+        let file = SfBuilder::new(MMC).data(&data).build();
+        let d = decode_last(&file);
+        let labels: Vec<_> = d.parts[2..].iter().map(|p| p.label.as_ref()).collect();
+        assert_eq!(
+            labels,
+            [
+                "MMCid",
+                "Constant",
+                "X'F4' Duplex control",
+                "Keyword X'33'",
+                "Unparsed"
+            ]
+        );
+        assert_eq!(
+            summary(&d.parts[4].children),
+            [
+                ("Keyword".to_owned(), "X'F4' Duplex control".to_owned()),
+                ("Value".to_owned(), "X'03' Tumble duplex".to_owned()),
+            ]
+        );
+        assert_eq!(
+            kinds(&d),
+            [
+                AnomalyKind::UnknownSequence { code: 0x33 },
+                AnomalyKind::BadSequence { length: 1 }
+            ]
+        );
+    }
+
+    #[test]
+    fn triplets_with_repeated_fields() {
+        // PMC, then mixing rules and a finishing operation with two positions.
+        const PMC: [u8; 3] = [0xD3, 0xA7, 0xAF];
+        let data = [
+            &[1, 0][..],
+            &[6, 0x71, 0x70, 1, 0x73, 0xFF],
+            &[13, 0x85, 3, 0, 0, 3, 2, 0, 5, 0, 70, 0, 220],
+        ]
+        .concat();
+        let d = decode_last(&SfBuilder::new(PMC).data(&data).build());
+        assert!(d.anomalies.is_empty(), "{:?}", d.anomalies);
+        let values = |i: usize, label: &str| -> Vec<String> {
+            let parts = d.parts[i].children.iter().flat_map(|p| &p.children);
+            let parts = parts.filter(|p| p.label == label);
+            parts.map(Part::value_text).collect()
+        };
+        assert_eq!(
+            values(4, "Value"),
+            ["X'01' Overpaint", "X'FF' MO:DCA default mixing rule"]
+        );
+        assert_eq!(values(5, "OpPos"), ["70", "220"]);
+    }
+
+    #[test]
+    fn short_medium_descriptor_is_tolerated() {
+        // Old MDDs end after YmUnits (MO:DCA p. 257).
+        const MDD: [u8; 3] = [0xD3, 0xA6, 0x88];
+        let d = decode_last(
+            &SfBuilder::new(MDD)
+                .data(&[0, 0, 0x38, 0x40, 0x38, 0x40])
+                .build(),
+        );
+        assert!(d.anomalies.is_empty(), "{:?}", d.anomalies);
     }
 
     #[test]

@@ -106,7 +106,7 @@ pub fn triplet_form(id: u8, byte2: Option<u8>)                      // definitio
     -> (Option<&'static TripletDef>, Option<&'static TripletSyntax>);
 
 pub struct SfSyntax { pub id: SfId, pub fields: &'static [FieldDef], pub tail: Tail }
-pub enum Tail { None, Triplets, Groups(&'static GroupDef), Controlled(&'static Controlled) }
+pub enum Tail { None, Triplets, Groups(&'static GroupDef), Controlled(&'static Controlled), Keywords(&'static [SequenceDef]) }
 pub struct GroupDef { pub length: GroupLength, pub fields: &'static [FieldDef], pub triplets: bool,
                       pub repeat: Option<&'static Repeat> }
 pub enum GroupLength { Leading(u8), Field(u16), Fixed(u16), Counted { at: u16, unit: u16 }, Control }
@@ -334,7 +334,7 @@ The core never reads a file: it takes options (`SearchOptions`, the `CodePage` g
 
 1. defaults;
 2. `$XDG_CONFIG_HOME/afpeek/config.toml`, or `%APPDATA%\afpeek\config.toml` on Windows, or `~/.config/afpeek/config.toml` (`--config <path>` to pick another, `--no-config` to skip it);
-3. command-line options: `--case`, `--code-page`, `--text`, `--max-matches`, `--view`;
+3. command-line options: `--case`, `--code-page`, `--text`, `--boxes`, `--max-matches`, `--view`;
 4. in a search, `\c` or `\C`.
 
 ```toml
@@ -345,6 +345,7 @@ max_matches = 100000
 [display]
 code_page = "cp500"     # cp500, cp037
 text_column = "ebcdic"  # ebcdic, ascii: hex view text column at startup
+boxes = true            # labeled boxes under the bytes of the hex view at startup
 view = "overview"       # overview, navigate, inspect: view at startup
 ```
 
@@ -398,8 +399,12 @@ Versions follow [Semantic Versioning](https://semver.org) and are driven by [rel
    1. ~~**By record type from the list**: a key on the selected record searches its type (`sf:` with its ID, as vim's `*`), so finding every NOP needs no typing; `sf:` stays available in `/`.~~ Done. `*`, from any panel, searches `sf:` with the acronym when it names the ID back, else the hex ID (unregistered types, `sf:000000` for line data); the match shown is the next record of that type.
    2. ~~**Matches tab**: the matches of the current search in the List's Matches tab (step 9), the number of matches in its title (marked as partial while the search runs, or truncated at `max_matches`), one line per match (offset, record type, page, context) and a summary of the counts per record type. The counts come from the core so the CLI and MCP can reuse them.~~ Done. The title reads `Matches 15…` while searching and `Matches 100000+` once truncated; the counts by type, most first, head the tab; a line shows the match with 16 bytes of context each side (the type's name for `sf:` and `page:`).
    3. ~~**Feedback from real files**: the hex cursor inverted in both columns, records listed with their content (`describe`), completion of `sf:` types (`registry::complete_sf`, those in the file first), `ptx:` search of text as shown.~~ Done.
-11. **Compact hex view**: a key toggles the labeled boxes under the bytes, so that without them each row of bytes takes one line and more of the record fits on screen; bytes keep their color by role, and the cursor, the selected part and match highlights work the same. Its initial state is a `config.toml` setting with a matching command-line option.
+11. ~~**Compact hex view**: a key toggles the labeled boxes under the bytes, so that without them each row of bytes takes one line and more of the record fits on screen; bytes keep their color by role, and the cursor, the selected part and match highlights work the same. Its initial state is a `config.toml` setting with a matching command-line option.~~ Done. `b`, from any panel; `boxes` under `[display]`, `--boxes on|off`.
 12. **Registry beyond the sample**: the syntax of the remaining MO:DCA structured fields and triplets, then Line Data ones (and FNG, FNN details), checked on real files from `tests/data/private/`.
+   1. ~~**Form maps**: BFM, BDG, BMM and what they hold (MCC, MMC, MDD, PGP, MFC, MMO, MMT, MMD, MSU, PEC, PFC, PMC), overlays, print files, document index and resource environment group delimiters, the coexistence fields MCF-1, PTD-1 and PGP-1, and the triplets they use; `sample-formmap.afp`.~~ Done. MMC keywords are a `Tail::Keywords`; a triplet may end with repeated fields (`TripletSyntax::repeat`).
+   2. **Index and links**: IEL, LLE, IPG, MPG and their triplets.
+   3. **The rest of MO:DCA**: object maps (MBC, MGO, MPT, MCD), IM images, CDD, PPO.
+   4. **Line Data**: page definitions, data maps; FNG and FNN details.
 13. **CLI** (`afpeek-cli`): index, tree, decode and search from the command line, with the shared query syntax and configuration.
 14. **Editing and extraction**: edits go through the decoded structure, never as blind bytes. Each field is edited according to its definition and the constraints the references give it: type, length, range of values, documented codes and bits, reserved fields kept at zero, mandatory fields kept; triplets and repeating groups according to their syntax. A value breaking a constraint is refused, or kept as an anomaly when the user forces it. Adding or removing data (a triplet, a group, text) changes the sizes that hold it: the writer recomputes the record's length in its introducer, and the lengths and counts that enclose the change (triplet length, repeating group length, control sequence and self-defining field lengths, RDW), within the maximum the references set. Edits are replacements overlaid on the file, which is never modified: the result is written to a new file. Extraction writes a page or a resource through the same writer. Prerequisite: the registry carries each field's range (the Range column of the syntax tables, not transcribed yet) and which field holds the length or count of which part.
 15. **Visualizing blocks**: some blocks shown as what they draw, rather than as bytes: images (IOCA), graphics (GOCA), bar codes (BCOCA), font characters (FOCA), in a panel or exported to a file. In `afpeek-render`, because of its dependencies.

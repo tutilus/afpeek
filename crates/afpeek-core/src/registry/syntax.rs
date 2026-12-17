@@ -97,6 +97,9 @@ pub enum Tail {
     Groups(&'static GroupDef),
     /// Groups whose format is set by an earlier structured field of the resource.
     Controlled(&'static Controlled),
+    /// Two-byte keywords, a code and its parameter, described by the one whose
+    /// `code` it is (MMC).
+    Keywords(&'static [SequenceDef]),
 }
 
 /// Repeating group (MO:DCA ch. 3, p. 28).
@@ -214,6 +217,8 @@ pub struct TripletSyntax {
     /// Index of its definition in `triplet_variants(id)`.
     pub variant: u8,
     pub fields: &'static [FieldDef],
+    /// Fields repeated after `fields` up to the triplet's end.
+    pub repeat: Option<&'static Repeat>,
 }
 
 pub(super) const M: bool = true;

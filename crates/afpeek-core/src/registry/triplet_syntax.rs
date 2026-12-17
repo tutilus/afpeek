@@ -2,7 +2,8 @@
 // `triplet_table.rs`. Offsets count from Tlength. Sorted by ID (checked by a test).
 
 use super::syntax::{
-    BitDef, FieldType::*, M, O, ROTATION, TripletSyntax, UNIT_BASE, field, flag, reserved, rest,
+    BitDef, FieldType::*, M, O, ROTATION, Repeat, TripletSyntax, UNIT_BASE, field, flag, reserved,
+    rest,
 };
 
 static FQN_TYPES: &[(u32, &str)] = &[
@@ -193,8 +194,81 @@ const fn triplet(id: u8, fields: &'static [super::syntax::FieldDef]) -> TripletS
         qualifier: None,
         variant: 0,
         fields,
+        repeat: None,
     }
 }
+
+/// Fields, then `repeat` up to the triplet's end.
+const fn repeating(
+    id: u8,
+    fields: &'static [super::syntax::FieldDef],
+    repeat: &'static Repeat,
+) -> TripletSyntax {
+    let mut t = triplet(id, fields);
+    t.repeat = Some(repeat);
+    t
+}
+
+/// X'71': two-byte keywords (p. 433).
+static MIXING_RULES: Repeat = Repeat {
+    offset: 2,
+    size: 2,
+    first: 1,
+    label: "Mixing rule",
+    fields: &[
+        field(
+            0,
+            1,
+            Code(&[
+                (0x70, "Background on background"),
+                (0x71, "Background on foreground"),
+                (0x72, "Foreground on background"),
+                (0x73, "Foreground on foreground"),
+            ]),
+            "Keyword",
+            "Mixing type",
+            M,
+        ),
+        field(
+            1,
+            1,
+            Code(&[
+                (0x01, "Overpaint"),
+                (0x02, "Underpaint"),
+                (0x03, "Blend"),
+                (0xFF, "MO:DCA default mixing rule"),
+            ]),
+            "Value",
+            "Mixing rule",
+            M,
+        ),
+    ],
+};
+
+/// X'85' (p. 449).
+static FINISHING_POSITIONS: Repeat = Repeat {
+    offset: 9,
+    size: 2,
+    first: 1,
+    label: "Position",
+    fields: &[field(
+        0,
+        2,
+        Ubin,
+        "OpPos",
+        "Operation position on finishing operation axis in millimeters",
+        M,
+    )],
+};
+
+/// X'95' (p. 476).
+static RENDERING_INTENT: &[(u32, &str)] = &[
+    (0x00, "perceptual"),
+    (0x01, "media-relative colorimetric"),
+    (0x02, "saturation"),
+    (0x03, "ICC-absolute colorimetric"),
+    (0xFF, "not specified"),
+];
 
 /// A form selected by byte 2, defined by `triplet_variants(id)[variant]`.
 const fn form(
@@ -208,6 +282,7 @@ const fn form(
         qualifier: Some(qualifier),
         variant,
         fields,
+        repeat: None,
     }
 }
 
@@ -258,6 +333,19 @@ pub(super) static TRIPLET_SYNTAX: &[TripletSyntax] = &[
         field(56, 8, Char, "ObjLev", "Release level or version number of the object type", O),
         field(64, 32, Char, "CompName", "Name of company or organization that owns object definition", O),
     ]),
+    // p. 382. The set's meaning depends on its type; the codes do not overlap.
+    triplet(0x18, &[
+        field(2, 1, Code(&[(0x01, "Presentation"), (0x05, "Archive/Presentation")]), "IStype", "Specifies the type of interchange set", M),
+        field(3, 2, Code(&[
+            (0x0001, "MO:DCA AFP/A"),
+            (0x0900, "MO:DCA IS/1"),
+            (0x0980, "MO:DCA IS/1 + Function Set(s)"),
+            (0x0C00, "Retired value"),
+            (0x0D00, "MO:DCA IS/3"),
+            (0x0D01, "MO:DCA AFP/A, MO:DCA IS/3"),
+            (0x0D80, "MO:DCA IS/3 + Function Set(s)"),
+        ]), "ISid", "Interchange set identifier", M),
+    ]),
     // p. 384.
     triplet(0x1F, &[
         field(2, 1, Code(&[
@@ -295,6 +383,11 @@ pub(super) static TRIPLET_SYNTAX: &[TripletSyntax] = &[
         ]), "ObjType", "Specifies the object type", M),
         field(3, 7, Code(&[]), "ConData", "Constant data", M),
     ]),
+    // p. 391.
+    triplet(0x22, &[
+        field(2, 1, Code(&[(0x30, "Retired value"), (0x40, "Media Type resource"), (0x42, "Media Destination resource")]), "ResType", "Specifies the resource type", M),
+        field(3, 4, Code(&[]), "ResLID", "Specifies the extended resource local ID", M),
+    ]),
     // p. 393.
     triplet(0x24, &[
         field(2, 1, Code(&[(0x00, "Usage-dependent"), (0x02, "Page Overlay"), (0x05, "Coded Font")]), "ResType", "Specifies the resource type", M),
@@ -312,6 +405,16 @@ pub(super) static TRIPLET_SYNTAX: &[TripletSyntax] = &[
     // p. 398.
     triplet(0x43, &[
         field(2, 1, Code(&[]), "DesPosID", "Specifies the associated Object Area Position structured field", M),
+    ]),
+    // p. 399.
+    triplet(0x45, &[
+        reserved(2, 1, M),
+        field(3, 1, Code(&[
+            (0x01, "Eject to new sheet"),
+            (0x02, "Conditional eject to next partition"),
+            (0x03, "Conditional eject to next front-side partition"),
+            (0x04, "Conditional eject to next back-side partition"),
+        ]), "EjCtrl", "Media eject controls", M),
     ]),
     // p. 403.
     triplet(0x4B, &[
@@ -343,9 +446,23 @@ pub(super) static TRIPLET_SYNTAX: &[TripletSyntax] = &[
         field(11, 1, Ubin, "ColSize4", "Number of bits in component 4", M),
         rest(12, Undf, "Color", "Color specification", M),
     ]),
+    // p. 418.
+    triplet(0x5A, &[
+        field(2, 1, Code(&[(0xA8, "Document"), (0xAF, "Page or paginated object")]), "ObjTpe", "Object type to be counted", M),
+        reserved(3, 1, M),
+        field(4, 4, Ubin, "ObjOset", "Number of objects that precede the selected object in the document or print file", M),
+        field(8, 4, Ubin, "ObjOstHi", "Number of objects that precede the selected object, high-order bytes", O),
+    ]),
     // p. 421.
     triplet(0x5D, &[
         field(2, 2, Ubin, "Hscale", "Specifies the horizontal scale factor in 1440ths of an inch (20ths of a point)", M),
+    ]),
+    // p. 422.
+    triplet(0x5E, &[
+        field(2, 1, Code(&[(0xAF, "Page")]), "SubObj", "Subordinate object type", M),
+        reserved(3, 1, M),
+        field(4, 4, Ubin, "SObjNum", "Number of subordinate objects contained in this object", M),
+        field(8, 4, Ubin, "SObjNmHi", "Number of subordinate objects, high-order bytes", O),
     ]),
     // p. 424.
     triplet(0x62, &[
@@ -395,9 +512,69 @@ pub(super) static TRIPLET_SYNTAX: &[TripletSyntax] = &[
     triplet(0x65, &[
         rest(2, Char, "Comment", "Text of the comment", M),
     ]),
+    // p. 427.
+    triplet(0x68, &[
+        field(2, 1, Code(&[
+            (0x00, "Portrait"),
+            (0x01, "Landscape"),
+            (0x02, "Reverse Portrait"),
+            (0x03, "Reverse Landscape"),
+            (0x04, "Portrait 90"),
+            (0x05, "Landscape 90"),
+        ]), "MedOrient", "Orientation of the medium presentation space", M),
+    ]),
+    // p. 429.
+    triplet(0x6C, &[
+        field(2, 1, Code(&[(0xDC, "Preprinted Form Overlay (PFO) object"), (0xDF, "Overlay object"), (0x5F, "Retired for private use")]), "ObjType", "Specifies the object type", M),
+        field(3, 8, Char, "ObjName", "Name of the object", M),
+        field(11, 3, Sbin, "XobjOset", "X axis origin for the object", M),
+        field(14, 3, Sbin, "YobjOset", "Y axis origin for the object", M),
+        field(17, 2, Code(ROTATION), "ObOrent", "The overlay's X-axis rotation from the X axis of the including presentation system", O),
+    ]),
     // FOCA p. 185.
     triplet(0x6D, &[
         field(2, 2, Code(&[]), "GCSGID", "Graphic Character Set GID", M),
+    ]),
+    // p. 431.
+    triplet(0x70, &[
+        field(2, 1, Bits(&[
+            flag(0, "Reset Flag", &[(0, "Do not reset to the color of the medium"), (1, "Reset to the color of the medium")]),
+        ]), "BgMxFlag", "Background mixing flags", M),
+    ]),
+    // p. 433: keywords, all with the same values.
+    repeating(0x71, &[], &MIXING_RULES),
+    // p. 435.
+    triplet(0x72, &[
+        reserved(2, 1, M),
+        field(3, 2, Ubin, "YearAD", "Year AD using Gregorian calendar", M),
+        field(5, 1, Ubin, "Month", "Month of the year", M),
+        field(6, 1, Ubin, "Day", "Day of the month", M),
+        field(7, 1, Ubin, "Hour", "Hour of the day in 24-hour format", M),
+        field(8, 1, Ubin, "Minute", "Minute of the hour", M),
+        field(9, 1, Ubin, "Second", "Second of the minute", M),
+        field(10, 1, Code(&[(0x00, "Coordinated Universal Time (UTC)"), (0x01, "Ahead of UTC"), (0x02, "Behind UTC")]), "TimeZone", "Relationship of time to UTC", M),
+        field(11, 1, Ubin, "UTCDiffH", "Hours ahead of or behind UTC", M),
+        field(12, 1, Ubin, "UTCDiffM", "Minutes ahead of or behind UTC", M),
+    ]),
+    // p. 437.
+    triplet(0x74, &[
+        reserved(2, 1, M),
+        field(3, 1, Code(&[(0x00, "Deactivate toner saver"), (0x01, "Activate toner saver"), (0xFF, "Use device default toner saver setting")]), "TSvCtrl", "Specifies controls for the toner saver function", M),
+        reserved(4, 2, M),
+    ]),
+    // p. 438.
+    triplet(0x75, &[
+        field(2, 1, Code(&[(0x01, "Stop presentation at point of first color exception and report exception"), (0x02, "Do not stop presentation because of color exceptions")]), "StpCoEx", "Color exception continuation rule", M),
+        reserved(3, 1, M),
+        field(4, 1, Code(&[(0x01, "Report color exception"), (0x02, "Do not report color exception")]), "RepCoEx", "Color exception reporting rule if exception does not stop presentation", M),
+        reserved(5, 1, M),
+        field(6, 1, Code(&[(0x01, "Any color substitution for color-value exceptions, presentation system defaults for CMR exceptions")]), "ColSub", "Substitution rule if exception does not stop presentation", M),
+        reserved(7, 1, M),
+    ]),
+    // p. 441.
+    triplet(0x78, &[
+        field(2, 1, Code(&[(0x01, "Stop presentation at point of first font resolution exception and report exception"), (0x02, "Do not stop presentation because of font resolution exceptions")]), "StpFntEx", "Font resolution exception continuation rule", M),
+        reserved(3, 4, M),
     ]),
     // FOCA p. 186.
     triplet(0x79, &[
@@ -409,6 +586,48 @@ pub(super) static TRIPLET_SYNTAX: &[TripletSyntax] = &[
         field(11, 2, Sbin, "H-baseline adjustment", "Baseline offset adjustment value for horizontal writing", M),
         field(13, 2, Sbin, "V-baseline adjustment", "Baseline offset adjustment value for vertical writing", M),
     ]),
+    // p. 448.
+    repeating(0x85, &[
+        field(2, 1, Code(&[
+            (0x01, "Corner staple"), (0x02, "Saddle stitch out"), (0x03, "Edge stitch"), (0x04, "Fold in"),
+            (0x05, "Separation cut"), (0x06, "Perforation cut"), (0x07, "Z-fold"), (0x08, "Center fold in"),
+            (0x09, "Trim after center fold or saddle stitch"), (0x0A, "Punch"), (0x0C, "Perfect bind"), (0x0D, "Ring bind"),
+            (0x0E, "C-fold in"), (0x0F, "Accordion fold in"), (0x12, "Saddle stitch in"), (0x14, "Fold out"),
+            (0x18, "Center fold out"), (0x19, "Trim"), (0x1E, "C-fold out"), (0x1F, "Accordion fold out"),
+            (0x20, "Double parallel fold in"), (0x21, "Double gate fold in"), (0x22, "Single gate fold in"),
+            (0x30, "Double parallel fold out"), (0x31, "Double gate fold out"), (0x32, "Single gate fold out"),
+        ]), "FOpType", "Finishing operation type", M),
+        field(3, 1, Code(&[(0x00, "No finishing option"), (0x01, "Crease")]), "FOpOpt", "Finishing operation option", M),
+        reserved(4, 1, M),
+        field(5, 1, Code(&[
+            (0x00, "Bottom-right corner, bottom edge"),
+            (0x01, "Top-right corner, right edge"),
+            (0x02, "Top-left corner, top edge"),
+            (0x03, "Bottom-left corner, left edge"),
+            (0xFF, "Device default reference corner or edge"),
+        ]), "RefEdge", "Finishing operation reference corner or edge", M),
+        field(6, 1, Ubin, "FOpCnt", "Finishing operation count; 0: use OpPos parameters or device default", M),
+        field(7, 2, Ubin, "AxOffst", "Finishing operation axis offset in millimeters; X'FFFF': device default", M),
+    ], &FINISHING_POSITIONS),
+    // p. 459.
+    triplet(0x86, &[
+        field(2, 1, Code(&[(0x01, "Stop presentation at point of first text exception and report exception"), (0x02, "Do not stop presentation because of text exceptions")]), "StpTxtEx", "Text exception continuation rule", M),
+        reserved(3, 1, M),
+        field(4, 1, Code(&[(0x01, "Report text exception"), (0x02, "Do not report text exception")]), "RepTxtEx", "Text exception reporting rule if exception does not stop presentation", M),
+        reserved(5, 2, M),
+    ]),
+    // p. 461.
+    triplet(0x87, &[
+        field(2, 1, Code(&[(0x01, "Terminate job and hold"), (0x02, "Continue with defaults")]), "StpMedEx", "Media exception continuation rule", M),
+        reserved(3, 4, M),
+    ]),
+    // p. 462.
+    triplet(0x88, &[
+        field(2, 1, Code(&[(0x01, "Stop presentation at point of first finishing exception and report exception"), (0x02, "Do not stop presentation because of finishing exceptions")]), "StpFinEx", "Finishing exception continuation rule", M),
+        reserved(3, 1, M),
+        field(4, 1, Code(&[(0x01, "Report finishing exception"), (0x02, "Do not report finishing exception")]), "RepFinEx", "Finishing exception reporting rule if exception does not stop presentation", M),
+        reserved(5, 2, M),
+    ]),
     // p. 464.
     triplet(0x8B, &[
         field(2, 1, Bits(DATA_OBJECT_FONT_FLAGS), "DOFtFlgs", "Flags that specify additional font information", M),
@@ -419,5 +638,43 @@ pub(super) static TRIPLET_SYNTAX: &[TripletSyntax] = &[
         field(10, 2, Code(&[(0x0003, "Microsoft")]), "EncEnv", "Encoding environment", M),
         field(12, 2, Code(&[(0x0001, "Unicode")]), "EncID", "Environment-specific encoding identifier", M),
         reserved(14, 2, M),
+    ]),
+    // p. 472.
+    triplet(0x8E, &[
+        field(2, 1, Ubin, "Seqnum", "Sequence number", M),
+        reserved(3, 1, M),
+        rest(4, Undf, "UP3iDat", "Finishing operation data as defined in the UP3i Specification", M),
+    ]),
+    // p. 473.
+    triplet(0x8F, &[
+        reserved(2, 2, M),
+        field(4, 2, Code(&[(0x0001, "MO:DCA GA")]), "FctSetID", "Specifies the MO:DCA Function Set ID", M),
+    ]),
+    // p. 476.
+    triplet(0x95, &[
+        reserved(2, 2, M),
+        field(4, 1, Code(RENDERING_INTENT), "IOCARI", "Rendering intent for IOCA objects", M),
+        field(5, 1, Code(RENDERING_INTENT), "OCRI", "Rendering intent for container (non-OCA) objects", M),
+        field(6, 1, Code(RENDERING_INTENT), "PTOCARI", "Rendering intent for PTOCA texts", M),
+        field(7, 1, Code(RENDERING_INTENT), "GOCARI", "Rendering intent for AFP GOCA objects", M),
+        reserved(8, 2, M),
+    ]),
+    // p. 479.
+    triplet(0x96, &[
+        field(2, 1, Code(&[(0x01, "Stop presentation at point of first CMR tag exception and report exception"), (0x02, "Do not stop presentation because of CMR tag exceptions")]), "StpCMREx", "CMR tag exception continuation rule", M),
+        reserved(3, 1, M),
+        field(4, 1, Code(&[(0x01, "Report CMR tag exception"), (0x02, "Do not report CMR tag exception")]), "RepCMREx", "CMR tag exception reporting rule if exception does not stop presentation", M),
+        reserved(5, 2, M),
+    ]),
+    // p. 481.
+    triplet(0x97, &[
+        reserved(2, 1, M),
+        field(3, 2, Code(&[(0x0000, "Device default appearance"), (0x0001, "Device default monochrome appearance")]), "DevApp", "Specifies the appearance to be assumed by the device", M),
+        reserved(5, 2, M),
+    ]),
+    // p. 487.
+    triplet(0x9E, &[
+        reserved(2, 2, M),
+        rest(4, Gid, "SetupName", "Setup name; encoding is UTF-16BE", M),
     ]),
 ];
