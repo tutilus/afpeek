@@ -24,12 +24,20 @@ use crate::summary::REFERENCES;
 use crate::text::{self, ESCAPE, Holder, Runs};
 use crate::tree::{NodeId, RecIdx};
 
+mod add;
+
+pub use add::{Addition, Expected};
+
+const NOP: SfId = SfId([0xD3, 0xEE, 0xEE]);
 const BDT: SfId = SfId([0xD3, 0xA8, 0xA8]);
 const BDI: SfId = SfId([0xD3, 0xA8, 0xA7]);
 const BMM: SfId = SfId([0xD3, 0xA8, 0xCC]);
 const BRG: SfId = SfId([0xD3, 0xA8, 0xC6]);
 const BRS: SfId = SfId([0xD3, 0xA8, 0xCE]);
 const IMM: SfId = SfId([0xD3, 0xAB, 0xCC]);
+
+/// Records added are numbered from here, those of the file below.
+const ADDED: RecIdx = 1 << 31;
 
 /// Most data a structured field holds: lengths go up to 32,767 (MO:DCA p. 20).
 const MAX_LENGTH: usize = 32_767;
@@ -88,6 +96,10 @@ pub enum EditError {
     },
     /// What holds the field has a fixed size, or a length that cannot follow.
     FixedSize,
+    /// The record takes no triplet or group here.
+    NothingToAdd,
+    /// Neither a triplet nor a repeating group.
+    NothingToRemove,
 }
 
 impl fmt::Display for EditError {
@@ -117,6 +129,8 @@ impl fmt::Display for EditError {
             EditError::OutOfRange { min, max } => write!(f, "from {min} to {max}"),
             EditError::TextTooLong { max } => write!(f, "{max} bytes at most"),
             EditError::FixedSize => write!(f, "what holds this field cannot change size"),
+            EditError::NothingToAdd => write!(f, "nothing can be added here"),
+            EditError::NothingToRemove => write!(f, "neither a triplet nor a repeating group"),
             EditError::NotIndexed => write!(f, "its end is not indexed yet, try again later"),
         }
     }
@@ -254,8 +268,19 @@ enum Step {
     Replace(Vec<(RecIdx, Edited)>),
     /// Gives back deleted records, with the changes they had.
     Restore(Range<RecIdx>),
-    /// Gives a record back as it is in the file.
+    /// Gives a record back as it is in the file, or as it was added.
     Revert(RecIdx),
+    /// Adds records before one of the file, `at` among those added there.
+    Insert {
+        before: RecIdx,
+        at: usize,
+        records: Vec<Edited>,
+    },
+    /// Takes out some of those added there.
+    Remove {
+        before: RecIdx,
+        range: Range<usize>,
+    },
 }
 
 /// A pending change, for a summary.
@@ -263,6 +288,7 @@ enum Step {
 pub enum Change {
     Deleted(Range<RecIdx>),
     Edited(RecIdx),
+    Added(RecIdx),
 }
 
 /// Pending changes, undone one by one.
@@ -272,6 +298,12 @@ pub struct Edits {
     /// Result of the steps: disjoint, in file order.
     deleted: Vec<Range<RecIdx>>,
     replaced: BTreeMap<RecIdx, Edited>,
+    /// Deletions one by one: records added inside an element go with it.
+    elements: Vec<Range<RecIdx>>,
+    /// Records added, by number from [`ADDED`], as they were then.
+    added: Vec<Edited>,
+    /// Those still there, before which record of the file.
+    placed: BTreeMap<RecIdx, Vec<RecIdx>>,
     /// Counts changes and undos, to know what was saved.
     revision: u64,
     saved: u64,
@@ -284,7 +316,7 @@ impl Edits {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.deleted.is_empty() && self.replaced.is_empty()
+        self.deleted.is_empty() && self.replaced.is_empty() && self.placed.is_empty()
     }
 
     /// Whether changes were made since the last save.
@@ -302,26 +334,87 @@ impl Edits {
     }
 
     pub fn is_deleted(&self, rec: RecIdx) -> bool {
+        if self.is_added(rec) {
+            let before = self.placed.iter().find(|(_, p)| p.contains(&rec));
+            return before.is_none_or(|(&b, _)| self.is_inside_deleted(b));
+        }
         let i = self.deleted.partition_point(|r| r.end <= rec);
         self.deleted.get(i).is_some_and(|r| r.contains(&rec))
     }
 
-    /// The record as changed, if it was.
+    /// Whether what is added before `rec` is in an element deleted.
+    fn is_inside_deleted(&self, rec: RecIdx) -> bool {
+        self.elements.iter().any(|r| r.start < rec && rec < r.end)
+    }
+
+    /// Whether `rec` was added, and is not a record of the file.
+    pub fn is_added(&self, rec: RecIdx) -> bool {
+        rec >= ADDED
+    }
+
+    /// `rec` itself, or for one added, the record of the file it comes after.
+    pub fn anchor(&self, rec: RecIdx) -> RecIdx {
+        if !self.is_added(rec) {
+            return rec;
+        }
+        // Taken out since, perhaps: the steps tell where it was.
+        let mut next = ADDED;
+        let inserted = self.steps.iter().find_map(|s| match s {
+            Step::Insert {
+                before, records, ..
+            } => {
+                next += records.len() as RecIdx;
+                (rec < next).then_some(*before)
+            }
+            _ => None,
+        });
+        inserted.unwrap_or(0).saturating_sub(1)
+    }
+
+    /// Records added and kept, with the one of the file they come before, in order.
+    pub fn additions_by_place(&self) -> impl Iterator<Item = (RecIdx, RecIdx)> + '_ {
+        let placed = self.placed.iter();
+        placed.flat_map(|(&before, added)| added.iter().map(move |&rec| (before, rec)))
+    }
+
+    /// The record as changed or added, if it was.
     pub fn edited(&self, rec: RecIdx) -> Option<&Edited> {
-        self.replaced.get(&rec)
+        let added = || self.added.get(rec.checked_sub(ADDED)? as usize);
+        self.replaced.get(&rec).or_else(added)
+    }
+
+    /// The record as it is now, where it is in the file, or where it will be.
+    pub fn shown(&self, index: &Index, rec: RecIdx) -> Record {
+        let offset = match self.is_added(rec) {
+            true => {
+                let mut places = self.additions_by_place();
+                let before = places.find(|p| p.1 == rec).map_or(0, |p| p.0);
+                insertion_offset(index, before)
+            }
+            false => index.records[rec as usize].offset,
+        };
+        let record = self.edited(rec).map(|e| e.record);
+        Record {
+            offset,
+            ..record.unwrap_or_else(|| index.records[rec as usize])
+        }
     }
 
     /// What differs from the file, in file order.
     pub fn changes(&self) -> Vec<Change> {
         let deleted = self.deleted.iter().cloned().map(Change::Deleted);
-        let edited = self.replaced.keys().copied();
+        let edited = self.replaced.keys().copied().filter(|&r| r < ADDED);
         let edited = edited.filter(|&r| !self.is_deleted(r)).map(Change::Edited);
-        let mut changes: Vec<_> = deleted.chain(edited).collect();
-        changes.sort_by_key(|c| match c {
-            Change::Deleted(r) => r.start,
-            Change::Edited(r) => *r,
+        let of_file = deleted.chain(edited).map(|c| match c {
+            Change::Deleted(ref r) => (r.start, 1, c),
+            Change::Edited(r) | Change::Added(r) => (r, 1, c),
         });
-        changes
+        let added = self.additions_by_place();
+        let added = added.filter(|&(before, _)| !self.is_inside_deleted(before));
+        let added = added.map(|(before, rec)| (before, 0, Change::Added(rec)));
+        let mut changes: Vec<_> = of_file.chain(added).collect();
+        changes.sort_by_key(|&(place, rank, _)| (place, rank));
+        changes.into_iter().map(|(_, _, c)| c).collect()
     }
 
     fn push(&mut self, step: Step) {
@@ -333,8 +426,28 @@ impl Edits {
     fn apply(&mut self, step: &Step) {
         match step {
             Step::Replace(records) => self.replaced.extend(records.iter().cloned()),
+            Step::Insert {
+                before,
+                at,
+                records,
+            } => {
+                let first = ADDED | self.added.len() as RecIdx;
+                let new = first..first + records.len() as RecIdx;
+                self.added.extend(records.iter().cloned());
+                let placed = self.placed.entry(*before).or_default();
+                placed.splice(at..at, new);
+            }
+            Step::Remove { before, range } => {
+                if let Some(placed) = self.placed.get_mut(before) {
+                    placed.drain(range.clone());
+                    if placed.is_empty() {
+                        self.placed.remove(before);
+                    }
+                }
+            }
             Step::Delete(range) => {
                 let mut range = range.clone();
+                self.elements.push(range.clone());
                 self.deleted.retain(|r| {
                     let apart = r.end < range.start || range.end < r.start;
                     if !apart {
@@ -346,6 +459,8 @@ impl Edits {
                 self.deleted.insert(at, range);
             }
             Step::Restore(range) => {
+                let inside = |r: &Range<RecIdx>| range.start <= r.start && r.end <= range.end;
+                self.elements.retain(|r| !inside(r));
                 let left = |r: &Range<RecIdx>| r.start..r.end.min(range.start);
                 let right = |r: &Range<RecIdx>| r.start.max(range.end)..r.end;
                 let parts = self.deleted.iter().flat_map(|r| [left(r), right(r)]);
@@ -363,6 +478,9 @@ impl Edits {
         self.revision += 1;
         self.deleted.clear();
         self.replaced.clear();
+        self.elements.clear();
+        self.placed.clear();
+        self.added.clear();
         for step in std::mem::take(&mut self.steps) {
             self.apply(&step);
             self.steps.push(step);
@@ -371,6 +489,8 @@ impl Edits {
             Step::Delete(range) | Step::Restore(range) => range.start,
             Step::Replace(records) => records.first()?.0,
             Step::Revert(rec) => rec,
+            // The record it was after, if any.
+            Step::Insert { before, .. } | Step::Remove { before, .. } => before.saturating_sub(1),
         })
     }
 
@@ -378,7 +498,7 @@ impl Edits {
     /// with all that was deleted along, else its changes. Returns the records given
     /// back, `None` if it is as in the file. Can be undone too.
     pub fn restore(&mut self, rec: RecIdx) -> Option<Range<RecIdx>> {
-        if self.is_deleted(rec) {
+        if rec < ADDED && self.is_deleted(rec) {
             let range = self.steps.iter().rev().find_map(|s| match s {
                 Step::Delete(range) if range.contains(&rec) => Some(range.clone()),
                 _ => None,
@@ -386,7 +506,7 @@ impl Edits {
             self.push(Step::Restore(range.clone()));
             return Some(range);
         }
-        self.edited(rec)?;
+        self.replaced.get(&rec)?;
         self.push(Step::Revert(rec));
         Some(rec..rec + 1)
     }
@@ -423,6 +543,9 @@ impl Edits {
         let needed = syntax.is_some_and(|s| {
             matches!(s.tail, Tail::Controlled(_)) || s.content.is_some_and(|c| c != Content::Ptoca)
         });
+        if self.is_added(rec) {
+            return (edited.bytes.clone(), vec![edited.record], 0);
+        }
         let (mut first, mut end) = (rec, rec + 1);
         if needed {
             let id = |r: RecIdx| index.records[r as usize].id;
@@ -728,11 +851,18 @@ impl Edits {
         rec: RecIdx,
         changed: &Edited,
     ) -> Option<(RecIdx, Edited)> {
-        let node = index.tree.node(index.tree.node_of(rec)?);
-        let other = match node.last.filter(|_| node.has_end)? {
-            last if node.begin == rec => last,
-            last if last == rec => node.begin,
-            _ => return None,
+        let other = if self.is_added(rec) {
+            let placed = self.placed.values().find(|p| p.contains(&rec))?;
+            let element = self.element_added(placed, rec)?;
+            let ends = [placed[element.start], placed[element.end - 1]];
+            *ends.iter().find(|&&r| r != rec)?
+        } else {
+            let node = index.tree.node(index.tree.node_of(rec)?);
+            match node.last.filter(|_| node.has_end)? {
+                last if node.begin == rec => last,
+                last if last == rec => node.begin,
+                _ => return None,
+            }
         };
         if self.is_deleted(other) {
             return None;
@@ -815,6 +945,11 @@ impl Edits {
         };
         let moves = self.changes().iter().any(|c| match c {
             Change::Deleted(range) => in_document(range.start),
+            Change::Added(rec) => {
+                let mut places = self.additions_by_place();
+                let before = places.find(|p| p.1 == *rec).map_or(0, |p| p.0);
+                before > 0 && in_document(before - 1)
+            }
             Change::Edited(rec) => {
                 let length = self.replaced[rec].record.length;
                 length != index.records[*rec as usize].length && in_document(*rec)
@@ -831,14 +966,37 @@ impl Edits {
     pub fn save(&self, data: &[u8], index: &Index) -> Save {
         let offset = |r: RecIdx| index.records[r as usize].offset;
         let end = |r: RecIdx| index.records[r as usize].end().min(data.len() as u64);
+        // Records deleted one by one around one added there: in as many ranges.
+        let split =
+            |c: Change| match c {
+                Change::Deleted(range) => {
+                    let mut cuts = vec![range.start];
+                    let added = self.placed.keys().copied();
+                    cuts.extend(added.filter(|&b| {
+                        range.start < b && b < range.end && !self.is_inside_deleted(b)
+                    }));
+                    cuts.push(range.end);
+                    let parts = cuts.windows(2).map(|w| Change::Deleted(w[0]..w[1]));
+                    parts.collect()
+                }
+                c => vec![c],
+            };
         let mut patches: Vec<_> = self
             .changes()
             .into_iter()
+            .flat_map(split)
             .map(|c| match c {
                 Change::Deleted(r) => (offset(r.start)..end(r.end - 1), Vec::new()),
                 Change::Edited(r) => (offset(r)..end(r), self.replaced[&r].bytes.clone()),
+                Change::Added(r) => {
+                    let at = self.shown(index, r).offset;
+                    let bytes = self.edited(r).map(|e| e.bytes.clone());
+                    (at..at, bytes.unwrap_or_default())
+                }
             })
             .collect();
+        // Right after the record before: before bytes that are in none.
+        patches.sort_by_key(|(range, _)| (range.start, range.end));
         let removed: u64 = patches.iter().map(|(r, _)| r.end - r.start).sum();
         let added: u64 = patches.iter().map(|(_, b)| b.len() as u64).sum();
         patches.reverse();
@@ -898,6 +1056,14 @@ impl Save {
             left = left.saturating_sub(bytes.len() as u64);
             self.pos = range.end;
         }
+    }
+}
+
+/// Where records added before `before` go: at the end of the one that precedes.
+fn insertion_offset(index: &Index, before: RecIdx) -> u64 {
+    match before.checked_sub(1) {
+        Some(last) => index.records[last as usize].end(),
+        None => index.records.first().map_or(0, |r| r.offset),
     }
 }
 

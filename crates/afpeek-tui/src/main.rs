@@ -3,6 +3,7 @@
 //! indexed in the background; searches run in the UI loop, a slice at a time.
 //! Keys are listed by `?` ([`help_lines`]).
 
+mod adder;
 mod complete;
 mod config;
 mod detail;
@@ -26,11 +27,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use adder::{Adder, What};
 use afpeek_core::{
     AfpFile, CodePage, EditError, Edits, Envelope, Hit, Index, IndexBuilder, MatchCounts, NodeId,
     Part, Progress, Query, QueryError, Record, Role, SearchOptions, Searcher, SfId, Summary,
     TextEncoding, Tree, decode_in, describe, ebcdic,
-    edit::Change,
+    edit::{Addition, Change, Expected},
     envelope,
     registry::{self, SfType},
     search::QUERY_SYNTAX,
@@ -268,6 +270,8 @@ struct App<'a> {
     edits: Edits,
     editor: Option<Editor>,
     field_editor: Option<FieldEditor>,
+    /// What can be added (`+`).
+    adder: Option<Adder>,
     raw: RawView,
     /// The last file written with changes, which `o` opens.
     written: Option<String>,
@@ -320,6 +324,7 @@ impl<'a> App<'a> {
             edits: Edits::default(),
             editor: None,
             field_editor: None,
+            adder: None,
             raw: RawView::new(data.len() as u64),
             written: None,
             reopen: None,
@@ -344,7 +349,7 @@ impl<'a> App<'a> {
         loop {
             while let Ok(chunk) = rx.try_recv() {
                 self.index.append(chunk.index);
-                self.rows.update(&self.index);
+                self.rows.update(&self.index, &self.edits);
                 self.progress = chunk.progress;
                 if self.progress.is_complete() {
                     self.indexed_in.get_or_insert(self.started.elapsed());
@@ -415,6 +420,10 @@ impl<'a> App<'a> {
             self.field_key(code);
             return true;
         }
+        if self.adder.is_some() {
+            self.adder_key(code);
+            return true;
+        }
         if self.draft.is_some() {
             self.draft_key(code);
             return true;
@@ -452,15 +461,17 @@ impl<'a> App<'a> {
             KeyCode::Char('q') => return false,
             KeyCode::Char('x') => self.open_menu(),
             KeyCode::Char('e' | 'E') if self.view == View::Raw => self.type_raw(),
-            KeyCode::Char('e' | 'E' | 'd' | 'U') if self.raw.edits.changes() > 0 => {
+            KeyCode::Char('e' | 'E' | 'd' | 'U' | '+' | '-') if self.raw.edits.changes() > 0 => {
                 self.message = Some("Bytes were changed in Raw (4): w to save, u to undo".into());
             }
-            KeyCode::Char('d' | 'U') if self.view == View::Raw => {
+            KeyCode::Char('d' | 'U' | '+' | '-') if self.view == View::Raw => {
                 self.message = Some("This changes records: go back with Esc first".into());
             }
             KeyCode::Char('e') => self.edit(),
             KeyCode::Char('E') => self.open_draft(),
             KeyCode::Char('d') => self.ask_delete(),
+            KeyCode::Char('+') => self.open_adder(),
+            KeyCode::Char('-') => self.remove_part(),
             KeyCode::Char('U') => self.restore(),
             KeyCode::Char('u') if self.raw.edits.changes() > 0 => self.undo_raw(),
             KeyCode::Char('u') => self.undo(),
@@ -558,7 +569,9 @@ impl<'a> App<'a> {
                 _ => self.edits.edited(id),
             };
             let edited = edited.map(|e| self.edits.in_context(self.data, &self.index, id, e));
-            self.detail = Some(Detail::new(self.data, records, rec, edited, self.cp));
+            let offset = self.edits.shown(&self.index, id).offset;
+            let detail = Detail::new(self.data, records, rec, offset, edited, self.cp);
+            self.detail = Some(detail);
         }
     }
 
@@ -626,7 +639,7 @@ impl<'a> App<'a> {
 
     /// Keeps the tree on the node holding the selected record.
     fn sync_tree(&mut self) {
-        if let Some(node) = self.current_record().and_then(|r| self.tree().node_of(r)) {
+        if let Some(node) = self.current_node() {
             self.tree_view.select(&self.index.tree, node);
         }
     }
@@ -649,7 +662,7 @@ impl<'a> App<'a> {
     /// word under the cursor; the match shown is the next record of that type.
     fn search_type(&mut self) {
         match self.current_record() {
-            Some(r) => self.start_search(type_query(self.index.records[r as usize].id)),
+            Some(r) => self.start_search(type_query(self.edits.shown(&self.index, r).id)),
             None => self.message = Some("No record selected".into()),
         }
     }
@@ -687,7 +700,7 @@ impl<'a> App<'a> {
     fn advance_search(&mut self) {
         let from = match (&self.detail, self.current_record()) {
             (Some(d), Some(r)) if d.rec == r as usize => d.position() + 1,
-            (_, Some(r)) => self.index.records[r as usize].offset,
+            (_, Some(r)) => self.edits.shown(&self.index, r).offset,
             _ => 0,
         };
         let Some(search) = &mut self.search else {
@@ -932,7 +945,7 @@ impl<'a> App<'a> {
     fn raw_to_row(&mut self) {
         let offset = match self.rows_get() {
             Some(Row::Anomaly(k)) => self.index.anomalies[k].offset,
-            Some(Row::Record(i)) => self.index.records[i].offset,
+            Some(Row::Record(i)) => self.edits.shown(&self.index, i as u32).offset,
             None => return,
         };
         if self.view == View::Raw {
@@ -1081,7 +1094,8 @@ impl<'a> App<'a> {
                 }
                 let mut text = self.applied_text(changed);
                 // A resource renamed may be named elsewhere.
-                let names = self.index.tree.node_of(rec);
+                let in_file = !self.edits.is_added(rec);
+                let names = in_file.then(|| self.index.tree.node_of(rec)).flatten();
                 let begin = names.map(|n| self.index.tree.node(n).begin);
                 let range = begin.filter(|&b| changed && self.edits.edited(b).is_some());
                 let by = range
@@ -1203,6 +1217,11 @@ impl<'a> App<'a> {
     fn restore(&mut self) {
         let rec = self.selected_record();
         let Some(range) = rec.and_then(|r| self.edits.restore(r)) else {
+            // Added, and as it was then: back to the file is without it.
+            if rec.is_some_and(|r| self.edits.is_added(r)) {
+                self.ask_delete();
+                return;
+            }
             self.message = Some("This record is as in the file".into());
             return;
         };
@@ -1269,6 +1288,18 @@ impl<'a> App<'a> {
             self.message = Some("No record selected".into());
             return;
         };
+        if self.edits.is_added(rec) {
+            let name = self.record_name(rec);
+            if let Some(count) = self.edits.remove_added(rec) {
+                let count = match count {
+                    1 => String::new(),
+                    n => format!(", {n} records"),
+                };
+                self.rows_changed();
+                self.message = Some(format!("Removed {name}{count} (u: undo)"));
+            }
+            return;
+        }
         let range = match self.edits.deletion(&self.index, rec) {
             Ok(range) => range,
             Err(EditError::Deleted) => {
@@ -1302,7 +1333,135 @@ impl<'a> App<'a> {
     fn delete(&mut self, range: std::ops::Range<u32>) {
         let name = self.record_name(range.start);
         self.edits.delete(range);
+        self.rows_changed();
         self.message = Some(format!("Deleted {name} (U: restore, u: undo, w: save)"));
+    }
+
+    /// After records were added, deleted or given back: rows are others, the one
+    /// selected stays if its record does.
+    fn rows_changed(&mut self) {
+        let rec = self.current_record();
+        self.rows.update(&self.index, &self.edits);
+        if let Some(rec) = rec {
+            // Removed: the one it was after.
+            let there =
+                !self.edits.is_added(rec) || self.edits.additions_by_place().any(|(_, r)| r == rec);
+            let rec = if there { rec } else { self.edits.anchor(rec) };
+            let last = self.rows.len(&self.index).saturating_sub(1);
+            let row = self.rows.row_of_record(rec as usize);
+            // Except on an anomaly, which is no record.
+            if !matches!(self.rows_get(), Some(Row::Anomaly(_))) {
+                self.selected = row.min(last);
+            }
+        }
+        self.detail = None;
+    }
+
+    /// `+`: what can be added, to the record where its fields are shown, else after
+    /// it.
+    fn open_adder(&mut self) {
+        let Some(rec) = self.selected_record() else {
+            self.message = Some("No record selected".into());
+            return;
+        };
+        if matches!(self.focus, Panel::Fields | Panel::Info | Panel::Hex) {
+            self.sync_detail();
+            let part = self.detail.as_ref().map_or(0, |d| d.selected);
+            let edits = &self.edits;
+            match edits.additions(self.data, &self.index, rec, part, self.cp) {
+                Ok(additions) => {
+                    let to = acronym(edits.shown(&self.index, rec).id);
+                    self.adder = Some(Adder::parts(rec, part, to, additions));
+                }
+                Err(e) => self.message = Some(format!("Cannot add: {e}")),
+            }
+            return;
+        }
+        if self.edits.is_deleted(rec) {
+            self.message = Some("Cannot add after a deleted record (U: restore)".into());
+            return;
+        }
+        let container = self.edits.container(&self.index, rec);
+        let additions = self.edits.record_additions(&self.index, rec);
+        self.adder = Some(Adder::records(rec, container, additions));
+    }
+
+    fn adder_key(&mut self, code: KeyCode) {
+        let Some(adder) = &mut self.adder else {
+            return;
+        };
+        let (what, expected) = match adder.key(code) {
+            adder::Action::None => return,
+            adder::Action::Close => {
+                self.adder = None;
+                return;
+            }
+            adder::Action::Add(what, expected) => (what, expected),
+        };
+        let (rec, part) = (adder.rec, adder.part);
+        self.adder = None;
+        let name = match what {
+            What::Record(id) => self.add_record(rec, id),
+            What::Part(addition) => self.add_part(rec, part, addition),
+        };
+        self.message = Some(match name {
+            Ok(name) => {
+                let note = match expected {
+                    Expected::Unlisted => ", not listed here by the references",
+                    _ => "",
+                };
+                format!("Added {name}{note} (e: fill in, u: undo)")
+            }
+            Err(e) => format!("Cannot add: {e}"),
+        });
+    }
+
+    fn add_record(&mut self, after: u32, id: SfId) -> Result<String, EditError> {
+        let new = self.edits.add_record(self.data, &self.index, after, id)?;
+        self.rows_changed();
+        self.selected = self.rows.row_of_record(new as usize);
+        self.sync_tree();
+        Ok(self.record_name(new))
+    }
+
+    /// Adds a triplet or a group, and selects the first value to fill in.
+    fn add_part(&mut self, rec: u32, n: usize, what: Addition) -> Result<String, EditError> {
+        let (data, index, cp) = (self.data, &self.index, self.cp);
+        let new = self.edits.add_part(data, index, rec, n, what, cp)?;
+        let field = |n: usize| self.edits.field(data, index, rec, n, cp);
+        let typed = (new..new + 12).find(|&n| {
+            // A triplet's kind of name is set already.
+            field(n).is_ok_and(|f| !["FQNType", "FQNFmt"].contains(&f.def.name))
+        });
+        self.redecode(0);
+        if let Some(detail) = &mut self.detail {
+            detail.select(typed.unwrap_or(new));
+        }
+        Ok(adder::addition_name(what))
+    }
+
+    /// `-`: removes the triplet or the group selected in the fields.
+    fn remove_part(&mut self) {
+        let in_detail = matches!(self.focus, Panel::Fields | Panel::Info | Panel::Hex);
+        let rec = self.selected_record().filter(|_| in_detail);
+        let Some(rec) = rec else {
+            self.message = Some("- removes a triplet in the fields, d a record".into());
+            return;
+        };
+        self.sync_detail();
+        let part = self.detail.as_ref().map_or(0, |d| d.selected);
+        let (data, index) = (self.data, &self.index);
+        let removed = self.edits.remove_part(data, index, rec, part, self.cp);
+        self.message = Some(match removed {
+            Ok(()) => {
+                self.redecode(0);
+                if let Some(detail) = &mut self.detail {
+                    detail.select(part);
+                }
+                self.applied_text(true)
+            }
+            Err(e) => format!("Cannot remove: {e}"),
+        });
     }
 
     /// `u`: undoes the last change and goes there.
@@ -1311,7 +1470,7 @@ impl<'a> App<'a> {
             self.message = Some("Nothing to undo".into());
             return;
         };
-        self.detail = None;
+        self.rows_changed();
         self.selected = self.rows.row_of_record(rec as usize);
         self.sync_tree();
         self.message = Some(format!("Undone, {} left", changes_text(self.edits.len())));
@@ -1320,11 +1479,7 @@ impl<'a> App<'a> {
     /// Acronym, and name or content of a record.
     fn record_name(&self, rec: u32) -> String {
         let r = rec as usize;
-        let id = self
-            .edits
-            .edited(rec)
-            .map_or(self.index.records[r].id, |e| e.record.id);
-        let acronym = acronym(id);
+        let acronym = acronym(self.edits.shown(&self.index, rec).id);
         let content = match self.edits.edited(rec) {
             Some(e) => describe(&e.bytes, std::slice::from_ref(&e.record), 0, self.cp, 30),
             None => describe(self.data, &self.index.records, r, self.cp, 30),
@@ -1384,6 +1539,9 @@ impl<'a> App<'a> {
                     Line::from(format!(" - {name}{count} ")).fg(Color::Red)
                 }
                 Change::Edited(rec) => self.edited_line(*rec),
+                Change::Added(rec) => {
+                    Line::from(format!(" + {} ", self.record_name(*rec))).fg(Color::Green)
+                }
             })
             .collect();
         if changes.len() > SHOWN {
@@ -1440,7 +1598,7 @@ impl<'a> App<'a> {
             self.message = Some("Already writing a file (Esc to cancel)".into());
             return;
         }
-        let node = self.current_record().and_then(|r| self.tree().node_of(r));
+        let node = self.current_node();
         self.menu = node.and_then(|n| Menu::new(&self.index, n));
         if self.menu.is_none() {
             self.message = Some("Nothing to extract here".into());
@@ -1581,7 +1739,17 @@ impl<'a> App<'a> {
     /// Record of the selected row, the next one for an anomaly row.
     fn current_record(&self) -> Option<u32> {
         let last = self.index.records.len().checked_sub(1)?;
-        Some(self.rows.record_at(self.selected).min(last) as u32)
+        let rec = self.rows.record_at(self.selected);
+        match self.edits.is_added(rec as u32) {
+            true => Some(rec as u32),
+            false => Some(rec.min(last) as u32),
+        }
+    }
+
+    /// The node holding the selected record, or the place it was added at.
+    fn current_node(&self) -> Option<NodeId> {
+        let rec = self.current_record()?;
+        self.tree().node_of(self.edits.anchor(rec))
     }
 
     fn name(&self, node: NodeId) -> String {
@@ -1667,15 +1835,18 @@ impl<'a> App<'a> {
         match self.rows.get(row) {
             Row::Anomaly(k) => self.anomaly_line(k, width < COMPACT),
             Row::Record(i) => {
-                let rec = &self.index.records[i];
+                let rec = &self.edits.shown(&self.index, i as u32);
                 let found = self
                     .search
                     .as_ref()
                     .is_some_and(|s| !s.within(rec.offset..rec.end()).is_empty());
                 let deleted = self.edits.is_deleted(i as u32);
+                let added = self.edits.is_added(i as u32);
                 let edited = self.edits.edited(i as u32);
                 let marker = if deleted {
                     Span::from("-").fg(Color::Red).bold()
+                } else if added {
+                    Span::from("+").fg(Color::Green).bold()
                 } else if edited.is_some() {
                     Span::from("~").fg(Color::Green).bold()
                 } else if found {
@@ -1689,11 +1860,7 @@ impl<'a> App<'a> {
                     Some(e) => describe(&e.bytes, std::slice::from_ref(&e.record), 0, self.cp, max),
                     None => describe(self.data, records, i, self.cp, max),
                 };
-                let shown = edited.map_or(*rec, |e| Record {
-                    offset: rec.offset,
-                    ..e.record
-                });
-                let text = record_text(&shown, width, content.is_some());
+                let text = record_text(rec, width, content.is_some());
                 if deleted {
                     let content = content.map_or(String::new(), |c| format!("  {c}"));
                     let text = Span::from(text + &content).style(deleted_style());
@@ -1701,7 +1868,11 @@ impl<'a> App<'a> {
                 }
                 let mut line = Line::from(vec![marker, Span::from(text)]);
                 // Layout anomalies are computed for visible rows only.
-                for a in layout_anomalies(self.data, &self.index, i) {
+                let anomalies = match added {
+                    true => Vec::new(),
+                    false => layout_anomalies(self.data, &self.index, i),
+                };
+                for a in anomalies {
                     line.push_span(Span::from(format!("  ! {}", a.kind)).fg(Color::Red));
                 }
                 if let Some(content) = content {
@@ -1791,7 +1962,7 @@ impl<'a> App<'a> {
 
     fn breadcrumb(&self) -> Line<'static> {
         let tree = self.tree();
-        let Some(node) = self.current_record().and_then(|r| tree.node_of(r)) else {
+        let Some(node) = self.current_node() else {
             return Line::from(HINT).fg(Color::DarkGray);
         };
         let mut path: Vec<_> = tree.ancestors(node).collect();
@@ -1871,7 +2042,7 @@ impl<'a> App<'a> {
             self.draw_menu(frame, main, menu);
         }
         if let Some(editor) = &self.editor {
-            let offset = self.index.records[editor.rec as usize].offset;
+            let offset = self.edits.shown(&self.index, editor.rec).offset;
             let texts = editor.fragments.len();
             let encoding = self.text_column.name();
             let title = format!(" Text of PTX at {offset:X} — {texts} pieces, {encoding} ");
@@ -1879,6 +2050,9 @@ impl<'a> App<'a> {
         }
         if let Some(editor) = &self.field_editor {
             editor.draw(frame, main);
+        }
+        if let Some(adder) = &self.adder {
+            adder.draw(frame, main);
         }
         if matches!(self.prompt, Some((PromptKind::Save, _))) {
             self.draw_changes(frame, main);
@@ -2056,7 +2230,11 @@ impl<'a> App<'a> {
             None => format!(" Hex — {column} "),
         };
         let hex_block = self.block(hex_title, Panel::Hex);
-        let fields_title = match self.detail.as_ref().map(|d| self.index.records[d.rec]) {
+        let fields_title = match self
+            .detail
+            .as_ref()
+            .map(|d| self.edits.shown(&self.index, d.rec as u32))
+        {
             Some(r) if r.is_line_data() => " Fields — Line data ".to_owned(),
             Some(r) => format!(" Fields — {} ", registry::display_name(r.id)),
             None => " Fields ".to_owned(),
@@ -2076,11 +2254,11 @@ impl<'a> App<'a> {
             return;
         };
         detail.hits = self.search.as_ref().map_or_else(Vec::new, |s| {
-            let rec = &self.index.records[detail.rec];
             // Matches are in the file: not in a record changed since.
             if self.edits.edited(detail.rec as u32).is_some() {
                 return Vec::new();
             }
+            let rec = &self.index.records[detail.rec];
             s.within(rec.offset..rec.end())
                 .iter()
                 .map(|h| h.range.clone())
@@ -2214,7 +2392,7 @@ impl<'a> App<'a> {
 
 /// Keys of the `?` popup: those valid anywhere, then those of the view's panels.
 fn help_lines(view: View) -> Vec<Line<'static>> {
-    const GLOBAL: [(&str, &str); 20] = [
+    const GLOBAL: [(&str, &str); 21] = [
         ("1 2 3 4", "views: Overview, Navigate, Inspect, Raw"),
         ("Enter Esc", "down, up a level"),
         ("Tab S-Tab", "next, previous panel"),
@@ -2229,6 +2407,7 @@ fn help_lines(view: View) -> Vec<Line<'static>> {
         ("x", "extract a page, a resource, text…"),
         ("e E", "edit a PTX's text or a field, edit bytes"),
         ("d U", "delete a record, restore it as in the file"),
+        ("+ -", "add a record or a triplet, remove a triplet"),
         ("u w", "undo the last change, save to a new file"),
         ("o", "open the file saved"),
         ("t", "hex text: EBCDIC, ASCII"),
@@ -2477,7 +2656,7 @@ mod tests {
         let envelope = envelope::detect(data);
         let mut app = App::new("sample.afp".into(), data, envelope, Config::default());
         app.index = Index::build_with(data, envelope);
-        app.rows.update(&app.index);
+        app.rows.update(&app.index, &app.edits);
         app.progress.done = app.progress.total;
         // Most tests look at a decoded record.
         app.set_view(View::Inspect);
@@ -3383,6 +3562,138 @@ mod tests {
     }
 
     #[test]
+    fn triplets_are_added_and_removed() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        select(&mut app, "TLE");
+        app.focus = Panel::Fields;
+        keys(&mut app, "+");
+        let shown = screen_sized(&mut app, 120, 40);
+        assert!(shown.contains(" Add to this TLE "), "{shown}");
+        assert!(shown.contains("X'80' Attribute Qualifier"), "{shown}");
+        assert!(!shown.contains("missing"), "{shown}");
+        // Filtered, then chosen; the first value to fill in is selected.
+        keys(&mut app, "attribute q");
+        app.handle_key(KeyCode::Enter);
+        let message = app.message.clone().unwrap();
+        assert!(
+            message.starts_with("Added X'80' Attribute Qualifier (e:"),
+            "{message}"
+        );
+        assert_eq!(detail(&app).selected_part().unwrap().label, "SeqNum");
+        keys(&mut app, "e");
+        app.handle_key(KeyCode::Backspace);
+        keys(&mut app, "7");
+        app.handle_key(KeyCode::Enter);
+        assert_eq!(detail(&app).selected_part().unwrap().value_text(), "7");
+        // Not one for a TLE: said, and done.
+        keys(&mut app, "+medium ori");
+        app.handle_key(KeyCode::Enter);
+        assert!(app.message.as_deref().unwrap().contains("not listed here"));
+        keys(&mut app, "-");
+        assert_eq!(app.message.as_deref(), Some("Changed (u: undo, w: save)"));
+        let shown = screen_sized(&mut app, 120, 60);
+        assert!(!shown.contains("Medium Orientation"), "{shown}");
+        // One that is needed, once removed.
+        select_part(&mut app, "AttVal");
+        keys(&mut app, "-+");
+        let shown = screen_sized(&mut app, 120, 40);
+        assert!(shown.contains("X'36' Attribute Value missing"), "{shown}");
+        app.handle_key(KeyCode::Esc);
+        // Nothing to add to some.
+        select(&mut app, "NOP");
+        keys(&mut app, "+");
+        assert_eq!(
+            app.message.as_deref(),
+            Some("Cannot add: nothing can be added here")
+        );
+    }
+
+    #[test]
+    fn records_are_added_filled_in_and_saved() {
+        let file = sample();
+        let mut app = app(file.bytes());
+        app.set_view(View::Navigate);
+        app.focus = Panel::List;
+        app.go_to_page(2);
+        let rows = app.rows.len(&app.index);
+        keys(&mut app, "+");
+        let shown = screen_sized(&mut app, 120, 30);
+        assert!(
+            shown.contains(" Add after this record, in: Page "),
+            "{shown}"
+        );
+        keys(&mut app, "presentation text o");
+        app.handle_key(KeyCode::Enter);
+        assert_eq!(app.rows.len(&app.index), rows + 2, "with its End");
+        assert!(
+            app.message
+                .as_deref()
+                .unwrap()
+                .starts_with("Added BPT NEW00001")
+        );
+        let begin = app.current_record().unwrap();
+        // In the text object just added.
+        keys(&mut app, "+");
+        assert!(screen_sized(&mut app, 120, 30).contains("in: Presentation Text Object"));
+        keys(&mut app, "PTX");
+        app.handle_key(KeyCode::Enter);
+        let shown = screen_sized(&mut app, 160, 30);
+        assert!(shown.contains("│+"), "{shown}");
+        assert!(
+            shown.contains("Presentation Text Data          New text"),
+            "{shown}"
+        );
+        assert!(shown.contains("3 changes, w: save"), "{shown}");
+        // Its text, as any other.
+        keys(&mut app, "e");
+        app.handle_key(KeyCode::Enter);
+        keys(&mut app, " here");
+        app.handle_key(KeyCode::Enter);
+        app.handle_key(KeyCode::Esc);
+        // Each key elsewhere works on it too.
+        for key in ["j", "k", "*", "3", "4", "2", "a"] {
+            app.selected = app.rows.row_of_record(begin as usize);
+            keys(&mut app, key);
+            screen_sized(&mut app, 160, 30);
+        }
+        app.set_view(View::Navigate);
+        app.focus = Panel::List;
+
+        keys(&mut app, "w");
+        let shown = screen_sized(&mut app, 120, 30);
+        for expected in ["+ BPT NEW00001", "+ PTX New text here", "+ EPT NEW00001"] {
+            assert!(shown.contains(expected), "{expected}\n{shown}");
+        }
+        let dir = scratch("add");
+        let path = dir.join("added.afp");
+        type_path(&mut app, &path);
+        while app.export.is_some() {
+            app.advance_export();
+        }
+        let written = std::fs::read(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let copy = Index::build(&written);
+        assert!(copy.anomalies.is_empty());
+        assert_eq!(copy.records.len(), app.index.records.len() + 3);
+
+        // Deleted: taken out whole, and undone.
+        app.selected = app.rows.row_of_record(begin as usize);
+        keys(&mut app, "d");
+        assert_eq!(
+            app.message.as_deref(),
+            Some("Removed BPT NEW00001, 3 records (u: undo)")
+        );
+        assert_eq!(app.rows.len(&app.index), rows);
+        assert_eq!(acronym(&app), "BPG", "the record they were after");
+        keys(&mut app, "u");
+        assert_eq!(app.rows.len(&app.index), rows + 3);
+        keys(&mut app, "uuu");
+        assert!(app.edits.is_empty());
+        assert_eq!(app.rows.len(&app.index), rows);
+    }
+
+    #[test]
     fn elements_are_renamed() {
         let file = sample_named("sample-formmap.afp");
         let mut app = app(file.bytes());
@@ -3677,7 +3988,7 @@ mod tests {
         let mut chunk = Index::default();
         app.progress = builder.advance(1 << 10, &mut chunk);
         app.index.append(chunk);
-        app.rows.update(&app.index);
+        app.rows.update(&app.index, &app.edits);
         type_search(&mut app, "page:4");
         assert!(app.search.as_ref().unwrap().current.is_none());
         assert!(screen(&mut app).contains("/page:4  searching"));
@@ -3685,7 +3996,7 @@ mod tests {
         let mut chunk = Index::default();
         app.progress = builder.advance(usize::MAX, &mut chunk);
         app.index.append(chunk);
-        app.rows.update(&app.index);
+        app.rows.update(&app.index, &app.edits);
         app.advance_search();
         assert_eq!(acronym(&app), "BPG");
         assert_eq!(app.tree_view.selected(), Some(app.tree().pages()[3]));
@@ -3748,7 +4059,7 @@ mod tests {
         };
         let mut app = App::new("sample.afp".into(), data, Envelope::Sf, config);
         app.index = Index::build(data);
-        app.rows.update(&app.index);
+        app.rows.update(&app.index, &app.edits);
         app.progress.done = app.progress.total;
         assert!(screen(&mut app).contains("┌ Hex — ASCII "));
         // Sensitive: "lorem" alone, not "Lorem".

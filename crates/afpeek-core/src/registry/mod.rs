@@ -15,6 +15,7 @@ mod mmc;
 pub mod ptoca;
 mod sf_syntax;
 mod sf_table;
+mod structure;
 pub mod syntax;
 mod triplet_syntax;
 mod triplet_table;
@@ -124,6 +125,26 @@ pub fn complete_sf(input: &str) -> Vec<&'static SfDef> {
     let named = others.into_iter();
     found.extend(named.filter(|d| d.name.to_uppercase().contains(&input)));
     found
+}
+
+/// Triplets a structured field takes: those it must have, then the others, each with
+/// the type of name for an FQN (X'02'), 0 for others. `None` if not known.
+#[allow(clippy::type_complexity)]
+pub fn triplets_of(id: SfId) -> Option<(Vec<(u8, u8)>, Vec<(u8, u8)>)> {
+    let i = structure::TRIPLETS
+        .binary_search_by_key(&id, |t| t.id)
+        .ok()?;
+    let split = |uses: &[u16]| uses.iter().map(|u| u.to_be_bytes().into()).collect();
+    let t = &structure::TRIPLETS[i];
+    Some((split(t.required), split(t.optional)))
+}
+
+/// Structured fields the element begun by `id` holds, NOP aside. `None` if not known.
+pub fn contents_of(id: SfId) -> Option<&'static [SfId]> {
+    let i = structure::CONTENTS
+        .binary_search_by_key(&id, |c| c.id)
+        .ok()?;
+    Some(structure::CONTENTS[i].holds)
 }
 
 /// First current definition; see [`triplet_variants`] for all of them.
@@ -313,6 +334,35 @@ mod tests {
     use super::*;
 
     const BPG: SfId = SfId([0xD3, 0xA8, 0xAF]);
+
+    #[test]
+    fn structure_names_known_fields_and_triplets() {
+        let triplets = structure::TRIPLETS;
+        assert!(triplets.windows(2).all(|w| w[0].id < w[1].id));
+        for t in triplets {
+            let syntax = sf_syntax(t.id).unwrap();
+            let takes = match syntax.tail {
+                syntax::Tail::Triplets => true,
+                syntax::Tail::Groups(g) => g.triplets,
+                _ => false,
+            };
+            assert!(takes, "{}", t.id);
+            for used in t.required.iter().chain(t.optional) {
+                let [triplet, name] = used.to_be_bytes();
+                assert!(triplet_syntax(triplet).is_some(), "{} {triplet:02X}", t.id);
+                assert_eq!(triplet == 0x02, name != 0, "{}", t.id);
+            }
+        }
+        let contents = structure::CONTENTS;
+        assert!(contents.windows(2).all(|w| w[0].id < w[1].id));
+        for c in contents {
+            assert_eq!(SfType::of(c.id), SfType::Begin);
+            assert!(c.holds.iter().all(|&id| sf(id).is_some()), "{}", c.id);
+        }
+        let (required, _) = triplets_of(sf_by_acronym("MPO").unwrap().id).unwrap();
+        assert_eq!(required, [(0x02, 0x84), (0x24, 0)]);
+        assert!(contents_of(sf_by_acronym("TLE").unwrap().id).is_none());
+    }
 
     #[test]
     fn completes_acronyms_ids_and_names() {
