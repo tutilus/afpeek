@@ -243,13 +243,13 @@ pub(crate) fn glyphs(
     }
 }
 
-/// Characters on one line: lines apart by ` | `, words moved apart by a space.
-pub(crate) fn line(glyphs: &[Glyph]) -> String {
+/// Characters as text: lines apart by `line_break`, words moved apart by a space.
+pub(crate) fn line(glyphs: &[Glyph], line_break: &str) -> String {
     let mut out = String::with_capacity(glyphs.len());
     for (i, g) in glyphs.iter().enumerate() {
         match g.gap {
             _ if i == 0 => {}
-            Gap::Line => out.push_str(" | "),
+            Gap::Line => out.push_str(line_break),
             Gap::Inline if !out.ends_with(' ') && g.char != ' ' => out.push(' '),
             _ => {}
         }
@@ -258,11 +258,14 @@ pub(crate) fn line(glyphs: &[Glyph]) -> String {
     out
 }
 
+/// Between lines shown on one.
+pub(crate) const ON_ONE_LINE: &str = " | ";
+
 /// The first `max` characters of the PTX data at `range`, on one line.
 pub(crate) fn preview(file: &[u8], range: Range<u64>, cp: CodePage, max: usize) -> String {
     let mut found = Vec::new();
     glyphs(file, range, |b| cp.char(b), max, &mut found);
-    line(&found)
+    line(&found, ON_ONE_LINE)
 }
 
 /// `byte` in `cp`, in ASCII if none; a control character when it has no meaning.

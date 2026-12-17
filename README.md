@@ -14,6 +14,7 @@ afpeek statement.afp
 - **Decoding.** Every registered structured field and triplet is named and decoded field by field: documents, indexes and links, page groups, pages, resources, form maps and medium maps, overlays, page definitions, environment groups, maps and includes, object descriptors. The content of objects is decoded too: PTOCA text and control sequences, IOCA image segments, GOCA drawing orders, BCOCA bar codes, FOCA fonts, read across the records they are split over. Each field shows in hex with **colored boxes per part** under its bytes, beside the decoded fields, both synchronized, and an **info sheet** for the selected part: offset, type, mandatory or optional, meaning, bits, and the page of its definition in the reference.
 - **List of records.** Each record with its type and what it holds: the text of a PTX, the name and value of a TLE, resource and page names, page and medium size, medium map settings (copies, duplex, media), comments.
 - **Search.** Text in EBCDIC and ASCII (vim-like smart case), text as PTX records show it, hex bytes, structured field type, Begin name or page number; results listed with their page and context, counted by record type. The search runs while the file is still being indexed.
+- **Extraction.** A page or page group as a document of its own with its resources, a resource, the font, PDF or image an object container holds, or the text of pages in UTF-8. The file itself is never modified.
 - **Tolerance.** A damaged file never stops afpeek: unrecognized bytes, bad lengths, missing Ends and badly formed triplets are reported as anomalies, listed and reachable with `a`/`A`.
 - **Envelopes.** `0x5A` streams and RDW-prefixed records (mainframe transfers), including line data in mixed documents.
 
@@ -70,6 +71,7 @@ The List has three tabs: **Records** (the structured fields and line records, wi
 | `m` | list the matches; again, back to the records |
 | `a` `A` | next, previous anomaly |
 | `p` | go to page |
+| `x` | extract the selected page, resource, text… |
 | `t` | hex text column: EBCDIC or ASCII |
 | `b` | hex view: show or hide the boxes, to fit twice as many bytes |
 | `q` | quit |
@@ -95,13 +97,27 @@ After `sf:`, the types that fit what is typed (start of an acronym or hex ID, pa
 
 `ptx:` looks in PTX records only. A space matches a space, a move along the line or a new line, and a word cut by a move within its line is still found, so that text placed word by word or letter by letter reads as on the page. Each PTX record is searched on its own.
 
+### Extraction
+
+`x` lists what can be written from the selected element and those that hold it:
+
+| Choice | Written |
+|---|---|
+| as a document | the resource groups before the document, its Begin and End, what applies to the page or page group (tags, medium maps, the last Invoke Medium Map), then the page or group itself |
+| its records only | from Begin to End, as they are |
+| the resource | what a BRS holds, without its BRS and ERS: the form resource libraries take |
+| the object it contains | the object data of a container, such as a TrueType font or a PDF |
+| its text | the text of PTX records, in UTF-8, one line per line of the page |
+
+Bytes are copied as they are, in the same envelope. All the inline resources are kept, used or not; document indexes are left out, since their offsets would be wrong. An existing file is never overwritten.
+
 ## Configuration
 
 Settings are read from `~/.config/afpeek/config.toml` (or `$XDG_CONFIG_HOME/afpeek/config.toml`; on Windows `%APPDATA%\afpeek\config.toml`); command-line options override them. `afpeek --print-config` writes a commented example: search case (`smart` by default), maximum matches, EBCDIC code page (`cp500`, `cp037`), the hex view's text column and boxes, and the view at startup. A bad file never prevents afpeek from starting: the problem is shown in the status bar and defaults apply. See `docs/architecture.md`, "Configuration".
 
 ## Roadmap
 
-After 1.0, in order: a CLI, editing AFP files within the constraints of each field (lengths recomputed when data is added) and extracting parts (pages, resources), then visualizing blocks (images, graphics, bar codes, font characters). Also planned: a Resources tab linking each reference to its resource, rendering whole pages, and an MCP server for AI-driven AFP handling.
+After 1.0, in order: editing AFP files within the constraints of each field (lengths recomputed when data is added), a CLI, then visualizing blocks (images, graphics, bar codes, font characters). Also planned: a Resources tab linking each reference to its resource, rendering whole pages, and an MCP server for AI-driven AFP handling.
 
 ## Development
 
