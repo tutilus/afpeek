@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.1.0](https://github.com/tutilus/afpeek/compare/v1.0.0...v1.1.0) (2026-12-17)
+
+
+### Features
+
+* Add records, triplets and repeating groups ([0666ce9](https://github.com/tutilus/afpeek/commit/0666ce9eca99ca09cae0352a83c1cd1bf1374b01))
+* Decode every registered structured field and triplet ([0294463](https://github.com/tutilus/afpeek/commit/0294463a3102eabaac11e2d6031fca022cf842ab))
+* Decode form maps and medium maps, hide the hex view's boxes ([b2240fc](https://github.com/tutilus/afpeek/commit/b2240fc77ed1c9608dee15ef968547ace36a9abd))
+* Edit fields by type and bytes in hex, restore one record ([df36100](https://github.com/tutilus/afpeek/commit/df3610042ea15e7b15ab847f4ad7ffbf8584d8fb))
+* Edit PTX text and delete records, saved to a new file ([8a3bca0](https://github.com/tutilus/afpeek/commit/8a3bca0ae0861dda5564d1be0aa6d4e676e39fb3))
+* Extract pages, resources, embedded objects and text ([cde8d4e](https://github.com/tutilus/afpeek/commit/cde8d4ea3d95f3c19c2614ab340f555c99400133))
+* Show record contents, search text as shown and complete sf: types ([b07b70a](https://github.com/tutilus/afpeek/commit/b07b70acdcf1bc547680e9fee3198fda7fcec017))
+* **tui:** One central view with panels on demand ([a15cf5a](https://github.com/tutilus/afpeek/commit/a15cf5a3b1e6e5b1c165b56ecaf7791e8ac742e8))
+* View and edit the whole file in raw hex ([5991cb7](https://github.com/tutilus/afpeek/commit/5991cb7308954f11d120aa8f69e7561d41ff938e))
+
+
+### Bug Fixes
+
+* **tui:** Show the tree beside the zoomed center ([2e1c4b1](https://github.com/tutilus/afpeek/commit/2e1c4b1325147aa1b6b5f3ab0841283dc10f7669))
+
 ## [1.0.0](https://github.com/tutilus/afpeek/compare/v0.1.0...v1.0.0) (2026-12-16)
 
 
